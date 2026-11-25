@@ -1,0 +1,217 @@
+# Original seed phrases for general prose and common coding requests.
+after a few minutes
+after the change is complete
+against the current baseline
+all of the available options
+also explain how it works
+an example of the expected output
+apply the patch to the working tree
+are there any remaining errors
+as far as i know
+as soon as possible
+at the end of the day
+at the same time
+before making any changes
+before the next release
+bring this up to date
+but leave the rest in place
+by the time it finishes
+can i use this without an account
+can we keep the same format
+can you add a short example
+can you check whether this is correct
+can you explain what happened
+can you explain the difference
+can you find a simpler way
+can you help me understand this
+can you make these changes
+can you write a quick summary
+check for duplicate entries
+check the current configuration
+check the latest version
+check whether the tests pass
+close the active connection
+combine these into one report
+compare the two implementations
+confirm that the change works
+confirm whether the results match
+connect to the local server
+continue from where we left off
+could you describe the behavior
+could you explain what this means
+could you review the latest changes
+create a new file
+create a small example
+describe the expected behavior
+describe what changed
+do you have any suggestions
+does this still work
+download the latest version
+each of these values
+enable this setting by default
+explain how the system works
+explain the difference between the two
+explain what went wrong
+export the results to a file
+fill in the missing information
+find out what happened
+find the best way to do this
+fix the failing test
+fix the issue and run the tests
+for a little while
+for more information see the documentation
+from the beginning of the file
+get a list of available methods
+get back to me when you are ready
+give me a brief explanation
+go ahead and make the change
+how can i reproduce the problem
+how do i configure this
+how does the editor work
+how long will it take
+how much time does this need
+how should i interpret these results
+i am trying to understand
+i do not know whether
+i have a question about the configuration
+i just want to confirm
+i need more information
+i need to figure out what happened
+i think there is a problem
+i want to make sure
+i would like to understand
+if you have any questions
+if you need more time
+ignore the existing warnings
+implement the feature and test it
+in a different directory
+in any case
+in the current directory
+in the first place
+in the meantime
+in the next version
+in the right order
+include a short description
+include the relevant details
+install the dependencies
+instead of making another request
+is there a better way
+is this still necessary
+it is important to remember
+it looks like this might work
+it should be possible
+keep it simple
+let me know if that helps
+let me know what you find
+load the configuration file
+look at the error message
+look for any remaining issues
+make it easier to read
+make sure that everything works
+make sure the tests pass
+make this more reliable
+make this work on all platforms
+open the configuration file
+open the project directory
+open the settings panel
+out of the box
+pass the input to the function
+please add a test
+please check the configuration
+please check whether this works
+please confirm that this is correct
+please explain the difference
+please include an example
+please investigate the error
+please let me know
+please make the following changes
+please review the implementation
+please start with the documentation
+please update the documentation
+point to the relevant source
+press the right arrow key
+provide a concise explanation
+provide more context
+put it in the same directory
+read the documentation first
+read through the source code
+record the relevant information
+reduce the amount of work
+remove the unused import
+rename the existing file
+replace the deprecated method
+report the test results
+reproduce the problem locally
+resolve the remaining issues
+restart the development server
+restore the previous settings
+return the expected value
+review the implementation for errors
+review these changes carefully
+run a focused test
+run the test suite
+save a copy of the original
+save the current settings
+search for matching entries
+see whether it is still needed
+send me the latest update
+set up the development environment
+show me the difference
+show me the results
+show the full error message
+since the last change
+sort the results by date
+start with a small example
+stop when the operation completes
+summarize the current status
+switch to the new branch
+take a closer look
+take the necessary steps
+test the new behavior
+thank you for your help
+thanks for the update
+that should be enough
+the application is running
+the change takes effect immediately
+the current implementation
+the default configuration
+the most recent version
+the process should complete successfully
+the remaining steps
+the same thing as before
+the source of the error
+the tests are passing
+there is one more thing
+these are the available options
+this is a simple example
+this is the expected behavior
+this might be a problem
+this should be straightforward
+try a different approach
+turn off the default behavior
+update the existing documentation
+update the project configuration
+use the current version
+use the existing function
+verify that the build succeeds
+verify the result locally
+wait for the build to finish
+what are the available options
+what can we do next
+what does the message mean
+what happened in the last run
+what is the difference
+what is the best way to proceed
+what should i do
+when the process is complete
+where should i put this
+why does this happen
+will this affect the output
+without changing the existing behavior
+work through the remaining steps
+would it be possible to simplify this
+would you like more information
+write a brief summary
+write the output to a file
+you can find the file here
+you may need to update the configuration

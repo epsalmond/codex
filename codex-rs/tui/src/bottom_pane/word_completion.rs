@@ -1,0 +1,300 @@
+//! Prefix-constrained, local completion for prose in the chat composer.
+//!
+//! A frequency-ranked English vocabulary and authored phrases support fresh
+//! sessions. A bounded window of prompt words adapts without retaining
+//! transcripts or doing any I/O.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::ops::Bound;
+use std::sync::LazyLock;
+
+const VOCABULARY: &str = include_str!("../../assets/word_completion/words.txt");
+const COMMON_ENGLISH: &str = include_str!("../../assets/word_completion/moby-frequency.txt");
+const PHRASES: &str = include_str!("../../assets/word_completion/phrases.txt");
+const MAX_DRAFT_BYTES: usize = 16 * 1024;
+const RECENT_PROMPT_LIMIT: usize = 8;
+const RECENT_WORD_LIMIT: usize = 128;
+const MIN_PREFIX_CHARS: usize = 3;
+const MAX_WORD_BYTES: usize = 64;
+
+type Followers = HashMap<&'static str, u32>;
+
+#[derive(Default)]
+struct Prior {
+    words: BTreeMap<&'static str, u32>,
+    bigrams: HashMap<&'static str, Followers>,
+    trigrams: HashMap<(&'static str, &'static str), Followers>,
+}
+
+static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
+    let mut prior = Prior::default();
+    for (rank, word) in COMMON_ENGLISH
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .enumerate()
+    {
+        let weight = match rank {
+            0..100 => 12,
+            100..300 => 8,
+            300..600 => 5,
+            _ => 3,
+        };
+        prior.words.insert(word, weight);
+    }
+    for line in VOCABULARY.lines().filter(|line| !line.starts_with('#')) {
+        let Some((weight, words)) = line.split_once(' ') else {
+            continue;
+        };
+        let weight: u32 = weight.parse().expect("valid seed vocabulary weight");
+        for word in words.split_whitespace() {
+            prior
+                .words
+                .entry(word)
+                .and_modify(|current| *current = (*current).max(weight))
+                .or_insert(weight);
+        }
+    }
+
+    for line in PHRASES.lines().filter(|line| !line.starts_with('#')) {
+        let mut earlier = None;
+        let mut previous = None;
+        for word in line.split_whitespace() {
+            prior.words.entry(word).or_insert(2);
+            if let Some(previous) = previous {
+                *prior
+                    .bigrams
+                    .entry(previous)
+                    .or_default()
+                    .entry(word)
+                    .or_default() += 1;
+                if let Some(earlier) = earlier {
+                    *prior
+                        .trigrams
+                        .entry((earlier, previous))
+                        .or_default()
+                        .entry(word)
+                        .or_default() += 1;
+                }
+            }
+            earlier = previous;
+            previous = Some(word);
+        }
+    }
+    prior
+});
+
+#[derive(Default)]
+pub(super) struct WordCompleter {
+    recent_prompts: VecDeque<Vec<String>>,
+}
+
+impl WordCompleter {
+    pub(super) fn observe_prompt(&mut self, prompt: &str) {
+        // A clipped prompt could start inside code or in the middle of a token.
+        if prompt.len() > MAX_DRAFT_BYTES {
+            return;
+        }
+        let words = prose_lines(prompt)
+            .flatten()
+            .flat_map(str::split_whitespace)
+            .filter_map(prose_word)
+            .filter(|word| word.chars().count() > MIN_PREFIX_CHARS)
+            .take(RECENT_WORD_LIMIT)
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        if words.is_empty() {
+            return;
+        }
+        if self.recent_prompts.len() == RECENT_PROMPT_LIMIT {
+            self.recent_prompts.pop_front();
+        }
+        self.recent_prompts.push_back(words);
+    }
+
+    pub(super) fn predict(&self, draft_before_cursor: &str) -> Option<String> {
+        if draft_before_cursor.len() > MAX_DRAFT_BYTES {
+            return None;
+        }
+        let line = prose_lines(draft_before_cursor).last()??;
+        let token = line.rsplit(char::is_whitespace).next()?;
+        let prefix = token.trim_start_matches(is_opening_punctuation);
+        if !is_prose_word(prefix) || prefix.chars().count() < MIN_PREFIX_CHARS {
+            return None;
+        }
+        let uppercase = prefix
+            .chars()
+            .all(|ch| !ch.is_alphabetic() || ch.is_uppercase());
+        let initial = prefix.chars().next()?;
+        if !uppercase && prefix[initial.len_utf8()..].chars().any(char::is_uppercase) {
+            return None;
+        }
+        let key = prefix.to_lowercase();
+
+        let context = line[..line.len() - token.len()]
+            .rsplit(['.', '?', '!', ';', ':'])
+            .next()?
+            .trim_end();
+        let mut previous_words = context.split_whitespace().rev().map(prose_word);
+        let previous = previous_words.next().flatten().map(str::to_lowercase);
+        let earlier = previous_words.next().flatten().map(str::to_lowercase);
+        let bigrams = previous.as_deref().and_then(|word| PRIOR.bigrams.get(word));
+        let trigrams = earlier
+            .as_deref()
+            .zip(previous.as_deref())
+            .and_then(|pair| PRIOR.trigrams.get(&pair));
+
+        let mut scores = HashMap::<String, u32>::new();
+        for (&word, &weight) in PRIOR
+            .words
+            .range::<str, _>((Bound::Included(key.as_str()), Bound::Unbounded))
+        {
+            if !word.starts_with(&key) {
+                break;
+            }
+            let bigram = bigrams
+                .and_then(|followers| followers.get(word))
+                .copied()
+                .unwrap_or(0);
+            let trigram = trigrams
+                .and_then(|followers| followers.get(word))
+                .copied()
+                .unwrap_or(0);
+            scores.insert(
+                word.to_owned(),
+                weight + 12 * bigram.min(4) + 18 * trigram.min(4),
+            );
+        }
+
+        let before = &draft_before_cursor[..draft_before_cursor.len() - prefix.len()];
+        for word in prose_lines(before)
+            .flatten()
+            .flat_map(str::split_whitespace)
+            .filter_map(prose_word)
+        {
+            if word.is_ascii()
+                && !word
+                    .get(..key.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&key))
+            {
+                continue;
+            }
+            let word = word.to_lowercase();
+            if word.starts_with(&key) {
+                *scores.entry(word).or_default() += 12;
+            }
+        }
+        for (index, prompt) in self.recent_prompts.iter().rev().enumerate() {
+            let weight = if index < 2 { 10 } else { 5 };
+            for word in prompt.iter().filter(|word| word.starts_with(&key)) {
+                *scores.entry(word.clone()).or_default() += weight;
+            }
+        }
+
+        let total: u32 = scores.values().sum();
+        let (word, score) = scores
+            .iter()
+            .max_by(|(a, a_score), (b, b_score)| a_score.cmp(b_score).then_with(|| b.cmp(a)))?;
+        let runner_up = scores
+            .iter()
+            .filter_map(|(other, &score)| (word != other).then_some(score))
+            .max()
+            .unwrap_or(0);
+        // The typed word itself competes too. This keeps a plausible, already
+        // complete word from being extended just because a longer word exists.
+        // A strong context match can win even with many weak dictionary matches.
+        if word == &key || *score < runner_up * 2 || (*score < 24 && score * 2 < total) {
+            return None;
+        }
+        let suffix = word.strip_prefix(&key)?;
+        Some(if uppercase {
+            suffix.to_uppercase()
+        } else {
+            suffix.to_owned()
+        })
+    }
+}
+
+pub(super) fn is_word_character(ch: char) -> bool {
+    ch.is_alphabetic() || matches!(ch, '\'' | '’')
+}
+
+fn is_opening_punctuation(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '"' | '“' | '‘' | '\'')
+}
+
+fn is_prose_word(word: &str) -> bool {
+    word.len() <= MAX_WORD_BYTES
+        && word.starts_with(char::is_alphabetic)
+        && word.chars().all(is_word_character)
+}
+
+fn prose_word(token: &str) -> Option<&str> {
+    let word = token
+        .trim_start_matches(is_opening_punctuation)
+        .trim_end_matches(['.', ',', '!', '?', ';', ':', ')', ']', '"', '”', '’', '\'']);
+    is_prose_word(word).then_some(word)
+}
+
+/// Return the usable prose at the end of each line, tracking Markdown fences.
+fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
+    let mut fence = None;
+    text.split('\n').map(move |line| {
+        if line.starts_with('\t') || line.starts_with("    ") {
+            return None;
+        }
+        let line = line.trim_start();
+        let marker = line.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+        if let Some(marker) = marker {
+            let length = line
+                .bytes()
+                .take_while(|&byte| byte == marker as u8)
+                .count();
+            if length >= 3 {
+                match fence {
+                    None => fence = Some((marker, length)),
+                    Some((open, width))
+                        if open == marker
+                            && length >= width
+                            && line[length..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+        }
+        if fence.is_some() || line.starts_with(['/', '!', '$']) {
+            return None;
+        }
+        prose_after_inline_code(line)
+    })
+}
+
+fn prose_after_inline_code(line: &str) -> Option<&str> {
+    let mut runs = line.match_indices('`').peekable();
+    let mut open_width = None;
+    let mut prose_start = 0;
+    while let Some((start, _)) = runs.next() {
+        let mut end = start + 1;
+        while runs.next_if(|(index, _)| *index == end).is_some() {
+            end += 1;
+        }
+        let width = end - start;
+        match open_width {
+            None => open_width = Some(width),
+            Some(open) if open == width => {
+                open_width = None;
+                prose_start = end;
+            }
+            _ => {}
+        }
+    }
+    open_width.is_none().then_some(&line[prose_start..])
+}
+
+#[cfg(test)]
+#[path = "word_completion_tests.rs"]
+mod tests;

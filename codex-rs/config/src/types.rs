@@ -958,6 +958,11 @@ pub struct Tui {
     #[serde(default = "default_true")]
     pub auto_recap: bool,
 
+    /// Offer local word completions while typing in the chat composer.
+    /// Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub word_completion: bool,
+
     /// When true, disables burst-paste detection for typed input entirely.
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.
