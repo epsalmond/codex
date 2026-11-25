@@ -288,13 +288,21 @@ pub(super) fn prose_word(token: &str) -> Option<&str> {
     is_prose_word(word).then_some(word)
 }
 
+#[derive(Clone, Copy)]
+struct CodeFence {
+    marker: u8,
+    width: usize,
+    quote_depth: usize,
+    list_indent: usize,
+}
+
 /// Return the usable prose at the end of each line, tracking Markdown code spans.
 fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
-    let mut fence = None;
+    let mut fence: Option<CodeFence> = None;
     let mut inline_width = None;
     text.split('\n').map(move |mut line| {
         let mut quote_depth = 0;
-        while fence.is_none_or(|(_, _, depth)| quote_depth < depth) {
+        while fence.is_none_or(|open| quote_depth < open.quote_depth) {
             if line.starts_with('\t') || line.starts_with("    ") {
                 break;
             }
@@ -304,32 +312,56 @@ fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
             line = quoted.strip_prefix(' ').unwrap_or(quoted);
             quote_depth += 1;
         }
-        if fence.is_some_and(|(_, _, depth)| quote_depth < depth) {
+        if fence.is_some_and(|open| quote_depth < open.quote_depth) {
             fence = None;
         }
-        if line.trim().is_empty() {
+        let blank = line.trim().is_empty();
+        if blank {
             inline_width = None;
+        }
+        if let Some(open) = fence.filter(|open| open.list_indent > 0) {
+            let indent = line.bytes().take_while(|&byte| byte == b' ').count();
+            if indent >= open.list_indent {
+                line = &line[open.list_indent..];
+            } else if !blank && !line.starts_with('\t') {
+                fence = None;
+            }
         }
         if line.starts_with('\t') || line.starts_with("    ") {
             return None;
         }
-        let line = line.trim_start();
-        let marker = line.chars().next().filter(|ch| matches!(ch, '`' | '~'));
-        if let Some(marker) = marker {
-            let length = line
+        let prose = line.trim_start();
+        let mut fence_line = prose;
+        if fence.is_none() {
+            while let Some(body) = markdown_list_item_body(fence_line) {
+                fence_line = body;
+            }
+        }
+        if let Some(marker @ (b'`' | b'~')) = fence_line.as_bytes().first().copied() {
+            let length = fence_line
                 .bytes()
-                .take_while(|&byte| byte == marker as u8)
+                .take_while(|&byte| byte == marker)
                 .count();
             if length >= 3 {
                 match fence {
                     None => {
-                        fence = Some((marker, length, quote_depth));
+                        let list_indent = if fence_line.len() < prose.len() {
+                            line.len() - fence_line.len()
+                        } else {
+                            0
+                        };
+                        fence = Some(CodeFence {
+                            marker,
+                            width: length,
+                            quote_depth,
+                            list_indent,
+                        });
                         inline_width = None;
                     }
-                    Some((open, width, _))
-                        if open == marker
-                            && length >= width
-                            && line[length..].trim().is_empty() =>
+                    Some(open)
+                        if open.marker == marker
+                            && length >= open.width
+                            && fence_line[length..].trim().is_empty() =>
                     {
                         fence = None;
                     }
@@ -338,11 +370,25 @@ fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
                 return None;
             }
         }
-        if fence.is_some() || line.starts_with(['/', '!', '$']) {
+        if fence.is_some() || prose.starts_with(['/', '!', '$']) {
             return None;
         }
-        prose_after_inline_code(line, &mut inline_width)
+        prose_after_inline_code(prose, &mut inline_width)
     })
+}
+
+fn markdown_list_item_body(line: &str) -> Option<&str> {
+    let after_marker = if let Some(rest) = line.strip_prefix(['-', '+', '*']) {
+        rest
+    } else {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        line[digits..].strip_prefix(['.', ')'])?
+    };
+    let body = after_marker.trim_start_matches([' ', '\t']);
+    (body.len() < after_marker.len()).then_some(body)
 }
 
 fn prose_after_inline_code<'a>(line: &'a str, open_width: &mut Option<usize>) -> Option<&'a str> {

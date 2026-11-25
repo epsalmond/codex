@@ -65,9 +65,6 @@ impl LearnedWords {
     }
 
     pub(super) fn record(&mut self, word: &str) {
-        if self.recent.back().is_some_and(|latest| latest == word) {
-            return;
-        }
         remember(&mut self.recent, word.to_owned());
 
         let (Some(path), Ok(runtime)) = (&self.path, tokio::runtime::Handle::try_current()) else {
@@ -114,15 +111,27 @@ fn remember(recent: &mut VecDeque<String>, word: String) {
 }
 
 async fn save_updates(path: PathBuf, mut receiver: mpsc::Receiver<String>) {
-    let mut pending = Vec::new();
-    while receiver.recv_many(&mut pending, WORD_LIMIT).await != 0 {
-        let path = path.clone();
-        let updates = std::mem::take(&mut pending);
-        match tokio::task::spawn_blocking(move || save_recent(&path, updates)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::debug!(%error, "could not save word completion history"),
-            Err(error) => tracing::debug!(%error, "word completion history writer stopped"),
+    let mut received = Vec::new();
+    let mut pending = VecDeque::new();
+    while receiver.recv_many(&mut received, WORD_LIMIT).await != 0 {
+        for word in received.drain(..) {
+            remember(&mut pending, word);
         }
+        save_pending(&path, &mut pending).await;
+    }
+    save_pending(&path, &mut pending).await;
+}
+
+async fn save_pending(path: &Path, pending: &mut VecDeque<String>) {
+    if pending.is_empty() {
+        return;
+    }
+    let path = path.to_path_buf();
+    let updates = pending.clone();
+    match tokio::task::spawn_blocking(move || save_recent(&path, updates)).await {
+        Ok(Ok(())) => pending.clear(),
+        Ok(Err(error)) => tracing::debug!(%error, "could not save word completion history"),
+        Err(error) => tracing::debug!(%error, "word completion history writer stopped"),
     }
 }
 
@@ -147,7 +156,7 @@ fn read_recent(path: &Path) -> io::Result<VecDeque<String>> {
     Ok(recent)
 }
 
-fn save_recent(path: &Path, words: Vec<String>) -> io::Result<()> {
+fn save_recent(path: &Path, words: VecDeque<String>) -> io::Result<()> {
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
@@ -169,3 +178,7 @@ fn save_recent(path: &Path, words: Vec<String>) -> io::Result<()> {
     }
     write_atomically(path, &serde_json::to_string(&recent)?)
 }
+
+#[cfg(test)]
+#[path = "word_completion_store_tests.rs"]
+mod tests;

@@ -134,6 +134,7 @@ fn skips_completed_ambiguous_and_nonprose_words() {
         "```sh\ncheck the current con",
         "```sh\n> check\ncheck the current con",
         "> ```rust\n> please explain the diff",
+        "- ~~~rust\n  please explain the diff",
         "in `a multi-line span\nplease explain the diff",
         "~~~~\n~~~\ncheck the current con",
         "    check the current con",
@@ -170,8 +171,22 @@ fn only_identifies_finished_prose_tokens_for_learning() {
         "The path `a multi-line span\nzephyrometer",
         "```\nzephyrometer",
         "> ```python\n> zephyrometer",
+        "- ~~~rust\n  Zornwind",
+        "10. ~~~rust\n    Zornwind",
         "    zephyrometer",
     ] {
         assert_eq!(finished_prose_word(draft), None, "{draft:?}");
     }
+}
+
+#[test]
+fn recognizes_prose_after_a_list_fence() {
+    assert_eq!(
+        finished_prose_word("- ~~~rust\n  Zornwind\n  ~~~\n  Ask Lasse"),
+        Some("Lasse")
+    );
+    assert_eq!(
+        finished_prose_word("- ~~~rust\n  Zornwind\n\nAsk Chaitanya"),
+        Some("Chaitanya")
+    );
 }
