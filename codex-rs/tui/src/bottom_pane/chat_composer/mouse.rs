@@ -132,6 +132,7 @@ impl ChatComposer {
             return false;
         }
         if matches!(event.kind, MouseEventKind::Down(_)) {
+            self.word_completion.clear_typing();
             if let Some(pasted) = self.draft.paste_burst.flush_before_modified_input() {
                 self.apply_paste(pasted);
             }

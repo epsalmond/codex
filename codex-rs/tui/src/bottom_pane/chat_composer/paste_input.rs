@@ -13,6 +13,7 @@ use crate::bottom_pane::textarea::EditTarget;
 
 impl ChatComposer {
     pub(crate) fn insert_str(&mut self, text: &str) {
+        self.word_completion.clear_typing();
         self.insert_str_at_target(
             self.draft.textarea.edit_target(),
             text,
@@ -180,10 +181,20 @@ impl ChatComposer {
             FlushResult::Typed(ch) => {
                 let completion_space = self.draft.skill_completion_space_for_char(ch);
                 let started_edit = completion_space.is_some() && self.begin_direct_edit();
+                let typed_edit = if completion_space.is_none() {
+                    self.before_word_completion_typing()
+                } else {
+                    None
+                };
                 if let Some(space) = completion_space {
                     self.draft.textarea.replace_range(space..space + 1, "");
                 }
-                self.insert_str(ch.to_string().as_str());
+                self.insert_str_at_target(
+                    self.draft.textarea.edit_target(),
+                    ch.encode_utf8(&mut [0; 4]),
+                    ShellPrefixHandling::Interpret,
+                );
+                self.after_word_completion_typing(typed_edit, ch);
                 if started_edit || !self.draft.textarea.is_vim_enabled() {
                     self.finish_edit();
                 }
@@ -222,6 +233,7 @@ impl ChatComposer {
         shell_prefix: ShellPrefixHandling,
     ) -> bool {
         self.word_completion.clear_preview();
+        self.word_completion.clear_typing();
         self.draft.skill_completion_space = None;
         let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
         let pasted = sanitize_user_text(pasted.into());

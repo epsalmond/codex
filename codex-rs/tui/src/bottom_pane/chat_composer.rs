@@ -66,7 +66,7 @@
 //!
 //! # Completion and Popup Dismissal
 //!
-//! All completion suggestions render above the composer and preserve its footer.
+//! Completion menus render above the composer and preserve its footer.
 //! Owned transcript frames overlay suggestions with blank rows above and below, without reserving
 //! layout space. Those rows show scroll arrows when suggestions extend beyond the visible menu.
 //! Warning and transcript views hide suggestions without losing the draft, query, or selection.
@@ -101,6 +101,9 @@
 //! preview shares the real draft's wrapping and cursor and leaves submission text untouched.
 //! Plain Tab or Right accepts the visible suffix as one draft edit. Tab adds a space at the end
 //! of the draft. Popups, paste detection, and active submission queues keep their key handling.
+//! A word finished by typing a separator or submitting can enter the local vocabulary once its
+//! characters have been classified as ordinary typing. Pasted, restored, or completed text does
+//! not enter this vocabulary.
 //!
 //! # History Navigation (↑/↓)
 //!
@@ -1339,7 +1342,6 @@ impl ChatComposer {
     }
 
     pub(crate) fn record_local_user_message_history(&mut self, entry: HistoryEntry) {
-        self.word_completion.observe_prompt(&entry.text);
         self.history.record_local_submission(entry);
     }
 
@@ -1661,6 +1663,7 @@ impl ChatComposer {
         shell_prefix: ShellPrefixHandling,
     ) {
         self.word_completion.clear_preview();
+        self.word_completion.clear_typing();
         if !self.sparkle.history_preview {
             if local_image_paths.is_empty() {
                 self.note_sparkle_replaced_text(&text);
@@ -2125,7 +2128,6 @@ impl ChatComposer {
     }
 
     fn handle_key_event_inner(&mut self, key_event: KeyEvent) -> (InputResult, bool) {
-        let word_completion = self.word_completion.take_preview();
         if self.history_search.is_none()
             && !self.popups.active()
             && self.draft.textarea.wants_vim_search_key(key_event)
@@ -2138,10 +2140,12 @@ impl ChatComposer {
         }
 
         if self.handle_edit_history_key(key_event) {
+            self.word_completion.clear_typing();
             return (InputResult::None, true);
         }
 
         if Self::is_history_search_key(&key_event, &self.history_search_previous_keys) {
+            self.word_completion.clear_typing();
             return self.begin_history_search();
         }
 
@@ -2149,9 +2153,7 @@ impl ChatComposer {
             return (InputResult::None, true);
         }
 
-        if let Some(completion) = word_completion
-            && self.try_accept_word_completion(key_event, completion)
-        {
+        if self.try_accept_word_completion(key_event) {
             return (InputResult::None, true);
         }
 
@@ -2214,7 +2216,7 @@ impl ChatComposer {
         if self.draft.disable_paste_burst {
             // When burst detection is disabled, treat IME/non-ASCII input as normal typing.
             // In particular, do not retro-capture or buffer already-inserted prefix text.
-            self.draft.textarea.input(input);
+            self.input_with_word_completion_typing(input);
             let text_after = self.draft.textarea.text();
             self.draft
                 .pending_pastes
@@ -2276,7 +2278,7 @@ impl ChatComposer {
             self.apply_paste(pasted);
         }
         let elements_before = self.draft.textarea.element_payloads();
-        self.draft.textarea.input(input);
+        self.input_with_word_completion_typing(input);
         self.reconcile_deleted_elements(elements_before);
         (InputResult::None, true)
     }
@@ -3198,6 +3200,7 @@ impl ChatComposer {
         slash_validation: SlashValidation,
         pending_paste_handling: PendingPasteHandling,
     ) -> Option<(String, Vec<TextElement>)> {
+        let completed_word = self.word_completion_before_submission();
         let mut text = self.current_text();
         let original_input = text.clone();
         let original_text_elements = self.current_text_elements();
@@ -3285,7 +3288,9 @@ impl ChatComposer {
         }
         self.draft.recent_submission_mention_bindings = original_mention_bindings.clone();
         if record_history && (!text.is_empty() || !self.attachments.is_empty()) {
-            self.word_completion.observe_prompt(&text);
+            if let Some(word) = completed_word {
+                self.remember_completed_word(&word);
+            }
             let preserve_literal_paste = self.slash_commands_enabled()
                 && text.starts_with('!')
                 && !original_input.trim_start().starts_with('!');
@@ -3974,6 +3979,7 @@ impl ChatComposer {
             && !self.draft.textarea.is_vim_operator_pending()
             && self.vim_normal_keymap.repeat_last_change.is_pressed(input)
         {
+            self.word_completion.clear_typing();
             self.draft.textarea.set_cursor(self.draft.textarea.cursor());
             if let Some(edits) = self.draft.textarea.begin_vim_repeat() {
                 for edit in edits {
@@ -3992,9 +3998,9 @@ impl ChatComposer {
                 self.draft.textarea.finish_vim_repeat();
             }
         } else {
+            let before_len = self.draft.textarea.text().len();
+            self.input_with_word_completion_typing(input);
             let textarea = &mut self.draft.textarea;
-            let before_len = textarea.text().len();
-            textarea.input(input);
             // Check that the key inserted punctuation, since an editor binding can consume it.
             if let Some((space, ch)) = completion_punctuation
                 && textarea.text().len() == before_len + ch.len_utf8()
@@ -4005,6 +4011,7 @@ impl ChatComposer {
                     .is_some_and(|suffix| suffix.starts_with(ch))
             {
                 textarea.replace_range(space..space + 1, "");
+                self.word_completion.clear_typing();
             }
             vim_register::sync(self);
         }
@@ -4529,6 +4536,7 @@ impl ChatComposer {
         self.has_focus = has_focus;
         if !has_focus {
             self.word_completion.clear_preview();
+            self.word_completion.clear_typing();
         }
     }
 
@@ -4536,6 +4544,7 @@ impl ChatComposer {
     pub(crate) fn set_input_enabled(&mut self, enabled: bool, placeholder: Option<String>) {
         if !enabled {
             self.word_completion.clear_preview();
+            self.word_completion.clear_typing();
         }
         self.draft.input_enabled = enabled;
         self.draft.input_disabled_placeholder = if enabled { None } else { placeholder };

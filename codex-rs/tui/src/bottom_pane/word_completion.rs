@@ -240,12 +240,23 @@ fn final_prose_token(draft_before_token_end: &str) -> Option<(&str, &str, &str)>
 }
 
 pub(super) fn finished_prose_word(draft_before_boundary: &str) -> Option<&str> {
-    let (_, _, word) = final_prose_token(draft_before_boundary)?;
+    if draft_before_boundary.len() > MAX_DRAFT_BYTES {
+        return None;
+    }
+    let line = prose_lines(draft_before_boundary).last()??;
+    let word = prose_word(line.rsplit(char::is_whitespace).next()?)?;
     can_learn(word).then_some(word)
 }
 
 pub(super) fn is_word_character(ch: char) -> bool {
     ch.is_alphabetic() || matches!(ch, '\'' | '’')
+}
+
+pub(super) fn is_closing_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '”' | '’' | '\''
+    )
 }
 
 fn is_opening_punctuation(ch: char) -> bool {
@@ -270,10 +281,10 @@ fn can_learn(word: &str) -> bool {
         && chars.all(|ch| is_word_character(ch) && !ch.is_uppercase())
 }
 
-fn prose_word(token: &str) -> Option<&str> {
+pub(super) fn prose_word(token: &str) -> Option<&str> {
     let word = token
         .trim_start_matches(is_opening_punctuation)
-        .trim_end_matches(['.', ',', '!', '?', ';', ':', ')', ']', '"', '”', '’', '\'']);
+        .trim_end_matches(is_closing_punctuation);
     is_prose_word(word).then_some(word)
 }
 

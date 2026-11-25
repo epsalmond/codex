@@ -375,9 +375,24 @@ impl BottomPane {
         self.composer.mention_usage = MentionUsage::load(codex_home, persistence);
     }
 
-    pub(crate) fn set_word_completion_enabled(&mut self, enabled: bool) {
-        self.composer.set_word_completion_enabled(enabled);
+    pub(crate) fn configure_word_completion(
+        &mut self,
+        enabled: bool,
+        codex_home: &std::path::Path,
+        persistence: codex_config::types::HistoryPersistence,
+    ) {
+        self.composer
+            .configure_word_completion(enabled, codex_home, persistence);
         self.request_redraw();
+    }
+
+    pub(crate) fn inherit_word_completion(&mut self, previous: &mut Self) {
+        self.composer
+            .inherit_word_completion(&mut previous.composer);
+    }
+
+    pub(crate) async fn flush_word_completion(&mut self) {
+        self.composer.flush_word_completion().await;
     }
 
     pub(crate) fn mention_usage_mut(&mut self) -> &mut MentionUsage {

@@ -508,8 +508,11 @@ impl App {
         self.chat_widget.local_settings.tui.session_picker_view =
             self.local_settings.tui.session_picker_view;
         self.chat_widget.local_settings.tui.resume_cwd = self.local_settings.tui.resume_cwd;
-        self.chat_widget
-            .set_word_completion_enabled(self.local_settings.tui.word_completion);
+        self.chat_widget.configure_word_completion(
+            self.local_settings.tui.word_completion,
+            self.local_settings.history.persistence,
+            config.ephemeral,
+        );
         self.chat_widget.local_settings.tui.status_line_provider =
             self.local_settings.tui.status_line_provider.clone();
         self.config = config;
