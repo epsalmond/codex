@@ -10,8 +10,12 @@ For a full configuration reference, see [this documentation](https://developers.
 
 The interactive terminal composer suggests the rest of a word while you type.
 It starts with a built-in English vocabulary and uses nearby words in the draft
-to rank matches. As you submit prompts, it also learns recent words in memory.
-Word completion is enabled by default and runs locally without model requests.
+to rank matches. Finishing an uncommon word by hand lets the composer suggest
+its spelling the next time you type its prefix. It keeps up to 512 such words in
+your Codex home in `word_completion_history.json`, with their original casing.
+With `history.persistence = "none"`, newly learned words stay in memory for
+the current session. Word completion is enabled by default and runs locally
+without model requests.
 
 To turn word completion off, add this to `config.toml`:
 

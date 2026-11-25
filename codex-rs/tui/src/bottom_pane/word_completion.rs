@@ -1,23 +1,27 @@
 //! Prefix-constrained, local completion for prose in the chat composer.
 //!
 //! A frequency-ranked English vocabulary and authored phrases support fresh
-//! sessions. A bounded window of prompt words adapts without retaining
-//! transcripts or doing any I/O.
+//! sessions. A bounded vocabulary of manually typed words personalizes future
+//! completions without retaining prompts.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::LazyLock;
+
+use codex_config::types::HistoryPersistence;
+
+#[path = "word_completion_store.rs"]
+mod store;
 
 const VOCABULARY: &str = include_str!("../../assets/word_completion/words.txt");
 const COMMON_ENGLISH: &str = include_str!("../../assets/word_completion/moby-frequency.txt");
 const PHRASES: &str = include_str!("../../assets/word_completion/phrases.txt");
 const MAX_DRAFT_BYTES: usize = 16 * 1024;
-const RECENT_PROMPT_LIMIT: usize = 8;
-const RECENT_WORD_LIMIT: usize = 128;
 const MIN_PREFIX_CHARS: usize = 3;
 const MAX_WORD_BYTES: usize = 64;
+const MAX_LEARNED_WORD_BYTES: usize = 32;
 
 type Followers = HashMap<&'static str, u32>;
 
@@ -87,40 +91,31 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub(super) struct WordCompleter {
-    recent_prompts: VecDeque<Vec<String>>,
+    learned: store::LearnedWords,
 }
 
 impl WordCompleter {
-    pub(super) fn observe_prompt(&mut self, prompt: &str) {
-        // A clipped prompt could start inside code or in the middle of a token.
-        if prompt.len() > MAX_DRAFT_BYTES {
-            return;
+    pub(super) fn configure(&mut self, codex_home: &Path, persistence: HistoryPersistence) {
+        self.learned.configure(codex_home, persistence);
+    }
+
+    pub(super) fn inherit(&mut self, previous: &mut Self) {
+        self.learned.inherit(&mut previous.learned);
+    }
+
+    pub(super) async fn flush(&mut self) {
+        self.learned.flush().await;
+    }
+
+    pub(super) fn observe_word(&mut self, word: &str) {
+        if can_learn(word) && !PRIOR.words.contains_key(word.to_lowercase().as_str()) {
+            self.learned.record(word);
         }
-        let words = prose_lines(prompt)
-            .flatten()
-            .flat_map(str::split_whitespace)
-            .filter_map(prose_word)
-            .filter(|word| word.chars().count() > MIN_PREFIX_CHARS)
-            .take(RECENT_WORD_LIMIT)
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>();
-        if words.is_empty() {
-            return;
-        }
-        if self.recent_prompts.len() == RECENT_PROMPT_LIMIT {
-            self.recent_prompts.pop_front();
-        }
-        self.recent_prompts.push_back(words);
     }
 
     pub(super) fn predict(&self, draft_before_cursor: &str) -> Option<String> {
-        if draft_before_cursor.len() > MAX_DRAFT_BYTES {
-            return None;
-        }
-        let line = prose_lines(draft_before_cursor).last()??;
-        let token = line.rsplit(char::is_whitespace).next()?;
-        let prefix = token.trim_start_matches(is_opening_punctuation);
-        if !is_prose_word(prefix) || prefix.chars().count() < MIN_PREFIX_CHARS {
+        let (line, token, prefix) = final_prose_token(draft_before_cursor)?;
+        if prefix.chars().count() < MIN_PREFIX_CHARS {
             return None;
         }
         let uppercase = prefix
@@ -185,11 +180,23 @@ impl WordCompleter {
                 *scores.entry(word).or_default() += 12;
             }
         }
-        for (index, prompt) in self.recent_prompts.iter().rev().enumerate() {
-            let weight = if index < 2 { 10 } else { 5 };
-            for word in prompt.iter().filter(|word| word.starts_with(&key)) {
-                *scores.entry(word.clone()).or_default() += weight;
+        let mut learned_surfaces = HashMap::new();
+        for (index, surface) in self.learned.recent().enumerate() {
+            if surface.is_ascii()
+                && !surface
+                    .get(..key.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&key))
+            {
+                continue;
             }
+            let word = surface.to_lowercase();
+            if !word.starts_with(&key) || learned_surfaces.contains_key(&word) {
+                continue;
+            }
+            let weight = if index < 16 { 80 } else { 64 };
+            let case_match = 12 * u32::from(surface.starts_with(prefix));
+            *scores.entry(word.clone()).or_default() += weight + case_match;
+            learned_surfaces.insert(word, surface);
         }
 
         let total: u32 = scores.values().sum();
@@ -207,6 +214,12 @@ impl WordCompleter {
         if word == &key || *score < runner_up * 2 || (*score < 24 && score * 2 < total) {
             return None;
         }
+        if let Some(suffix) = learned_surfaces
+            .get(word)
+            .and_then(|surface| surface.strip_prefix(prefix))
+        {
+            return Some(suffix.to_owned());
+        }
         let suffix = word.strip_prefix(&key)?;
         Some(if uppercase {
             suffix.to_uppercase()
@@ -214,6 +227,21 @@ impl WordCompleter {
             suffix.to_owned()
         })
     }
+}
+
+fn final_prose_token(draft_before_token_end: &str) -> Option<(&str, &str, &str)> {
+    if draft_before_token_end.len() > MAX_DRAFT_BYTES {
+        return None;
+    }
+    let line = prose_lines(draft_before_token_end).last()??;
+    let token = line.rsplit(char::is_whitespace).next()?;
+    let word = token.trim_start_matches(is_opening_punctuation);
+    is_prose_word(word).then_some((line, token, word))
+}
+
+pub(super) fn finished_prose_word(draft_before_boundary: &str) -> Option<&str> {
+    let (_, _, word) = final_prose_token(draft_before_boundary)?;
+    can_learn(word).then_some(word)
 }
 
 pub(super) fn is_word_character(ch: char) -> bool {
@@ -230,6 +258,18 @@ fn is_prose_word(word: &str) -> bool {
         && word.chars().all(is_word_character)
 }
 
+fn can_learn(word: &str) -> bool {
+    if word.len() > MAX_LEARNED_WORD_BYTES
+        || word.chars().count() <= MIN_PREFIX_CHARS
+        || !word.ends_with(char::is_alphabetic)
+    {
+        return false;
+    }
+    let mut chars = word.chars();
+    chars.next().is_some_and(char::is_alphabetic)
+        && chars.all(|ch| is_word_character(ch) && !ch.is_uppercase())
+}
+
 fn prose_word(token: &str) -> Option<&str> {
     let word = token
         .trim_start_matches(is_opening_punctuation)
@@ -237,10 +277,28 @@ fn prose_word(token: &str) -> Option<&str> {
     is_prose_word(word).then_some(word)
 }
 
-/// Return the usable prose at the end of each line, tracking Markdown fences.
+/// Return the usable prose at the end of each line, tracking Markdown code spans.
 fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
     let mut fence = None;
-    text.split('\n').map(move |line| {
+    let mut inline_width = None;
+    text.split('\n').map(move |mut line| {
+        let mut quote_depth = 0;
+        while fence.is_none_or(|(_, _, depth)| quote_depth < depth) {
+            if line.starts_with('\t') || line.starts_with("    ") {
+                break;
+            }
+            let Some(quoted) = line.trim_start_matches(' ').strip_prefix('>') else {
+                break;
+            };
+            line = quoted.strip_prefix(' ').unwrap_or(quoted);
+            quote_depth += 1;
+        }
+        if fence.is_some_and(|(_, _, depth)| quote_depth < depth) {
+            fence = None;
+        }
+        if line.trim().is_empty() {
+            inline_width = None;
+        }
         if line.starts_with('\t') || line.starts_with("    ") {
             return None;
         }
@@ -253,8 +311,11 @@ fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
                 .count();
             if length >= 3 {
                 match fence {
-                    None => fence = Some((marker, length)),
-                    Some((open, width))
+                    None => {
+                        fence = Some((marker, length, quote_depth));
+                        inline_width = None;
+                    }
+                    Some((open, width, _))
                         if open == marker
                             && length >= width
                             && line[length..].trim().is_empty() =>
@@ -269,13 +330,12 @@ fn prose_lines(text: &str) -> impl Iterator<Item = Option<&str>> {
         if fence.is_some() || line.starts_with(['/', '!', '$']) {
             return None;
         }
-        prose_after_inline_code(line)
+        prose_after_inline_code(line, &mut inline_width)
     })
 }
 
-fn prose_after_inline_code(line: &str) -> Option<&str> {
+fn prose_after_inline_code<'a>(line: &'a str, open_width: &mut Option<usize>) -> Option<&'a str> {
     let mut runs = line.match_indices('`').peekable();
-    let mut open_width = None;
     let mut prose_start = 0;
     while let Some((start, _)) = runs.next() {
         let mut end = start + 1;
@@ -283,10 +343,10 @@ fn prose_after_inline_code(line: &str) -> Option<&str> {
             end += 1;
         }
         let width = end - start;
-        match open_width {
-            None => open_width = Some(width),
+        match *open_width {
+            None => *open_width = Some(width),
             Some(open) if open == width => {
-                open_width = None;
+                *open_width = None;
                 prose_start = end;
             }
             _ => {}
