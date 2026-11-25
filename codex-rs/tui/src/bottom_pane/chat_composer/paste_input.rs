@@ -26,6 +26,7 @@ impl ChatComposer {
         text: &str,
         shell_prefix: ShellPrefixHandling,
     ) {
+        self.word_completion.clear_preview();
         self.draft.skill_completion_space = None;
         if !text.is_empty() && self.sparkle.draft.get() == sparkle::SparkleDraft::Untouched {
             self.dismiss_sparkle();
@@ -220,6 +221,7 @@ impl ChatComposer {
         pasted: String,
         shell_prefix: ShellPrefixHandling,
     ) -> bool {
+        self.word_completion.clear_preview();
         self.draft.skill_completion_space = None;
         let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
         let pasted = sanitize_user_text(pasted.into());

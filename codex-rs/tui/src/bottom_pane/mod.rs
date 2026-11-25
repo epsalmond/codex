@@ -236,6 +236,7 @@ mod textarea;
 pub(crate) use textarea::TextArea;
 pub(crate) use textarea::TextAreaState;
 mod unified_exec_footer;
+mod word_completion;
 pub(crate) use feedback_note_view::FeedbackNoteView;
 pub(crate) use hooks_browser_view::HooksBrowserView;
 pub(crate) use selection_tabs::SelectionTab;
@@ -372,6 +373,11 @@ impl BottomPane {
         persistence: codex_config::types::HistoryPersistence,
     ) {
         self.composer.mention_usage = MentionUsage::load(codex_home, persistence);
+    }
+
+    pub(crate) fn set_word_completion_enabled(&mut self, enabled: bool) {
+        self.composer.set_word_completion_enabled(enabled);
+        self.request_redraw();
     }
 
     pub(crate) fn mention_usage_mut(&mut self) -> &mut MentionUsage {
@@ -2684,6 +2690,7 @@ impl BottomPane {
                 && options.footer.is_none()
                 && !options.separate_status_line
                 && !options.is_dialog_backdrop
+                && !options.unfocused
                 && options.command_popup_placement == CommandPopupPlacement::AboveComposer
             {
                 RenderableItem::Borrowed(&self.composer)

@@ -142,6 +142,11 @@ impl ChatComposer {
 
     /// Dispatch after preparation and rendering have refreshed the viewport.
     pub(crate) fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+        let event = if self.draft.textarea.contains_mouse(event) {
+            self.word_completion.unproject_mouse(event)
+        } else {
+            event
+        };
         if self
             .draft
             .textarea
