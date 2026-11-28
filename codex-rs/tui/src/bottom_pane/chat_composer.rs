@@ -99,8 +99,9 @@
 //! command dispatch dismisses completion immediately when it clears the draft.
 //! While editing prose, a local word completer can paint a dim suffix at the caret. The
 //! preview shares the real draft's wrapping and cursor and leaves submission text untouched.
-//! Plain Tab or Right accepts the visible suffix as one draft edit. Tab adds a space at the end
-//! of the draft. Popups, paste detection, and active submission queues keep their key handling.
+//! Plain Right accepts the visible suffix as one draft edit. While idle, Tab can also accept it
+//! and adds a space at the end of the draft. During a task, Tab queues the draft. Popups and
+//! paste detection keep their key handling.
 //! A word finished by typing a separator or submitting can enter the local vocabulary once its
 //! characters have been classified as ordinary typing. Pasted, restored, or completed text does
 //! not enter this vocabulary.
@@ -4564,7 +4565,7 @@ impl ChatComposer {
     }
 
     pub fn set_task_running(&mut self, running: bool) {
-        if running {
+        if self.is_task_running != running {
             self.word_completion.clear_preview();
         }
         self.is_task_running = running;

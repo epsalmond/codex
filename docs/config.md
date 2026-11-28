@@ -17,6 +17,9 @@ With `history.persistence = "none"` or in an ephemeral session, newly learned
 words stay in memory. Word completion is enabled by default and runs locally
 without model requests.
 
+Use Right to accept a visible suggestion. When Codex is idle, Tab can also
+accept it. During a task, Tab queues the text you typed.
+
 To turn word completion off, add this to `config.toml`:
 
 ```toml

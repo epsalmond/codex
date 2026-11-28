@@ -140,17 +140,31 @@ fn word_completion_clips_at_graphemes_on_a_wrapped_row() {
 }
 
 #[test]
-fn word_completion_keeps_existing_queue_and_opt_out_behavior() {
+fn word_completion_during_a_task_accepts_right_and_keeps_tab_for_queueing() {
     let mut composer = composer_with_vocabulary();
-    set_draft(&mut composer, "Check qzor", "Check qzor".len());
-    render(&composer, /*width*/ 50);
     composer.set_task_running(/*running*/ true);
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    let (buffer, (x, y)) = render(&composer, /*width*/ 50);
+    assert_eq!(buffer[(x, y)].symbol(), "n");
+    assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
+    assert!(matches!(
+        key(&mut composer, KeyCode::Right),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind");
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    let (buffer, (x, y)) = render(&composer, /*width*/ 50);
+    assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
     assert!(matches!(
         key(&mut composer, KeyCode::Tab),
         InputResult::Queued { text, .. } if text == "Check qzor"
     ));
+}
 
-    composer.set_task_running(/*running*/ false);
+#[test]
+fn word_completion_opt_out_preserves_idle_tab_submission() {
+    let mut composer = composer_with_vocabulary();
     set_draft(&mut composer, "Check qzor", "Check qzor".len());
     render(&composer, /*width*/ 50);
     composer.configure_word_completion(

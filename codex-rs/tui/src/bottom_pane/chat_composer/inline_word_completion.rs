@@ -191,7 +191,6 @@ impl ChatComposer {
             || !self.has_focus
             || !self.draft.input_enabled
             || self.blocks_direct_input
-            || self.is_task_running
             || self.queue_submissions
             || self.draft.is_bash_mode
             || self.popups.restricted_input_mode.is_some()
@@ -250,7 +249,7 @@ impl ChatComposer {
         key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()
             && match key.code {
-                KeyCode::Tab => self.queue_keys.is_pressed(key),
+                KeyCode::Tab => !self.is_task_running && self.queue_keys.is_pressed(key),
                 KeyCode::Right => {
                     self.editor_keymap.move_right.is_pressed(key)
                         && !self.submit_keys.is_pressed(key)
