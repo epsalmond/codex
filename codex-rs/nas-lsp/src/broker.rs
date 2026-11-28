@@ -841,6 +841,7 @@ mod tests {
         let app = root.path().join(&project);
         fs::create_dir(root.path().join(".git")).expect("checkout marker");
         fs::create_dir_all(app.join("src")).expect("project source directory");
+        fs::write(app.join("Cargo.toml"), "[workspace]\n").expect("Cargo manifest");
         fs::write(app.join("src/lib.rs"), "pub fn value() {}\n").expect("Rust source");
         config.indexed_workspaces.push(index::IndexConfig {
             id: "indexed_rust".into(),
@@ -853,7 +854,7 @@ mod tests {
             generated_dirs: vec![PathBuf::from("codex-rs/target")],
         });
         let mut request = request(&config);
-        let broker = Broker::new(config).expect("broker with live Python and indexed Rust");
+        let broker = Broker::new(config.clone()).expect("broker with live Python and indexed Rust");
         for path in [
             "outside.rs",
             ".cargo/config.toml",
@@ -875,6 +876,26 @@ mod tests {
             assert_eq!(route.workspace.language, "rust");
             assert_eq!(route.path, "codex-rs/src/lib.rs");
         }
+
+        let mut live = (*config.workspaces[0]).clone();
+        live.language = "rust".into();
+        live.args.clear();
+        live.source_extensions = vec!["rs".into()];
+        live.readiness = Readiness::RustAnalyzerProject;
+        live.rustc = Some(live.executable.clone());
+        for overlap in [root.path(), app.as_path(), app.join("src").as_path()] {
+            live.root = overlap.to_owned();
+            config.workspaces = vec![Arc::new(live.clone())];
+            assert_eq!(
+                config.validate().unwrap_err().to_string(),
+                "overlapping live and managed Rust workspace roots"
+            );
+        }
+        let separate = root.path().join("other-rust");
+        fs::create_dir(&separate).expect("disjoint Rust root");
+        live.root = separate;
+        config.workspaces = vec![Arc::new(live)];
+        assert!(Broker::new(config).is_ok());
     }
 
     #[test]

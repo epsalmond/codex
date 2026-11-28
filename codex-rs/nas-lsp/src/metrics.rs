@@ -190,12 +190,14 @@ fn reason_label(reason: Option<&str>) -> &'static str {
         "files_changed_during_query",
         "index_generation_changed",
         "index_not_built",
+        "index_scope_partial",
         "index_source_not_covered",
         "indexing",
         "invalid_cwd",
         "invalid_path",
         "invalid_position",
         "invalid_request",
+        "invalid_rust_project_manifest",
         "invalid_source_path",
         "pool_full",
         "query_limit",
@@ -205,7 +207,9 @@ fn reason_label(reason: Option<&str>) -> &'static str {
         "server_not_ready",
         "server_unavailable",
         "source_unavailable",
+        "unregistered_cargo_config",
         "unregistered_workspace",
+        "unsupported_ancestor_rust_input",
         "unsupported_source",
         "worker_lost",
         "worker_queue_full",
@@ -235,6 +239,12 @@ mod tests {
         metrics.record(key, Status::Ok, None, Duration::from_millis(25));
         metrics.record(key, Status::Ok, None, Duration::from_millis(700));
         metrics.record(
+            ("operator", "rust", "references"),
+            Status::Ok,
+            Some("index_scope_partial"),
+            Duration::from_millis(50),
+        );
+        metrics.record(
             key,
             Status::Unavailable,
             Some("/private/unknown-project/source.rs"),
@@ -248,6 +258,9 @@ mod tests {
         )));
         assert!(text.contains(&format!(
             r#"{PREFIX}_lookups_total{{{labels},status="unavailable",reason="other"}} 1"#
+        )));
+        assert!(text.contains(&format!(
+            r#"{PREFIX}_lookups_total{{traffic="operator",language="rust",operation="references",status="ok",reason="index_scope_partial"}} 1"#
         )));
         for (bucket, count) in [("0.01", 0), ("0.25", 1), ("1", 2), ("+Inf", 2)] {
             assert!(text.contains(&format!(
