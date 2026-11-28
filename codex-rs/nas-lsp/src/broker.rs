@@ -831,8 +831,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn managed_rust_index_only_routes_rust_source_in_its_project() {
+    #[tokio::test]
+    async fn managed_rust_index_only_routes_rust_source_in_its_project() {
         let (root, mut config) = fixture();
         let index_dir = tempfile::tempdir().expect("private index directory");
         fs::set_permissions(index_dir.path(), fs::Permissions::from_mode(0o700))
@@ -853,7 +853,10 @@ mod tests {
             inputs: vec![project, PathBuf::from(".cargo/config.toml")],
             generated_dirs: vec![PathBuf::from("codex-rs/target")],
         });
-        let mut request = request(&config);
+        Arc::make_mut(&mut config.workspaces[0]).executable =
+            index_dir.path().join("missing-pyrefly");
+        let python_request = request(&config);
+        let mut request = python_request.clone();
         let broker = Broker::new(config.clone()).expect("broker with live Python and indexed Rust");
         for path in [
             "outside.rs",
@@ -877,6 +880,14 @@ mod tests {
             assert_eq!(route.path, "codex-rs/src/lib.rs");
         }
 
+        let cargo_manifest = app.join("Cargo.toml");
+        fs::remove_file(&cargo_manifest).expect("temporarily missing Rust manifest");
+        fs::write(root.path().join("Cargo.toml"), "[workspace]\n")
+            .expect("unexpected ancestor manifest");
+        let broker = Broker::new(config.clone()).expect("other language can still start");
+        let python = broker.query(python_request, CancellationToken::new()).await;
+        assert_eq!(python.reason.as_deref(), Some("server_unavailable"));
+
         let mut live = (*config.workspaces[0]).clone();
         live.language = "rust".into();
         live.args.clear();
@@ -893,9 +904,11 @@ mod tests {
         }
         let separate = root.path().join("other-rust");
         fs::create_dir(&separate).expect("disjoint Rust root");
-        live.root = separate;
+        live.root = separate.clone();
         config.workspaces = vec![Arc::new(live)];
-        assert!(Broker::new(config).is_ok());
+        let broker = Broker::new(config).expect("disjoint live and managed Rust roots");
+        request.cwd = separate;
+        assert!(broker.indexed_workspace(&request).is_none());
     }
 
     #[test]

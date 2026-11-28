@@ -144,10 +144,6 @@ impl IndexConfig {
             return Err(invalid("index checkout must have Git worktree metadata"));
         }
         RootIdentity::read(&self.checkout.join(&self.project))?;
-        if self.language == "rust" {
-            let root = Self::checkout_directory(&self.checkout).map_err(invalid)?;
-            self.check_rust_project(&root).map_err(invalid)?;
-        }
         if let Some(prepared) = &self.prepared {
             prepared.validate(&self.checkout)?;
         }
@@ -723,7 +719,7 @@ async fn lookup(
     check_root()?;
     let mut response = NavigationResponse::ok(locations);
     response.truncated = truncated;
-    if config.language == "rust" && !definition_only {
+    if config.language == "rust" && (!definition_only || response.locations.is_empty()) {
         // The producer can index a subset of the workspace and build targets.
         response.truncated = true;
         response.reason = Some("index_scope_partial".to_owned());
@@ -915,10 +911,7 @@ pub(crate) mod tests {
                 config.manifest(deadline),
                 Err("unsupported_ancestor_rust_input")
             );
-            assert_eq!(
-                config.validate().unwrap_err().to_string(),
-                "unsupported_ancestor_rust_input"
-            );
+            config.validate().unwrap();
             fs::remove_file(path).unwrap();
         }
         assert_eq!(config.manifest(deadline).unwrap(), baseline);
@@ -926,19 +919,17 @@ pub(crate) mod tests {
         config.project = "codex-rs/src".into();
         config.inputs = vec![config.project.clone()];
         config.generated_dirs.clear();
+        config.validate().unwrap();
         assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "invalid_rust_project_manifest"
+            config.manifest(deadline),
+            Err("invalid_rust_project_manifest")
         );
         fs::write(
             config.checkout.join("codex-rs/src/Cargo.toml"),
             "[package]\nname = \"member\"\n",
         )
         .unwrap();
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "unsupported_ancestor_rust_input"
-        );
+        config.validate().unwrap();
         assert_eq!(
             config.manifest(deadline),
             Err("unsupported_ancestor_rust_input")
@@ -1186,6 +1177,9 @@ pub(crate) mod tests {
             empty_references.reason.as_deref(),
             Some("index_scope_partial")
         );
+        request.operation = Operation::Definition;
+        let empty_definition = lookup(&config, &identity, &request, &work).await.unwrap();
+        assert_eq!(empty_definition, empty_references);
 
         for input in [
             ".cargo/config.toml",
@@ -1202,6 +1196,17 @@ pub(crate) mod tests {
             assert!(stale.locations.is_empty());
             fs::write(path, original).unwrap();
         }
+
+        let ancestor_manifest = config.checkout.join("Cargo.toml");
+        fs::write(ancestor_manifest, "[workspace]\n").unwrap();
+        let stale = lookup(&config, &identity, &request, &work)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.status, Status::Stale);
+        assert_eq!(
+            stale.reason.as_deref(),
+            Some("unsupported_ancestor_rust_input")
+        );
     }
 
     #[tokio::test]
