@@ -174,7 +174,7 @@ A missing registered executable is allowed at startup and produces
 
 ### Managed project indexes
 
-A large Python or TypeScript project can register an offline occurrence index
+A large Python, TypeScript, or Rust project can register an offline occurrence index
 in the same broker. The producer uses a pinned compiler in an isolated
 checkout snapshot. The broker reads its private SQLite artifact. Navigation
 calls never launch a compiler or load project plugins for these entries.
@@ -193,9 +193,9 @@ Use a canonical checkout directory and a private owner-only database directory
 outside it. `project` selects the primary subproject for routing. `inputs`
 includes the subproject and any explicitly admitted shared source and project
 configuration inputs. Use `project = ""` for a standalone checkout. With `inputs = [""]`,
-its scan starts at the checkout root. The manifest reads only source for the
-chosen language and named language configuration/lockfile types. It skips
-Git metadata, the standard worktree directory and local dependency caches.
+its scan starts at the checkout root. The manifest skips Git metadata, the
+standard worktree directory and local dependency caches. For Python and
+TypeScript, it reads language source and named configuration and lockfiles.
 For TypeScript, explicitly list any other JSON files the producer uses, including
 inherited compiler configuration and imported JSON source.
 When the producer resolves imports against package source, `generated_dirs`
@@ -205,6 +205,51 @@ The managed profile bounds scans to 20,000 files, 80,000 directory entries,
 4 MiB per input, 192 MiB total, and 128 directory levels. Its index limit is
 2 GiB. The broker's query, deadline, framing, and kernel resource limits still
 apply.
+
+For Rust, set `project` to the Cargo workspace root or standalone package root
+and register that directory as an input. Use disjoint project roots for
+managed Rust and live rust-analyzer. The manifest hashes regular files under
+the Cargo root, including Cargo manifests, lockfiles, toolchain settings, and
+assets used by `include_bytes!` or `include_str!`. It skips the exact names
+`.git`, `.worktrees`, `.venv`, `node_modules`, `.next`, `__pycache__`, and
+`vendor` at any depth, plus paths listed in `generated_dirs`. Use
+`generated_dirs` for the Cargo build output tree. Register ancestor Cargo
+configuration files inside the checkout explicitly. The two possible names,
+`.cargo/config` and `.cargo/config.toml`, may be registered before they exist.
+Adding a registered file changes the fingerprint. A missing project manifest,
+a Cargo manifest, lockfile, or toolchain file in an ancestor inside the
+checkout, an unregistered ancestor Cargo configuration, or an in-scope
+nonregular input such as a symlink, socket, or FIFO makes a Rust lookup fail
+closed. Each successful request scans the saved inputs before and after the
+lookup. Cold scans of large checkouts can exceed the request deadline.
+
+Publish Rust indexes only from a sealed, read-only virtual source tree
+populated with exactly the broker manifest's saved files. Isolate the
+producer from the host checkout and its parent directories. Use a reviewed,
+pinned crate graph, dependency bundle, and sysroot. Run the analyzer without
+Cargo, build scripts, or procedural macro execution and without access to the
+network. External workspace links, path dependencies, patched crates, and
+include assets must resolve within the sealed inputs or the pinned bundle.
+Source layouts that depend on other files are unsupported. Before publishing,
+verify that the analyzer cannot read the host checkout, its parent
+directories, or excluded checkout inputs.
+
+Only `.rs` files are eligible for Rust queries and result locations. A managed
+Rust producer can index a subset of the workspace and build targets. A
+successful reference lookup or a successful definition lookup with zero
+locations returns `reason: "index_scope_partial"` and `truncated: true`. Use
+source search to check additional workspace code or build targets.
+
+```toml
+[[indexed_workspaces]]
+id = "codex-rust"
+checkout = "/srv/navigation/codex"
+project = "codex-rs"
+language = "rust"
+inputs = ["codex-rs", ".cargo/config.toml", ".cargo/config"]
+generated_dirs = ["codex-rs/target"]
+database = "/srv/navigation/indexes/codex-rust.sqlite3"
+```
 
 You can pass a checkout-relative path or use a path relative to your current
 directory. If both files exist, the checkout-relative path takes precedence.
@@ -529,6 +574,7 @@ matching files. Text matches still need inspection to identify the right symbol.
 | Result | Interpretation and next step |
 | --- | --- |
 | `ok`, no locations, `truncated: false` | The qualified server returned no matching locations in the supported project scope. |
+| `ok`, `index_scope_partial` | A managed Rust reference result or empty definition result covers the indexed scope. Use search and file reads for the rest of the workspace. |
 | `indexing` or `stale` | Readiness or saved-generation validation did not complete; do not treat this as an empty answer. |
 | `busy` | A query, connection, queue, or resource-pressure limit prevented admission. |
 | `timeout` or `cancelled` | The operation did not complete; there is no complete location result. |

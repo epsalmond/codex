@@ -320,6 +320,15 @@ impl BrokerConfig {
         }
         for (index, workspace) in self.indexed_workspaces.iter().enumerate() {
             workspace.validate()?;
+            if workspace.language == "rust" {
+                let project = workspace.checkout.join(&workspace.project);
+                if self.workspaces.iter().any(|live| {
+                    live.language == "rust"
+                        && (live.root.starts_with(&project) || project.starts_with(&live.root))
+                }) {
+                    return Err(invalid("overlapping live and managed Rust workspace roots"));
+                }
+            }
             if !ids.insert(&workspace.id)
                 || self.indexed_workspaces[..index].iter().any(|other| {
                     workspace.database.is_some() && other.database == workspace.database
