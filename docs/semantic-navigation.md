@@ -230,9 +230,9 @@ pinned crate graph, dependency bundle, and sysroot. Run the analyzer without
 Cargo, build scripts, or procedural macro execution and without access to the
 network. External workspace links, path dependencies, patched crates, and
 include assets must resolve within the sealed inputs or the pinned bundle.
-Source layouts that depend on other files are unsupported. Qualify the
-producer before publishing by proving that it cannot read an excluded
-directory or a file outside the virtual source tree and pinned bundle.
+Source layouts that depend on other files are unsupported. Before publishing,
+verify that the analyzer cannot read the host checkout, its parent
+directories, or excluded checkout inputs.
 
 Only `.rs` files are eligible for Rust queries and result locations. A managed
 Rust producer can index a subset of the workspace and build targets. A
