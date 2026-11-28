@@ -4,6 +4,7 @@
 //! sessions. A bounded vocabulary of manually typed words personalizes future
 //! completions without retaining prompts.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -17,6 +18,7 @@ mod store;
 
 const VOCABULARY: &str = include_str!("../../assets/word_completion/words.txt");
 const COMMON_ENGLISH: &str = include_str!("../../assets/word_completion/moby-frequency.txt");
+const ENGLISH_FREQUENCIES: &str = include_str!("../../assets/word_completion/english-frequency.txt");
 const PHRASES: &str = include_str!("../../assets/word_completion/phrases.txt");
 const MAX_DRAFT_BYTES: usize = 16 * 1024;
 const MIN_PREFIX_CHARS: usize = 3;
@@ -34,6 +36,12 @@ struct Prior {
 
 static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
     let mut prior = Prior::default();
+    for line in ENGLISH_FREQUENCIES.lines().filter(|line| !line.starts_with('#')) {
+        let (word, weight) = line.split_once(' ').expect("word and frequency weight");
+        prior
+            .words
+            .insert(word, weight.parse().expect("valid frequency weight"));
+    }
     for (rank, word) in COMMON_ENGLISH
         .lines()
         .filter(|line| !line.starts_with('#'))
@@ -45,7 +53,11 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
             300..600 => 5,
             _ => 3,
         };
-        prior.words.insert(word, weight);
+        prior
+            .words
+            .entry(word)
+            .and_modify(|current| *current = (*current).max(weight))
+            .or_insert(weight);
     }
     for line in VOCABULARY.lines().filter(|line| !line.starts_with('#')) {
         let Some((weight, words)) = line.split_once(' ') else {
@@ -108,14 +120,20 @@ impl WordCompleter {
     }
 
     pub(super) fn observe_word(&mut self, word: &str) {
-        if can_learn(word) && !PRIOR.words.contains_key(word.to_lowercase().as_str()) {
+        if can_learn(word)
+            && PRIOR
+                .words
+                .get(word.to_lowercase().as_str())
+                .is_none_or(|&weight| weight <= 2)
+        {
             self.learned.record(word);
         }
     }
 
     pub(super) fn predict(&self, draft_before_cursor: &str) -> Option<String> {
         let (line, token, prefix) = final_prose_token(draft_before_cursor)?;
-        if prefix.chars().count() < MIN_PREFIX_CHARS {
+        let prefix_chars = prefix.chars().count();
+        if prefix_chars < MIN_PREFIX_CHARS {
             return None;
         }
         let uppercase = prefix
@@ -140,7 +158,7 @@ impl WordCompleter {
             .zip(previous.as_deref())
             .and_then(|pair| PRIOR.trigrams.get(&pair));
 
-        let mut scores = HashMap::<String, u32>::new();
+        let mut scores = HashMap::<Cow<'_, str>, u32>::new();
         for (&word, &weight) in PRIOR
             .words
             .range::<str, _>((Bound::Included(key.as_str()), Bound::Unbounded))
@@ -157,7 +175,7 @@ impl WordCompleter {
                 .copied()
                 .unwrap_or(0);
             scores.insert(
-                word.to_owned(),
+                Cow::Borrowed(word),
                 weight + 12 * bigram.min(4) + 18 * trigram.min(4),
             );
         }
@@ -177,7 +195,7 @@ impl WordCompleter {
             }
             let word = word.to_lowercase();
             if word.starts_with(&key) {
-                *scores.entry(word).or_default() += 12;
+                *scores.entry(Cow::Owned(word)).or_default() += 12;
             }
         }
         let mut learned_surfaces = HashMap::new();
@@ -195,11 +213,10 @@ impl WordCompleter {
             }
             let weight = if index < 16 { 80 } else { 64 };
             let case_match = 12 * u32::from(surface.starts_with(prefix));
-            *scores.entry(word.clone()).or_default() += weight + case_match;
+            *scores.entry(Cow::Owned(word.clone())).or_default() += weight + case_match;
             learned_surfaces.insert(word, surface);
         }
 
-        let total: u32 = scores.values().sum();
         let (word, score) = scores
             .iter()
             .max_by(|(a, a_score), (b, b_score)| a_score.cmp(b_score).then_with(|| b.cmp(a)))?;
@@ -208,10 +225,19 @@ impl WordCompleter {
             .filter_map(|(other, &score)| (word != other).then_some(score))
             .max()
             .unwrap_or(0);
-        // The typed word itself competes too. This keeps a plausible, already
-        // complete word from being extended just because a longer word exists.
-        // A strong context match can win even with many weak dictionary matches.
-        if word == &key || *score < runner_up * 2 || (*score < 24 && score * 2 < total) {
+        let word: &str = word.as_ref();
+        let complete_word = scores.contains_key(key.as_str());
+        // A complete word needs evidence above the built-in frequency weights.
+        // Three-letter prefixes need a clear lead. Longer prefixes can use a
+        // smaller margin because the user has already narrowed the matches.
+        let confident = if complete_word {
+            *score >= 24 && *score >= 2 * runner_up
+        } else if prefix_chars == MIN_PREFIX_CHARS {
+            *score >= 5 && *score >= 2 * runner_up
+        } else {
+            score * 4 >= runner_up * 5
+        };
+        if word == key || !confident {
             return None;
         }
         if let Some(suffix) = learned_surfaces

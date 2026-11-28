@@ -15,6 +15,26 @@ fn completes_a_word_in_a_fresh_composer() {
 }
 
 #[test]
+fn completes_ordinary_prose_from_the_frequency_vocabulary() {
+    let completer = WordCompleter::default();
+    for (draft, suffix) in [
+        ("We should sched", "ule"),
+        ("I missed the appointm", "ent"),
+        ("Let me know if that is acceptab", "le"),
+        ("Please confirm your availabi", "lity"),
+        ("This will proba", "bly"),
+        ("The most impor", "tant"),
+        ("They requested documentat", "ion"),
+    ] {
+        assert_eq!(
+            completer.predict(draft).as_deref(),
+            Some(suffix),
+            "{draft:?}"
+        );
+    }
+}
+
+#[test]
 fn uses_context_to_disambiguate_candidates() {
     let completer = WordCompleter::default();
     assert_eq!(
@@ -121,6 +141,9 @@ fn skips_completed_ambiguous_and_nonprose_words() {
         "please ex",
         "please explain",
         "the",
+        "we can schedule",
+        "they made an appointment",
+        "we should import",
         "comp",
         "! explain the diff",
         "/config diff",
