@@ -18,11 +18,13 @@ mod store;
 
 const VOCABULARY: &str = include_str!("../../assets/word_completion/words.txt");
 const COMMON_ENGLISH: &str = include_str!("../../assets/word_completion/moby-frequency.txt");
-const ENGLISH_FREQUENCIES: &str = include_str!("../../assets/word_completion/english-frequency.txt");
+const ENGLISH_FREQUENCIES: &str =
+    include_str!("../../assets/word_completion/english-frequency.txt");
 const PHRASES: &str = include_str!("../../assets/word_completion/phrases.txt");
 const MAX_DRAFT_BYTES: usize = 16 * 1024;
-const MIN_PREFIX_CHARS: usize = 3;
+const MIN_PREFIX_CHARS: usize = 2;
 const MAX_WORD_BYTES: usize = 64;
+const MIN_LEARNED_WORD_CHARS: usize = 4;
 const MAX_LEARNED_WORD_BYTES: usize = 32;
 
 type Followers = HashMap<&'static str, u32>;
@@ -36,7 +38,10 @@ struct Prior {
 
 static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
     let mut prior = Prior::default();
-    for line in ENGLISH_FREQUENCIES.lines().filter(|line| !line.starts_with('#')) {
+    for line in ENGLISH_FREQUENCIES
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
         let (word, weight) = line.split_once(' ').expect("word and frequency weight");
         prior
             .words
@@ -217,7 +222,7 @@ impl WordCompleter {
             learned_surfaces.insert(word, surface);
         }
 
-        let (word, score) = scores
+        let (word, &score) = scores
             .iter()
             .max_by(|(a, a_score), (b, b_score)| a_score.cmp(b_score).then_with(|| b.cmp(a)))?;
         let runner_up = scores
@@ -227,13 +232,20 @@ impl WordCompleter {
             .unwrap_or(0);
         let word: &str = word.as_ref();
         let complete_word = scores.contains_key(key.as_str());
-        // A complete word needs evidence above the built-in frequency weights.
-        // Three-letter prefixes need a clear lead. Longer prefixes can use a
-        // smaller margin because the user has already narrowed the matches.
+        let dominates_runner_up = score >= 2 * runner_up;
+        let total = || scores.values().sum::<u32>();
+        // A complete word needs evidence beyond the built-in frequencies.
+        // For short prefixes, consider both the lead and the weight of all
+        // candidates, unless a personally learned word leads clearly.
         let confident = if complete_word {
-            *score >= 24 && *score >= 2 * runner_up
+            score >= 24 && dominates_runner_up
         } else if prefix_chars == MIN_PREFIX_CHARS {
-            *score >= 5 && *score >= 2 * runner_up
+            dominates_runner_up
+                && (learned_surfaces.contains_key(word) || (score >= 10 && 4 * score >= total()))
+        } else if prefix_chars == 3 {
+            score >= 5
+                && (dominates_runner_up
+                    || (5 * score >= 7 * runner_up && 20 * score >= 7 * total()))
         } else {
             score * 4 >= runner_up * 5
         };
@@ -297,7 +309,7 @@ fn is_prose_word(word: &str) -> bool {
 
 fn can_learn(word: &str) -> bool {
     if word.len() > MAX_LEARNED_WORD_BYTES
-        || word.chars().count() <= MIN_PREFIX_CHARS
+        || word.chars().count() < MIN_LEARNED_WORD_CHARS
         || !word.ends_with(char::is_alphabetic)
     {
         return false;

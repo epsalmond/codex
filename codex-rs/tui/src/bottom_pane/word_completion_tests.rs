@@ -35,6 +35,23 @@ fn completes_ordinary_prose_from_the_frequency_vocabulary() {
 }
 
 #[test]
+fn completes_short_words_when_the_prefix_is_decisive() {
+    let completer = WordCompleter::default();
+    assert_eq!(completer.predict("can yo"), Some("u".into()));
+    assert_eq!(completer.predict("can you tell me a jok"), Some("e".into()));
+    assert_eq!(completer.predict("that's funn"), Some("y".into()));
+    for draft in [
+        "can y",
+        "can you",
+        "tell me a jo",
+        "tell me a joke",
+        "that's fun",
+    ] {
+        assert_eq!(completer.predict(draft), None, "{draft:?}");
+    }
+}
+
+#[test]
 fn uses_context_to_disambiguate_candidates() {
     let completer = WordCompleter::default();
     assert_eq!(
@@ -66,7 +83,9 @@ fn learns_an_uncommon_word_after_one_observation() {
         Some("umé".into())
     );
 
+    assert_eq!(completer.predict("Ask La"), Some("sse".into()));
     assert_eq!(completer.predict("Ask Las"), Some("se".into()));
+    assert_eq!(completer.predict("Ask Ch"), Some("aitanya".into()));
     assert_eq!(completer.predict("Ask Chai"), Some("tanya".into()));
     assert_eq!(completer.predict("Ask Lasse"), None);
 }
@@ -138,7 +157,7 @@ fn skips_completed_ambiguous_and_nonprose_words() {
     for draft in [
         "",
         "please ",
-        "please ex",
+        "please pr",
         "please explain",
         "the",
         "we can schedule",
