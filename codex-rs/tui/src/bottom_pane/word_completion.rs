@@ -45,10 +45,13 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
         .lines()
         .filter(|line| !line.starts_with('#'))
     {
-        let (word, weight) = line.split_once(' ').expect("word and frequency weight");
-        prior
-            .words
-            .insert(word, weight.parse().expect("valid frequency weight"));
+        let Some((word, weight)) = line.split_once(' ') else {
+            panic!("embedded English frequency row must contain a word and weight: {line:?}");
+        };
+        let weight = weight.parse().unwrap_or_else(|error| {
+            panic!("invalid embedded English frequency weight for {word:?}: {error}")
+        });
+        prior.words.insert(word, weight);
     }
     for (rank, word) in COMMON_ENGLISH
         .lines()
@@ -68,9 +71,11 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
     }
     for line in VOCABULARY.lines().filter(|line| !line.starts_with('#')) {
         let Some((weight, words)) = line.split_once(' ') else {
-            continue;
+            panic!("embedded seed vocabulary row must contain a weight and words: {line:?}");
         };
-        let weight: u32 = weight.parse().expect("valid seed vocabulary weight");
+        let weight: u32 = weight.parse().unwrap_or_else(|error| {
+            panic!("invalid embedded seed vocabulary weight in {line:?}: {error}")
+        });
         let weight = if weight <= 2 {
             weight * 10
         } else {
