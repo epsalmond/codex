@@ -6295,6 +6295,9 @@ impl Session {
         usage: Option<&TokenUsage>,
         usage_metadata: Option<&ResponseUsageMetadata>,
     ) {
+        for contributor in self.services.extensions.turn_lifecycle_contributors() {
+            contributor.on_model_response_completed(&turn_context.extension_data, usage.is_some());
+        }
         self.send_event(
             turn_context,
             EventMsg::RawResponseCompleted(RawResponseCompletedEvent {

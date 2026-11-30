@@ -35,18 +35,29 @@ use codex_tools::ToolSpec;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::activity::ActivityContributor;
+use crate::activity::TrialActivity;
+use crate::trial::Trial;
+use crate::trial::TrialDisposition;
+
 const TOOL_NAME: &str = "semantic_navigation";
 
 /// Snapshot the operator endpoint at host installation. No broker or worker is started.
-pub fn install<C: Sync>(registry: &mut ExtensionRegistryBuilder<C>) {
+pub fn install_with_trial<C: Sync + 'static>(
+    registry: &mut ExtensionRegistryBuilder<C>,
+    home: fn(&C) -> &Path,
+) {
     if let Ok(directory) = codex_uds::shared_daemon_socket_directory() {
         let configured = std::env::var_os("CODEX_SEMANTIC_NAVIGATION_SOCKET");
         let socket = configured
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| directory.join("semantic-navigation.sock"));
-        if configured.is_some() || socket.exists() {
-            install_with_socket(registry, socket);
+        if endpoint_is_reserved(&socket) {
+            let ordinary_tool_available = configured.is_some() || socket.exists();
+            registry.thread_lifecycle_contributor(Arc::new(Trial::new(socket.clone(), home)));
+            registry.turn_lifecycle_contributor(Arc::new(ActivityContributor));
+            install_contributor(registry, socket, ordinary_tool_available);
         }
     }
 }
@@ -55,26 +66,55 @@ pub fn install<C: Sync>(registry: &mut ExtensionRegistryBuilder<C>) {
 /// inside the reserved directory hidden by Codex sandboxes. Never a model argument.
 pub fn install_with_socket<C: Sync>(registry: &mut ExtensionRegistryBuilder<C>, socket: PathBuf) {
     if endpoint_is_reserved(&socket) {
-        registry.tool_contributor(Arc::new(NavigationTool {
+        install_contributor(registry, socket, /*ordinary_tool_available*/ true);
+    }
+}
+
+fn install_contributor<C: Sync>(
+    registry: &mut ExtensionRegistryBuilder<C>,
+    socket: PathBuf,
+    ordinary_tool_available: bool,
+) {
+    registry.tool_contributor(Arc::new(NavigationContributor {
+        tool: NavigationTool {
             socket,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
-        }));
-    }
+            trial_activity: None,
+        },
+        ordinary_tool_available,
+    }));
 }
 
 #[derive(Clone)]
 struct NavigationTool {
     socket: PathBuf,
     timeout: Duration,
+    trial_activity: Option<Arc<TrialActivity>>,
 }
 
-impl ToolContributor for NavigationTool {
+struct NavigationContributor {
+    tool: NavigationTool,
+    ordinary_tool_available: bool,
+}
+
+impl ToolContributor for NavigationContributor {
     fn tools(
         &self,
         _session: &ExtensionData,
-        _thread: &ExtensionData,
+        thread: &ExtensionData,
     ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-        vec![Arc::new(self.clone())]
+        let available = thread
+            .get::<TrialDisposition>()
+            .map_or(self.ordinary_tool_available, |disposition| {
+                disposition.allows_tool()
+            });
+        if available {
+            let mut tool = self.tool.clone();
+            tool.trial_activity = thread.get::<TrialActivity>();
+            vec![Arc::new(tool)]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -127,6 +167,9 @@ impl<'call> ToolExecutor<ToolCall<'call>> for NavigationTool {
         'call: 'a,
     {
         Box::pin(async move {
+            if let Some(activity) = &self.trial_activity {
+                activity.navigation_call(&call.turn_id, &call.source);
+            }
             let budget = call.response_byte_budget(MAX_RESPONSE_BYTES);
             let response = tokio::select! {
                 biased;
@@ -191,19 +234,10 @@ impl NavigationTool {
     }
 
     async fn exchange(&self, request: NavigationRequest) -> NavigationResponse {
-        if !secure_endpoint(&self.socket).await {
-            return status(Status::Unavailable, "unsafe_or_missing_endpoint");
-        }
-        let Ok(mut stream) = tokio::net::UnixStream::connect(&self.socket).await else {
-            return status(Status::Unavailable, "broker_unavailable");
+        let mut stream = match secure_connect(&self.socket).await {
+            Ok(stream) => stream,
+            Err(reason) => return status(Status::Unavailable, reason),
         };
-        #[cfg(target_os = "linux")]
-        if !stream
-            .peer_cred()
-            .is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() })
-        {
-            return status(Status::Unavailable, "invalid_peer");
-        }
         let Ok(bytes) = serde_json::to_vec(&request) else {
             return status(Status::InvalidRequest, "invalid_request");
         };
@@ -265,6 +299,23 @@ async fn secure_endpoint(socket: &Path) -> bool {
         return false;
     };
     metadata.file_type().is_socket() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o600
+}
+
+pub(crate) async fn secure_connect(socket: &Path) -> Result<tokio::net::UnixStream, &'static str> {
+    if !secure_endpoint(socket).await {
+        return Err("unsafe_or_missing_endpoint");
+    }
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .map_err(|_| "broker_unavailable")?;
+    #[cfg(target_os = "linux")]
+    if !stream
+        .peer_cred()
+        .is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() })
+    {
+        return Err("invalid_peer");
+    }
+    Ok(stream)
 }
 
 fn bounded_output(response: NavigationResponse, budget: usize) -> Box<dyn ToolOutput> {

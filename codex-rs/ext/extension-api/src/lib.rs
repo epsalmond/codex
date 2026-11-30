@@ -65,6 +65,7 @@ pub use contributors::ConfigContributor;
 pub use contributors::ContextContributor;
 pub use contributors::ExtensionFuture;
 pub use contributors::GuardianV2Enabled;
+pub use contributors::LocalNavigationTrialCandidate;
 pub use contributors::McpServerContribution;
 pub use contributors::McpServerContributionContext;
 pub use contributors::McpServerContributor;
@@ -114,6 +115,7 @@ pub use contributors::TurnStartInput;
 pub use contributors::TurnStartPhase;
 pub use contributors::TurnStopInput;
 pub use contributors::WorldStateContributionInput;
+
 pub use contributors::WorldStateSectionContribution;
 pub use registry::ExtensionRegistry;
 pub use registry::ExtensionRegistryBuilder;

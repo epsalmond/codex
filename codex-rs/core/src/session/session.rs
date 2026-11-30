@@ -1626,6 +1626,26 @@ impl Session {
             let resolved_environments = turn_environments
                 .resolve_snapshot(configured_environments)
                 .await;
+            use codex_extension_api::LocalNavigationTrialCandidate;
+            if matches!(
+                thread_extension_data
+                    .remove::<LocalNavigationTrialCandidate>()
+                    .as_deref(),
+                Some(LocalNavigationTrialCandidate::Requested)
+            ) && matches!(initial_history, InitialHistory::New)
+                && !config.ephemeral
+                && session_id == SessionId::from(thread_id)
+                && resolved_environments.environments.len() == 1
+                && let Some(environment) = resolved_environments.single_local_environment()
+                && !environment
+                    .sandbox_context(/*additional_permissions*/ None)
+                    .should_read_from_sandbox()
+                && let Ok(cwd) = environment.cwd().to_abs_path()
+            {
+                thread_extension_data.insert(LocalNavigationTrialCandidate::LocalWorkspace(
+                    cwd.to_path_buf(),
+                ));
+            }
             let agents_md_manager = Arc::new(AgentsMdManager::new(instructions));
             // Keep discovery's future out of the large embedded startup/resume frame.
             let plugin_skill_warmup = Box::pin(warm_plugins_and_skills_for_session_init(

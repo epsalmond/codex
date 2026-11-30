@@ -47,6 +47,34 @@ project membership, or rust-analyzer quiescence. Later queries reuse an unchange
 worker; saved source/configuration additions, edits, or deletions recreate it and
 readmit the project. You do not select roots or trigger indexing in each prompt.
 
+## Interactive trial
+
+Operators can set `semantic_navigation_trial = true` under `[features]` in a
+Codex profile. Use a matching app-server and broker build and the usual Codex
+terminal launch, including via that profile's shared app-server. The trial
+assigns each new persistent TUI root session with an eligible broker-registered
+local working directory to one of two arms with equal probability. Control
+sessions omit the tool from both the ordinary and Code Mode catalogs. All
+delegated subagents in the same session and subsequent resumes keep the original
+assignment. Existing sessions without an assignment, explicit forks, remote or
+restricted-read workspaces and non-TUI launches are outside automatic enrollment.
+Turning off the feature in the user profile or in managed requirements stops new
+assignments. Project and per-session settings cannot change enrollment. Broker
+registration is checked before assignment using the broker's normal checkout
+and linked-worktree routing. For indexed workspaces, the checkout root and
+registered project directories qualify, including ancestors on the path from
+the checkout root to the project.
+Individual lookups still enforce saved-file freshness and language support.
+
+Assignments and per-turn counts are recorded under
+`$CODEX_HOME/semantic-navigation-trials/v1/` with owner-only permissions. The
+turn records contain active elapsed time, direct and Code Mode navigation calls,
+and provider response counts with and without usage. They contain no prompts,
+arguments, result content, or source paths. Join the records to native rollout
+turn outcomes and provider token usage by session, thread, and turn. Missing
+records or missing provider usage make token accounting incomplete. A tool call
+records use of navigation and does not score the quality of the answer.
+
 ## Server installation
 
 The pinned profiles use Pyrefly 1.2.0, Node 24.21.0 with

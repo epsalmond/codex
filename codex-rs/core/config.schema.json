@@ -1535,6 +1535,9 @@
             "secret_auth_storage": {
               "type": "boolean"
             },
+            "semantic_navigation_trial": {
+              "type": "boolean"
+            },
             "send_async_message": {
               "type": "boolean"
             },
@@ -9052,6 +9055,9 @@
           "type": "boolean"
         },
         "secret_auth_storage": {
+          "type": "boolean"
+        },
+        "semantic_navigation_trial": {
           "type": "boolean"
         },
         "send_async_message": {

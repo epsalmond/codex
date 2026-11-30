@@ -98,6 +98,7 @@ async fn default_authority_is_restricted_and_remote_restricted_never_connect() {
     let tool = NavigationTool {
         socket: path,
         timeout: Duration::from_secs(1),
+        trial_activity: None,
     };
     for (access, reason) in [
         (LocalNavigationAccess::Remote, "remote_environment"),
@@ -156,6 +157,7 @@ async fn malformed_arguments_and_tiny_direct_budgets_are_fitted() {
     let tool = NavigationTool {
         socket: PathBuf::from("/outside"),
         timeout: Duration::from_secs(1),
+        trial_activity: None,
     };
     for raw_budget in [0, 1, 2, 3, 4, 32, 256] {
         for arguments in [
@@ -310,6 +312,7 @@ async fn oversized_malformed_replies_timeout_and_cancellation_are_bounded() {
             let tool = NavigationTool {
                 socket: path,
                 timeout: Duration::from_millis(100),
+                trial_activity: None,
             };
             let filesystem: Arc<dyn ExecutorFileSystem> = Arc::new(LocalFileSystem::unsandboxed());
             let accessor = FileSystemEnvironmentAccessor::unrestricted(&filesystem);

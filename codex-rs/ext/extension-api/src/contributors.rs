@@ -42,6 +42,7 @@ pub use prompt::PromptFragment;
 pub use prompt::PromptSlot;
 pub use skill_invocation::SkillInvocationInput;
 pub use skill_invocation::SkillInvocationKind;
+pub use thread_lifecycle::LocalNavigationTrialCandidate;
 pub use thread_lifecycle::ThreadIdleCause;
 pub use thread_lifecycle::ThreadIdleInput;
 pub use thread_lifecycle::ThreadOriginator;
@@ -239,6 +240,10 @@ pub trait TurnLifecycleContributor: Send + Sync {
             let _input = input;
         })
     }
+
+    /// Observes a provider response completion, including responses without usage.
+    /// Called synchronously on the sampling path. Observers must return promptly.
+    fn on_model_response_completed(&self, _turn_store: &ExtensionData, _usage_reported: bool) {}
 
     /// Refreshes catalogs before a step; returns true when MCP needs rebuilding.
     /// Called under the same per-thread catalog lock as explicit refresh and step preparation.
