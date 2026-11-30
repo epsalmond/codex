@@ -140,6 +140,7 @@ pub(crate) fn extensions(language: &str) -> &[&str] {
         "python" => &["py", "pyi"],
         "typescript" => &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"],
         "rust" => &["rs"],
+        "swift" => &["swift"],
         _ => &[],
     }
 }
@@ -236,6 +237,15 @@ impl BrokerConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         validate_reserved_path(&self.socket_path)?;
+        if cfg!(target_os = "macos")
+            && (!self.workspaces.is_empty()
+                || self
+                    .indexed_workspaces
+                    .iter()
+                    .any(|workspace| workspace.language != "swift"))
+        {
+            return Err(invalid("macOS supports only managed Swift workspaces"));
+        }
         let l = &self.limits;
         if !(1..=32).contains(&l.max_workers)
             || l.max_queue_per_worker > 64

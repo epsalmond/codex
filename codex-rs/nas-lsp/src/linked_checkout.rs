@@ -40,6 +40,22 @@ impl CheckoutAnchor {
         })
     }
 
+    pub(crate) fn for_explicit_checkout(checkout: &Path) -> io::Result<Self> {
+        let pointer = checkout.join(".git");
+        if fs::symlink_metadata(&pointer)?.is_dir() {
+            return Self::new(checkout);
+        }
+        let gitdir = read_metadata(&pointer)?;
+        let gitdir = gitdir.strip_prefix(b"gitdir: ").ok_or_else(invalid)?;
+        let administration = canonical_target(&pointer, gitdir)?;
+        owned_directory(&administration)?;
+        let common_pointer = administration.join("commondir");
+        let common = canonical_target(&common_pointer, &read_metadata(&common_pointer)?)?;
+        let anchor = Self::new(common.parent().ok_or_else(invalid)?)?;
+        anchor.resolve(checkout).map_err(|_| invalid())?;
+        Ok(anchor)
+    }
+
     /// The selected root must be the nearest Git boundary to the request cwd.
     pub(crate) fn resolve(&self, checkout: &Path) -> Result<RootIdentity, CheckoutError> {
         if owned_directory(&self.root).ok().as_ref() != Some(&self.root_identity)

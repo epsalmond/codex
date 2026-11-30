@@ -2,7 +2,7 @@
 //!
 //! See the [design contract](../../../.codex/design/nas-lsp-broker.md).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 pub mod broker;
 pub mod config;

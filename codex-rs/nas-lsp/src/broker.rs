@@ -79,6 +79,13 @@ struct IndexCheckoutAnchors {
 
 impl IndexCheckoutAnchors {
     fn new(workspace: &index::IndexConfig) -> io::Result<Option<Self>> {
+        if workspace.language == "swift" {
+            return Ok(Some(Self {
+                primary: CheckoutAnchor::for_explicit_checkout(&workspace.checkout)?,
+                publisher: None,
+                publisher_warning: Once::new(),
+            }));
+        }
         let Some(prepared) = &workspace.prepared else {
             return Ok(None);
         };
@@ -154,7 +161,7 @@ impl Broker {
             .map(|workspace| {
                 IndexCheckoutAnchors::new(workspace).map_err(|error| {
                     BrokerError(format!(
-                        "prepared workspace {} needs canonical primary Git checkouts owned by the service: {error}",
+                        "indexed workspace {} needs a canonical Git checkout owned by the service: {error}",
                         workspace.id,
                     ))
                 })
@@ -192,6 +199,12 @@ impl Broker {
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.id == *id)
+                && !self
+                    .inner
+                    .config
+                    .indexed_workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == *id)
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -289,6 +302,15 @@ impl Broker {
                     &self.inner.checkout_anchors[position]
                 {
                     let checkout = nearest_checkout?;
+                    if workspace.language == "swift"
+                        && (checkout != workspace.checkout
+                            || !cwd_reaches_project(
+                                &request.cwd,
+                                &checkout.join(&workspace.project),
+                            ))
+                    {
+                        return None;
+                    }
                     if checkout != workspace.checkout
                         && live_workspace.is_some_and(|live| {
                             live.root.starts_with(checkout) && live.language == workspace.language
@@ -391,9 +413,13 @@ impl Broker {
             .iter()
             .enumerate()
             .any(|(position, workspace)| {
+                if self.synthetic_workspace_ids.contains(&workspace.id) {
+                    return false;
+                }
                 if let Some(anchors) = &self.inner.checkout_anchors[position] {
                     nearest_checkout.is_some_and(|checkout| {
-                        cwd_reaches_project(cwd, &checkout.join(&workspace.project))
+                        (workspace.language != "swift" || checkout == workspace.checkout)
+                            && cwd_reaches_project(cwd, &checkout.join(&workspace.project))
                             && anchors.resolve(None, checkout).is_some()
                     })
                 } else {
@@ -440,7 +466,9 @@ impl Broker {
             if crosses_checkout_boundary(route.checkout, &request.cwd) {
                 return status(Status::Unavailable, "unregistered_workspace");
             }
-            if ResourceLimits::validate(&self.inner.config.limits).is_err() {
+            if cfg!(target_os = "linux")
+                && ResourceLimits::validate(&self.inner.config.limits).is_err()
+            {
                 return status(Status::Unavailable, "resource_limit_unavailable");
             }
             let workspace = route.index_config();
@@ -877,6 +905,56 @@ mod tests {
         .expect("worktree marker");
         assert!(crosses_checkout_boundary(checkout.path(), &app));
         assert!(!crosses_checkout_boundary(&linked, &app));
+    }
+
+    #[test]
+    fn swift_workspace_qualification_requires_its_explicit_linked_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (primary, linked) = linked_checkout::tests::make_linked_checkout(&root, false);
+        let project = PathBuf::from("apps/project");
+        for checkout in [&primary, &linked] {
+            let app = checkout.join(&project);
+            fs::create_dir_all(&app).unwrap();
+            fs::write(app.join("source.swift"), "let value = 1\n").unwrap();
+        }
+        let db_dir = root.join("private");
+        fs::create_dir(&db_dir).unwrap();
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace = index::IndexConfig {
+            id: "swift".into(),
+            checkout: linked.clone(),
+            project: project.clone(),
+            language: "swift".into(),
+            database: Some(db_dir.join("swift.sqlite3")),
+            prepared: None,
+            inputs: vec![project.clone()],
+            generated_dirs: Vec::new(),
+        };
+        let config = BrokerConfig {
+            socket_path: codex_uds::shared_daemon_socket_directory()
+                .unwrap()
+                .join("swift-navigation-test.sock"),
+            workspaces: Vec::new(),
+            indexed_workspaces: vec![workspace],
+            limits: PoolLimits::default(),
+        };
+        let broker = Broker::new(config).unwrap();
+        let eligible = |cwd: &Path| {
+            broker.workspace_eligible(&WorkspaceEligibilityRequest {
+                version: PROTOCOL_VERSION,
+                kind: WorkspaceEligibilityKind::WorkspaceEligibility,
+                cwd: cwd.to_owned(),
+            })
+        };
+        assert!(eligible(&linked));
+        assert!(eligible(&linked.join(&project)));
+        assert!(!eligible(&primary));
+        let sibling = linked.join("apps/sibling");
+        fs::create_dir(&sibling).unwrap();
+        assert!(!eligible(&sibling));
+        fs::write(linked.join(".git"), "gitdir: /tmp/unrecognized\n").unwrap();
+        assert!(!eligible(&linked));
     }
 
     #[test]

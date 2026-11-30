@@ -61,6 +61,7 @@ impl Metrics {
                     "python" => "python",
                     "typescript" => "typescript",
                     "rust" => "rust",
+                    "swift" => "swift",
                     _ => "unknown",
                 };
                 (traffic, language)

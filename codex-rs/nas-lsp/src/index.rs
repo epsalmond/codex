@@ -1,6 +1,7 @@
 //! Read-only navigation over an operator-built saved project index.
 
 use crate::config::RootIdentity;
+use crate::linked_checkout::CheckoutAnchor;
 pub use crate::prepared::PreparedIndex;
 use crate::prepared::SelectionError;
 use codex_lsp_protocol::Location;
@@ -109,7 +110,10 @@ impl IndexConfig {
     pub(crate) fn validate(&self) -> io::Result<()> {
         if self.id.is_empty()
             || self.id.len() > 128
-            || !matches!(self.language.as_str(), "python" | "typescript" | "rust")
+            || !matches!(
+                self.language.as_str(),
+                "python" | "typescript" | "rust" | "swift"
+            )
             || (!self.project.as_os_str().is_empty() && !normal(&self.project))
             || self.inputs.is_empty()
             || self.inputs.len() > 64
@@ -144,6 +148,19 @@ impl IndexConfig {
             return Err(invalid("index checkout must have Git worktree metadata"));
         }
         RootIdentity::read(&self.checkout.join(&self.project))?;
+        if self.language == "swift" {
+            if self.prepared.is_some()
+                || !self
+                    .inputs
+                    .iter()
+                    .any(|input| input.starts_with(&self.project))
+            {
+                return Err(invalid(
+                    "Swift index requires a static database and explicit project inputs",
+                ));
+            }
+            CheckoutAnchor::for_explicit_checkout(&self.checkout)?;
+        }
         if let Some(prepared) = &self.prepared {
             prepared.validate(&self.checkout)?;
         }
@@ -270,7 +287,15 @@ impl IndexConfig {
     }
 
     pub fn manifest(&self, deadline: Instant) -> Result<Manifest, &'static str> {
-        self.capture(deadline, &CancellationToken::new())
+        let anchor = (self.language == "swift")
+            .then(|| CheckoutAnchor::for_explicit_checkout(&self.checkout))
+            .transpose()
+            .map_err(|_| "index_checkout_changed")?;
+        let manifest = self.capture(deadline, &CancellationToken::new())?;
+        if anchor.is_some_and(|anchor| anchor.resolve(&self.checkout).is_err()) {
+            return Err("index_checkout_changed");
+        }
+        Ok(manifest)
     }
 
     fn capture(
@@ -301,10 +326,11 @@ impl IndexConfig {
                 .is_dir()
             {
                 scan.directory(&file, input)?;
-            } else if self.language != "rust"
-                && (self.source(input)
-                    || self.metadata(input.file_name().unwrap_or_default())
-                    || self.explicit_json(input))
+            } else if self.language == "swift"
+                || (self.language != "rust"
+                    && (self.source(input)
+                        || self.metadata(input.file_name().unwrap_or_default())
+                        || self.explicit_json(input)))
             {
                 scan.file(&mut file, input)?;
             } else {
@@ -345,42 +371,55 @@ impl Inventory<'_> {
         if relative.components().count() > 128 {
             return Err("index_input_limit");
         }
-        let directory_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         if !relative.as_os_str().is_empty() {
-            match fs::symlink_metadata(directory_fd.join(".git")) {
+            match rustix::fs::statat(directory, c".git", rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => return Err("nested_index_checkout"),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(rustix::io::Errno::NOENT) => {}
                 Err(_) => return Err("index_input_unreadable"),
             }
         }
-        let entries = fs::read_dir(directory_fd).map_err(|_| "index_input_unreadable")?;
+        let entries =
+            rustix::fs::Dir::read_from(directory).map_err(|_| "index_input_unreadable")?;
         for entry in entries {
             self.check_deadline()?;
+            let entry = entry.map_err(|_| "index_input_unreadable")?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if matches!(name.as_bytes(), b"." | b"..") {
+                continue;
+            }
             self.entries += 1;
             if self.entries > MAX_ENTRIES {
                 return Err("index_input_limit");
             }
-            let entry = entry.map_err(|_| "index_input_unreadable")?;
-            let name = entry.file_name();
-            if excluded(&name) {
+            if excluded(name) {
                 continue;
             }
-            let path = relative.join(&name);
+            let path = relative.join(name);
             if self.config.generated(&path) {
                 continue;
             }
-            let kind = entry.file_type().map_err(|_| "index_input_unreadable")?;
-            if kind.is_dir() {
-                let child = open_child(directory, &name).map_err(input_error)?;
+            let kind = match entry.file_type() {
+                rustix::fs::FileType::Unknown => {
+                    let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
+                    let stat = rustix::fs::statat(directory, entry.file_name(), flags)
+                        .map_err(|_| "index_input_unreadable")?;
+                    rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                }
+                kind => kind,
+            };
+            if kind == rustix::fs::FileType::Directory {
+                let child = open_child(directory, name).map_err(input_error)?;
                 self.directory(&child, &path)?;
-            } else if self.config.language == "rust"
+            } else if matches!(self.config.language.as_str(), "rust" | "swift")
                 || self.config.source(&path)
-                || self.config.metadata(&name)
+                || self.config.metadata(name)
             {
-                if self.config.language == "rust" && !kind.is_file() {
+                if matches!(self.config.language.as_str(), "rust" | "swift")
+                    && kind != rustix::fs::FileType::RegularFile
+                {
                     return Err("index_input_unreadable");
                 }
-                let mut file = open_child(directory, &name).map_err(input_error)?;
+                let mut file = open_child(directory, name).map_err(input_error)?;
                 self.file(&mut file, &path)?;
             }
         }
@@ -460,15 +499,32 @@ fn status(state: Status, reason: &'static str) -> NavigationResponse {
     NavigationResponse::status(state, reason)
 }
 
-fn open_database(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+fn open_database(path: &Path, require_sealed: bool) -> io::Result<File> {
+    let file = if require_sealed {
+        let parent = path.parent().ok_or_else(|| invalid("invalid index path"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("invalid index path"))?;
+        let directory = IndexConfig::checkout_directory(parent).map_err(invalid)?;
+        let metadata = directory.metadata()?;
+        if parent.canonicalize()? != parent
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(invalid("unsafe index directory"));
+        }
+        open_child(&directory, name)?
+    } else {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
+        || (require_sealed && metadata.mode() & 0o222 != 0)
         || metadata.len() > MAX_DATABASE
     {
         return Err(invalid("unsafe index file"));
@@ -569,7 +625,7 @@ async fn select_database(
         }
     }
     let database = config.database.as_deref().ok_or_else(invalid)?;
-    open_database(database)
+    open_database(database, config.language == "swift")
         .map(|database| (database, config.checkout.clone()))
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -588,9 +644,13 @@ async fn open_generation(
     database: &File,
 ) -> Result<(SqliteConnection, (String, String, String)), NavigationResponse> {
     let invalid = |_| status(Status::Unavailable, "invalid_index");
+    #[cfg(target_os = "linux")]
+    let descriptor_directory = "/proc/self/fd";
+    #[cfg(target_os = "macos")]
+    let descriptor_directory = "/dev/fd";
     let mut connection = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
-            .filename(format!("/proc/self/fd/{}", database.as_raw_fd()))
+            .filename(format!("{descriptor_directory}/{}", database.as_raw_fd()))
             .read_only(true)
             .immutable(true)
             .pragma("trusted_schema", "OFF")
@@ -719,7 +779,9 @@ async fn lookup(
     check_root()?;
     let mut response = NavigationResponse::ok(locations);
     response.truncated = truncated;
-    if config.language == "rust" && (!definition_only || response.locations.is_empty()) {
+    if matches!(config.language.as_str(), "rust" | "swift")
+        && (!definition_only || response.locations.is_empty())
+    {
         // The producer can index a subset of the workspace and build targets.
         response.truncated = true;
         response.reason = Some("index_scope_partial".to_owned());
@@ -736,6 +798,10 @@ pub(crate) mod tests {
 
     const PYTHON_SOURCES: (&str, &str) = ("apps/project/importer.py", "apps/project/origin.py");
     const RUST_SOURCES: (&str, &str) = ("codex-rs/src/importer.rs", "codex-rs/src/origin.rs");
+    const SWIFT_SOURCES: (&str, &str) = (
+        "apps/project/Sources/Use.swift",
+        "apps/project/Sources/Origin.swift",
+    );
 
     fn fixture(root: &Path) -> IndexConfig {
         let checkout = root.join("checkout");
@@ -1054,6 +1120,69 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(changed.status, Status::Stale);
         assert!(changed.locations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn swift_index_uses_exact_snapshot_and_reports_partial_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(&dir.path().canonicalize().unwrap());
+        config.language = "swift".to_owned();
+        let settings = "apps/project/build.xcconfig";
+        let excluded = "apps/project/static.a";
+        config.inputs = ["apps/project/Sources", settings]
+            .map(PathBuf::from)
+            .to_vec();
+        config.generated_dirs.clear();
+        fs::create_dir(config.checkout.join("apps/project/Sources")).unwrap();
+        for (path, source) in [
+            (SWIFT_SOURCES.0, "func sample() { _ = value }\n"),
+            (SWIFT_SOURCES.1, "value = 1\n"),
+            (settings, "SWIFT_VERSION = 6\n"),
+            (excluded, "external prebuilt artifact"),
+        ] {
+            fs::write(config.checkout.join(path), source).unwrap();
+        }
+        config.validate().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let manifest = config.manifest(deadline).unwrap();
+        assert_eq!(manifest.files.len(), 3);
+        assert!(manifest.files.contains_key(settings));
+        let database = config.database.as_ref().unwrap();
+        build_database_with_sources(
+            database,
+            &config.id,
+            &config.checkout,
+            &manifest,
+            SWIFT_SOURCES,
+        )
+        .await;
+        fs::set_permissions(database, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let mut request = definition_request(&config);
+        request.path = SWIFT_SOURCES.0.to_owned();
+        let identity = RootIdentity::read(&config.checkout).unwrap();
+        let work = test_work(deadline).await;
+        let definition = lookup(&config, &identity, &request, &work).await.unwrap();
+        assert_eq!(definition.locations[0].path, SWIFT_SOURCES.1);
+        assert!(!definition.truncated);
+        request.operation = Operation::References;
+        let references = lookup(&config, &identity, &request, &work).await.unwrap();
+        assert_eq!(references.locations.len(), 2);
+        assert!(references.truncated);
+        assert_eq!(references.reason.as_deref(), Some("index_scope_partial"));
+
+        fs::write(config.checkout.join(settings), "SWIFT_VERSION = 5\n").unwrap();
+        let stale = lookup(&config, &identity, &request, &work)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.status, Status::Stale);
+        assert!(stale.locations.is_empty());
+
+        fs::set_permissions(database, fs::Permissions::from_mode(0o600)).unwrap();
+        let unsealed = lookup(&config, &identity, &request, &work)
+            .await
+            .unwrap_err();
+        assert_eq!(unsealed.reason.as_deref(), Some("invalid_index"));
     }
 
     pub(crate) async fn publish_fixture(
