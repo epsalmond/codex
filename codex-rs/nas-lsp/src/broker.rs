@@ -855,6 +855,63 @@ async fn bind(path: &std::path::Path) -> io::Result<(UnixListener, SocketGuard)>
 }
 
 #[cfg(test)]
+mod swift_tests {
+    use super::*;
+    use crate::config::PoolLimits;
+    use codex_lsp_protocol::WorkspaceEligibilityKind;
+
+    #[test]
+    fn swift_workspace_qualification_requires_its_explicit_linked_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (primary, linked) = linked_checkout::tests::make_linked_checkout(&root, false);
+        let project = PathBuf::from("apps/project");
+        for checkout in [&primary, &linked] {
+            let app = checkout.join(&project);
+            fs::create_dir_all(&app).unwrap();
+            fs::write(app.join("source.swift"), "let value = 1\n").unwrap();
+        }
+        let db_dir = root.join("private");
+        fs::create_dir(&db_dir).unwrap();
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace = index::IndexConfig {
+            id: "swift".into(),
+            checkout: linked.clone(),
+            project: project.clone(),
+            language: "swift".into(),
+            database: Some(db_dir.join("swift.sqlite3")),
+            prepared: None,
+            inputs: vec![project.clone()],
+            generated_dirs: Vec::new(),
+        };
+        let config = BrokerConfig {
+            socket_path: codex_uds::shared_daemon_socket_directory()
+                .unwrap()
+                .join("swift-navigation-test.sock"),
+            workspaces: Vec::new(),
+            indexed_workspaces: vec![workspace],
+            limits: PoolLimits::default(),
+        };
+        let broker = Broker::new(config).unwrap();
+        let eligible = |cwd: &Path| {
+            broker.workspace_eligible(&WorkspaceEligibilityRequest {
+                version: PROTOCOL_VERSION,
+                kind: WorkspaceEligibilityKind::WorkspaceEligibility,
+                cwd: cwd.to_owned(),
+            })
+        };
+        assert!(eligible(&linked));
+        assert!(eligible(&linked.join(&project)));
+        assert!(!eligible(&primary));
+        let sibling = linked.join("apps/sibling");
+        fs::create_dir(&sibling).unwrap();
+        assert!(!eligible(&sibling));
+        fs::write(linked.join(".git"), "gitdir: /tmp/unrecognized\n").unwrap();
+        assert!(!eligible(&linked));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::config::PoolLimits;
@@ -905,56 +962,6 @@ mod tests {
         .expect("worktree marker");
         assert!(crosses_checkout_boundary(checkout.path(), &app));
         assert!(!crosses_checkout_boundary(&linked, &app));
-    }
-
-    #[test]
-    fn swift_workspace_qualification_requires_its_explicit_linked_checkout() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let (primary, linked) = linked_checkout::tests::make_linked_checkout(&root, false);
-        let project = PathBuf::from("apps/project");
-        for checkout in [&primary, &linked] {
-            let app = checkout.join(&project);
-            fs::create_dir_all(&app).unwrap();
-            fs::write(app.join("source.swift"), "let value = 1\n").unwrap();
-        }
-        let db_dir = root.join("private");
-        fs::create_dir(&db_dir).unwrap();
-        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let workspace = index::IndexConfig {
-            id: "swift".into(),
-            checkout: linked.clone(),
-            project: project.clone(),
-            language: "swift".into(),
-            database: Some(db_dir.join("swift.sqlite3")),
-            prepared: None,
-            inputs: vec![project.clone()],
-            generated_dirs: Vec::new(),
-        };
-        let config = BrokerConfig {
-            socket_path: codex_uds::shared_daemon_socket_directory()
-                .unwrap()
-                .join("swift-navigation-test.sock"),
-            workspaces: Vec::new(),
-            indexed_workspaces: vec![workspace],
-            limits: PoolLimits::default(),
-        };
-        let broker = Broker::new(config).unwrap();
-        let eligible = |cwd: &Path| {
-            broker.workspace_eligible(&WorkspaceEligibilityRequest {
-                version: PROTOCOL_VERSION,
-                kind: WorkspaceEligibilityKind::WorkspaceEligibility,
-                cwd: cwd.to_owned(),
-            })
-        };
-        assert!(eligible(&linked));
-        assert!(eligible(&linked.join(&project)));
-        assert!(!eligible(&primary));
-        let sibling = linked.join("apps/sibling");
-        fs::create_dir(&sibling).unwrap();
-        assert!(!eligible(&sibling));
-        fs::write(linked.join(".git"), "gitdir: /tmp/unrecognized\n").unwrap();
-        assert!(!eligible(&linked));
     }
 
     #[test]
