@@ -523,7 +523,72 @@ async fn suspend_and_check_recoverable_prompt(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn denied_review_exits_review_mode() -> Result<()> {
+async fn admitted_review_emits_ordered_lifecycle() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let _reply = responses::mount_sse_once(&server, responses::sse_completed("done")).await;
+    let (test, mut attempts) =
+        root_with_admission(&server, test_codex(), /*session_reader*/ None).await?;
+    test.codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::Custom {
+                    instructions: "Review this change.".into(),
+                },
+                user_facing_hint: None,
+            },
+        })
+        .await?;
+    let (parent_review, parent_decision) =
+        tokio::time::timeout(Duration::from_secs(10), attempts.recv())
+            .await?
+            .context("parent review admission provider dropped")?;
+    assert!(
+        parent_decision
+            .send(Ok(AgentExecutionGuard::new(())))
+            .is_ok()
+    );
+    let mut starts = 0;
+    loop {
+        let event =
+            tokio::time::timeout(Duration::from_secs(10), test.codex.next_event()).await??;
+        match event.msg {
+            EventMsg::TurnStarted(_) => starts += 1,
+            EventMsg::ItemCompleted(done)
+                if matches!(done.item, TurnItem::EnteredReviewMode(_)) =>
+            {
+                assert_eq!(starts, 1, "review must start once before entry");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut exited = false;
+    loop {
+        let event =
+            tokio::time::timeout(Duration::from_secs(10), test.codex.next_event()).await??;
+        match event.msg {
+            EventMsg::TurnStarted(_) => starts += 1,
+            EventMsg::ItemCompleted(done) if matches!(done.item, TurnItem::ExitedReviewMode(_)) => {
+                exited = true;
+            }
+            event if is_terminal(&event) => {
+                assert!(exited, "review must exit before completion");
+                assert!(
+                    matches!(event, EventMsg::TurnComplete(done) if done.turn_id == parent_review.turn_id && done.error.is_none())
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(starts, 1);
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_review_does_not_enter_or_exit_review_mode() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let (test, mut attempts) =
@@ -538,29 +603,65 @@ async fn denied_review_exits_review_mode() -> Result<()> {
             },
         })
         .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ItemCompleted(done)
-        if matches!(done.item, TurnItem::EnteredReviewMode(_)))
-    })
-    .await;
     let (review, decision) = tokio::time::timeout(Duration::from_secs(10), attempts.recv())
         .await?
         .context("review admission provider dropped")?;
     deny(decision);
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ItemCompleted(done)
-        if matches!(done.item, TurnItem::ExitedReviewMode(_)))
-    })
-    .await;
-    assert_denied(
-        &wait_for_event(&test.codex, is_terminal).await,
-        &review.turn_id,
-    );
-    assert!(
-        responses::received_responses_requests(&server)
-            .await
-            .is_empty()
-    );
+    loop {
+        let event =
+            tokio::time::timeout(Duration::from_secs(10), test.codex.next_event()).await??;
+        match event.msg {
+            EventMsg::EnteredReviewMode(_) | EventMsg::ExitedReviewMode(_) => {
+                panic!("review mode must not be entered or exited when admission is denied")
+            }
+            event if is_terminal(&event) => {
+                assert_denied(&event, &review.turn_id);
+                break;
+            }
+            _ => {}
+        }
+    }
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_review_waiting_for_admission_does_not_exit_review_mode() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let (test, mut attempts) =
+        root_with_admission(&server, test_codex(), /*session_reader*/ None).await?;
+    test.codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::Custom {
+                    instructions: "Review this change.".into(),
+                },
+                user_facing_hint: None,
+            },
+        })
+        .await?;
+    let (_request, _decision) = tokio::time::timeout(Duration::from_secs(10), attempts.recv())
+        .await?
+        .context("review admission provider dropped")?;
+    test.codex.submit(Op::Interrupt).await?;
+    let mut started = 0;
+    loop {
+        let event =
+            tokio::time::timeout(Duration::from_secs(10), test.codex.next_event()).await??;
+        match event.msg {
+            EventMsg::TurnStarted(_) => started += 1,
+            EventMsg::EnteredReviewMode(_) | EventMsg::ExitedReviewMode(_) => {
+                panic!("review mode must not be entered or exited before admission")
+            }
+            EventMsg::AgentMessage(message) => {
+                assert!(!message.message.contains("Review was interrupted"));
+            }
+            EventMsg::TurnAborted(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(started, 1);
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }

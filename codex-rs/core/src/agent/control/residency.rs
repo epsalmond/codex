@@ -184,6 +184,15 @@ impl LocalAgentRuntime {
         &self,
         owner: &Arc<crate::session::session::Session>,
     ) -> CodexResult<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
+        // Private delegates are not manager residents and cannot be evicted.
+        if owner
+            .services
+            .thread_extension_data
+            .get::<crate::codex_delegate::StandaloneDelegate>()
+            .is_some()
+        {
+            return Ok(None);
+        }
         let Some(state) = self.manager.upgrade() else {
             return Ok(None);
         };

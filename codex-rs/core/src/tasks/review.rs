@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use codex_prompts::render_review_exit_interrupted;
 use codex_prompts::render_review_exit_success;
@@ -32,12 +34,17 @@ use codex_user_input::ResolvedUserInput;
 use super::SessionTask;
 use super::SessionTaskResult;
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReviewTask;
+pub(crate) struct ReviewTask {
+    entered_item: TurnItem,
+    entered: AtomicBool,
+}
 
 impl ReviewTask {
-    pub(crate) fn new() -> Self {
-        Self
+    pub(crate) fn new(entered_item: TurnItem) -> Self {
+        Self {
+            entered_item,
+            entered: AtomicBool::new(false),
+        }
     }
 }
 
@@ -57,6 +64,16 @@ impl SessionTask for ReviewTask {
         input: Vec<TurnInput>,
         cancellation_token: CancellationToken,
     ) -> SessionTaskResult {
+        // Like regular tasks, cancellation before this future is polled can end the
+        // registered turn without a start event. Host admission announces its own start.
+        session.emit_turn_started(&ctx, TaskKind::Review).await;
+        session
+            .emit_turn_item_started(&ctx, &self.entered_item)
+            .await;
+        session
+            .emit_turn_item_completed(&ctx, self.entered_item.clone())
+            .await;
+        self.entered.store(true, Ordering::Release);
         session
             .services
             .session_telemetry
@@ -91,7 +108,9 @@ impl SessionTask for ReviewTask {
     }
 
     async fn abort(&self, session: Arc<Session>, ctx: Arc<TurnContext>) {
-        exit_review_mode(session, /*review_output*/ None, ctx).await;
+        if self.entered.load(Ordering::Acquire) {
+            exit_review_mode(session, /*review_output*/ None, ctx).await;
+        }
     }
 }
 
@@ -163,6 +182,9 @@ async fn process_review_events(
                 ..
             })
             | EventMsg::AgentMessageContentDelta(AgentMessageContentDeltaEvent { .. }) => {}
+            // The delegate's completion is consumed here, so its start must not
+            // masquerade as another turn on the parent thread either.
+            EventMsg::TurnStarted(_) => {}
             EventMsg::TurnComplete(task_complete) => {
                 // Parse review output from the last agent message (if present).
                 let out = task_complete

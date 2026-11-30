@@ -35,12 +35,9 @@ pub(super) async fn admit(
     provider: &dyn AgentTurnAdmission,
     cancellation: &CancellationToken,
 ) -> Result<Vec<TurnInput>> {
-    // Review forwards the delegate's start event. Other tasks announce the attempt
-    // here so an unresolved admission remains visible and interruptible.
-    if task_kind != TaskKind::Review {
-        session.emit_turn_started(context, task_kind).await;
-        context.extension_data.insert(HostTurnStarted);
-    }
+    // Announce the registered attempt so unresolved admission remains visible and interruptible.
+    session.emit_turn_started(context, task_kind).await;
+    context.extension_data.insert(HostTurnStarted);
     let guard = provider
         .admit_turn(AgentTurnAdmissionRequest {
             thread_id: session.thread_id,

@@ -1417,7 +1417,7 @@ impl Session {
         self.reject_realtime_handoffs_for_turn(&turn_context.sub_id)
             .await;
         if let Some(task) = unadmitted_task {
-            // The task never ran. Unwind setup such as entering review mode.
+            // The task never ran; let it unwind any setup performed before admission.
             task.abort(Arc::clone(self), Arc::clone(&turn_context))
                 .await;
         }
