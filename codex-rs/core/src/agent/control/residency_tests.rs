@@ -1051,4 +1051,6 @@ async fn exclusive_eviction_recheck_retains_live_registration_and_startup_pin(
             .unwrap(),
         super::ThreadEvictionOutcome::Evicted
     );
+    // Eviction does not turn a previously managed runtime into a standalone one.
+    assert!(control.runtime.pin_owned_work_owner(session).await.is_err());
 }

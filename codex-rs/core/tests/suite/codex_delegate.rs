@@ -20,6 +20,7 @@ use core_test_support::apps_test_server::recorded_apps_tool_calls;
 use core_test_support::apps_test_server::search_capable_apps_builder;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_custom_tool_call;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_reasoning_item_added;
@@ -78,6 +79,76 @@ async fn codex_delegate_ignores_legacy_deltas() {
     }
 
     assert_eq!(reasoning_delta_count, 1, "expected one new reasoning delta");
+}
+
+#[cfg_attr(windows, ignore = "no exec_command on Windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_delegate_executes_tools_and_only_emits_parent_turn_lifecycle() {
+    skip_if_no_network!();
+    let server = start_mock_server().await;
+    let response_mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_custom_tool_call("cell", "exec", "text('review-cell-ok');"),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_function_call(
+                    "command",
+                    "exec_command",
+                    r#"{"cmd":"printf review-command-ok"}"#,
+                ),
+                ev_completed("resp-2"),
+            ]),
+            sse(vec![
+                ev_assistant_message("review", "Review complete"),
+                ev_completed("resp-3"),
+            ]),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_model("test-gpt-5.1-codex")
+        .with_config(|config| {
+            config.features.enable(Feature::CodeMode).unwrap();
+            config
+                .features
+                .enable(Feature::AsyncProcessCompletion)
+                .unwrap();
+        })
+        .build_with_auto_env(&server)
+        .await
+        .unwrap();
+    test.codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::Custom {
+                    instructions: "Review changes".into(),
+                },
+                user_facing_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+    let mut starts = Vec::new();
+    let completed = loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::TurnStarted(event) => starts.push(event.turn_id),
+            EventMsg::TurnComplete(event) => break event,
+            _ => {}
+        }
+    };
+    assert_eq!(starts, vec![completed.turn_id]);
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 3);
+    let cell = requests[1].custom_tool_call_output("cell").to_string();
+    assert!(cell.contains("review-cell-ok"), "cell output: {cell}");
+    let command = requests[2].function_call_output("command").to_string();
+    assert!(
+        command.contains("review-command-ok"),
+        "command output: {command}"
+    );
 }
 
 #[cfg_attr(windows, ignore = "no exec_command on Windows")]

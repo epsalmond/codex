@@ -163,6 +163,9 @@ async fn process_review_events(
                 ..
             })
             | EventMsg::AgentMessageContentDelta(AgentMessageContentDeltaEvent { .. }) => {}
+            // The delegate's completion is consumed here, so its start must not
+            // masquerade as another turn on the parent thread either.
+            EventMsg::TurnStarted(_) => {}
             EventMsg::TurnComplete(task_complete) => {
                 // Parse review output from the last agent message (if present).
                 let out = task_complete

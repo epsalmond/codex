@@ -45,6 +45,9 @@ use codex_protocol::turn_input::TurnStartOptions;
 #[cfg(test)]
 use crate::session::completed_session_loop_termination;
 
+/// A private delegate is not registered in the parent's thread manager.
+pub(crate) struct StandaloneDelegate;
+
 /// Start an interactive sub-Codex thread and return its runtime and IO channels.
 ///
 /// Delegates never request approvals, and the returned IO yields their public events.
@@ -102,6 +105,7 @@ pub(crate) async fn run_codex_thread_interactive(
     };
     let mut thread_extension_init = codex_extension_api::ExtensionDataInit::default();
     thread_extension_init.insert(isolation);
+    thread_extension_init.insert(StandaloneDelegate);
     let spawn_result = Session::spawn(SessionSpawnArgs {
         attached_thread: false,
         startup: Some(Arc::clone(&startup)),

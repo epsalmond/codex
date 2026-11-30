@@ -181,6 +181,7 @@ pub(super) async fn spawn_review_thread(
     sess.abort_all_tasks(TurnAbortReason::Replaced).await;
     sess.clear_connector_selection().await;
 
+    sess.emit_turn_started(&tc, TaskKind::Review).await;
     // Announce entering review mode so UIs can switch modes.
     let item = TurnItem::EnteredReviewMode(EnteredReviewModeItem {
         id: uuid::Uuid::now_v7().to_string(),
@@ -190,9 +191,6 @@ pub(super) async fn spawn_review_thread(
     sess.emit_turn_item_started(&tc, &item).await;
     sess.emit_turn_item_completed(&tc, item).await;
 
-    // TODO(ccunningham): Review turns currently rely on `spawn_task` for TurnComplete but do not
-    // emit a parent TurnStarted. Consider giving review a full parent turn lifecycle
-    // (TurnStarted + TurnComplete) for consistency with other standalone tasks.
     sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new())
         .await;
 }
