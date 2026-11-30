@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Run an explicit local Codex semantic-navigation experiment."""
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+from codex_navigation_trial_metrics import GRADES, atomic_write, locked, publish
+from codex_navigation_trial_observation import observe
+
+SOCKET_ENV = "CODEX_SEMANTIC_NAVIGATION_SOCKET"
+
+
+def private_state(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    attrs = path.lstat()
+    if (
+        not stat.S_ISDIR(attrs.st_mode)
+        or attrs.st_uid != os.geteuid()
+        or attrs.st_mode & 0o077
+    ):
+        raise ValueError("trial state must be an owner-only directory")
+    return path.resolve()
+
+
+def selected_socket(explicit):
+    directory = Path("/tmp").resolve() / f"codex-daemon-{os.geteuid()}"
+    endpoint = Path(explicit) if explicit else directory / "semantic-navigation.sock"
+    if endpoint.parent != directory:
+        raise ValueError(
+            "on arm requires a socket in the reserved Codex socket directory"
+        )
+    for path, predicate, mode in (
+        (directory, stat.S_ISDIR, 0o700),
+        (endpoint, stat.S_ISSOCK, 0o600),
+    ):
+        attrs = path.lstat()
+        if (
+            not predicate(attrs.st_mode)
+            or attrs.st_uid != os.geteuid()
+            or stat.S_IMODE(attrs.st_mode) != mode
+        ):
+            raise ValueError("on arm requires an owner-only local broker socket")
+    return str(endpoint)
+
+
+def baseline(cwd):
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(cwd), *args], text=True
+        ).rstrip("\n")
+
+    return {
+        "cwd": str(cwd),
+        "checkout": git("rev-parse", "--show-toplevel"),
+        "common_git_dir": git(
+            "rev-parse", "--path-format=absolute", "--git-common-dir"
+        ),
+        "git_dir": git("rev-parse", "--absolute-git-dir"),
+        "revision": git("rev-parse", "--verify", "HEAD"),
+        "dirty": bool(git("status", "--porcelain=v1", "--untracked-files=normal")),
+    }
+
+
+def timestamp():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def write_receipt(directory, trial):
+    atomic_write(directory / "receipt.json", json.dumps(trial, indent=2) + "\n")
+
+
+def publication(args):
+    if args.metrics_file:
+        try:
+            publish(args.state, args.metrics_file)
+        except (OSError, ValueError, KeyError) as error:
+            if args.action == "metrics":
+                raise
+            print(f"trial metrics publication failed: {error}", file=sys.stderr)
+
+
+def stop_process(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        process.wait(timeout=5)
+    except ProcessLookupError:
+        process.wait()
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def codex_version(binary, cwd):
+    return subprocess.check_output([binary, "--version"], cwd=cwd, text=True).strip()
+
+
+def execute(args, directory, trial, prompt, before):
+    phase = "resume" if trial["thread_id"] else "start"
+    run = {
+        "phase": phase,
+        "status": "running",
+        "baseline": before,
+        "prompt_sha256": hashlib.sha256(prompt).hexdigest(),
+        "started_at": timestamp(),
+        "codex_version": codex_version(trial["codex"], before["cwd"]),
+    }
+    if trial["cohort"] == "paired" and phase == "start":
+        if run["codex_version"] != trial["codex_version"]:
+            raise ValueError("Codex version changed during the paired trial")
+    trial["runs"].append(run)
+    index = len(trial["runs"])
+    run["events"] = f"run-{index}.events.jsonl"
+    run["trace"] = f"run-{index}.trace.log"
+    write_receipt(directory, trial)
+    publication(args)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "CODEX_HOME": trial["codex_home"],
+            "RUST_LOG": "codex_otel.trace_safe=info",
+            SOCKET_ENV: trial["socket"] if trial["arm"] == "on" else "",
+        }
+    )
+    cwd = before["cwd"]
+    command = [
+        trial["codex"],
+        "exec",
+        "--json",
+        "--color",
+        "never",
+        "-C",
+        cwd,
+        "-s",
+        trial["sandbox"],
+    ]
+    if trial["model"]:
+        command += ["-m", trial["model"]]
+    if trial["profile"]:
+        command += ["-p", trial["profile"]]
+    if phase == "resume":
+        command += ["resume", trial["thread_id"]]
+    command.append("-")
+
+    status, exit_code = "failed", None
+    events, trace = directory / run["events"], directory / run["trace"]
+    wall_start = time.time()
+    start = time.monotonic()
+    with events.open("xb") as stdout, trace.open("xb") as stderr:
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+            )
+        except OSError as error:
+            run["launch_error"] = str(error)
+        else:
+            try:
+                process.communicate(input=prompt, timeout=args.timeout)
+                status = "completed" if process.returncode == 0 else "failed"
+            except subprocess.TimeoutExpired:
+                stop_process(process)
+                status = "timed_out"
+            except KeyboardInterrupt:
+                stop_process(process)
+                status = "cancelled"
+            exit_code = process.returncode
+    end = time.monotonic()
+    # Rollout timestamps have millisecond resolution. Two execs on the same
+    # trial are serialized by the per-trial lock.
+    try:
+        observed = observe(
+            events,
+            trace,
+            Path(trial["codex_home"]),
+            math.floor(wall_start * 1000) / 1000,
+            time.time(),
+        )
+        if trial["thread_id"] and observed["thread_id"] != trial["thread_id"]:
+            raise ValueError("resumed unexpected root thread")
+        trial["thread_id"] = observed["thread_id"]
+        if status == "completed" and not observed["turn_completed"]:
+            status = "failed"
+        run.update(observed)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        run.update(
+            {
+                "observation_error": str(error),
+                "usage_coverage": "unavailable",
+                "navigation_use": "unknown",
+            }
+        )
+        if status == "completed":
+            status = "failed"
+    run.update(
+        {
+            "status": status,
+            "exit_code": exit_code,
+            "elapsed_seconds": round(end - start, 6),
+            "finished_at": timestamp(),
+        }
+    )
+    write_receipt(directory, trial)
+    publication(args)
+    return status
+
+
+def create(args, arm, cohort, prompt, before, socket, pair=None):
+    identity = str(uuid.uuid4())
+    directory = args.state / identity
+    directory.mkdir(mode=0o700)
+    trial = {
+        "schema_version": 1,
+        "id": identity,
+        "arm": arm,
+        "cohort": cohort,
+        "pair_id": pair,
+        "codex": args.codex,
+        "codex_version": args.codex_version,
+        "codex_home": str(args.codex_home),
+        "socket": socket,
+        "sandbox": args.sandbox,
+        "model": args.model,
+        "profile": args.profile,
+        "thread_id": None,
+        "runs": [],
+    }
+    with locked(directory / "run.lock", blocking=False):
+        status = execute(args, directory, trial, prompt, before)
+    return {
+        "id": identity,
+        "arm": arm,
+        "status": status,
+        "receipt": str(directory / "receipt.json"),
+    }
+
+
+def prompt_bytes(args):
+    if args.prompt_file:
+        prompt = args.prompt_file.read_bytes()
+    elif not sys.stdin.isatty():
+        prompt = sys.stdin.buffer.read()
+    else:
+        raise ValueError("supply --prompt-file or pipe a prompt to stdin")
+    if not prompt.strip():
+        raise ValueError("prompt is empty")
+    return prompt
+
+
+def resume_or_grade(args):
+    identity = uuid.UUID(args.id)
+    if identity.version != 4:
+        raise ValueError("expected the trial ID printed by the launcher")
+    directory = args.state / str(identity)
+    with locked(directory / "run.lock", blocking=False):
+        trial = json.loads((directory / "receipt.json").read_text())
+        if args.action == "grade":
+            run = trial["runs"][0]
+            if run["status"] == "running" or not run.get("thread_id"):
+                raise ValueError(
+                    "grade requires a terminal start with a known root thread"
+                )
+            if run.get("grade", args.grade) != args.grade:
+                raise ValueError("a different grade has already been recorded")
+            run["grade"] = args.grade
+            write_receipt(directory, trial)
+            publication(args)
+            return {"id": trial["id"], "grade": args.grade}
+        if not trial["thread_id"]:
+            raise ValueError("trial has no root thread to resume")
+        if trial["runs"][-1]["status"] == "running":
+            trial["runs"][-1]["status"] = "abandoned"
+            write_receipt(directory, trial)
+        before = baseline(Path(trial["runs"][0]["baseline"]["cwd"]))
+        original = trial["runs"][0]["baseline"]
+        if any(
+            before[key] != original[key]
+            for key in ("checkout", "common_git_dir", "git_dir")
+        ):
+            raise ValueError("the original Git checkout is no longer present")
+        if trial["arm"] == "on":
+            selected_socket(trial["socket"])
+        status = execute(args, directory, trial, prompt_bytes(args), before)
+        return {
+            "id": trial["id"],
+            "arm": trial["arm"],
+            "status": status,
+            "receipt": str(directory / "receipt.json"),
+        }
+
+
+def positive_seconds(value):
+    duration = float(value)
+    if not math.isfinite(duration) or duration <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive finite number")
+    return duration
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state"))
+        / "codex/navigation-trials",
+    )
+    parser.add_argument(
+        "--metrics-file",
+        type=Path,
+        default=os.getenv("CODEX_NAVIGATION_TRIAL_METRICS_FILE"),
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in ("start", "pair", "resume"):
+        command = commands.add_parser(action)
+        command.add_argument("--prompt-file", type=Path)
+        command.add_argument("--timeout", type=positive_seconds, default=600)
+        if action == "resume":
+            command.add_argument("id")
+        else:
+            command.add_argument("--cwd", type=Path, default=Path.cwd())
+            command.add_argument("--socket", default=os.getenv(SOCKET_ENV))
+            command.add_argument("--codex", default="codex")
+            command.add_argument("--model")
+            command.add_argument("--profile")
+            command.set_defaults(sandbox="read-only")
+            if action == "start":
+                command.add_argument(
+                    "--sandbox",
+                    choices=("read-only", "workspace-write"),
+                    default="read-only",
+                )
+    grade = commands.add_parser("grade")
+    grade.add_argument("id")
+    grade.add_argument("grade", choices=GRADES)
+    commands.add_parser("metrics")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    os.umask(0o077)
+    args.state = private_state(args.state)
+    if args.action == "metrics":
+        if not args.metrics_file:
+            raise ValueError(
+                "metrics requires --metrics-file or CODEX_NAVIGATION_TRIAL_METRICS_FILE"
+            )
+        publication(args)
+        return 0
+    if args.action in {"resume", "grade"}:
+        result = resume_or_grade(args)
+    else:
+        before = baseline(args.cwd.resolve(strict=True))
+        if args.action == "pair" and before["dirty"]:
+            raise ValueError("paired mode requires a clean Git checkout")
+        prompt = prompt_bytes(args)
+        socket = selected_socket(args.socket)
+        args.codex_home = (
+            Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
+            .expanduser()
+            .resolve(strict=True)
+        )
+        binary = shutil.which(args.codex)
+        if not binary:
+            raise ValueError("Codex executable not found")
+        args.codex = str(Path(binary).absolute())
+        args.codex_version = codex_version(args.codex, before["cwd"])
+        first = secrets.choice(("on", "off"))
+        if args.action == "start":
+            result = create(args, first, "random", prompt, before, socket)
+        else:
+            pair = str(uuid.uuid4())
+            second = "off" if first == "on" else "on"
+            arms = [create(args, first, "paired", prompt, before, socket, pair)]
+            comparable = baseline(args.cwd.resolve(strict=True)) == before
+            if comparable and arms[0]["status"] != "cancelled":
+                arms.append(
+                    create(args, second, "paired", prompt, before, socket, pair)
+                )
+                comparable = baseline(args.cwd.resolve(strict=True)) == before
+            result = {
+                "pair_id": pair,
+                "same_saved_baseline": comparable,
+                "arms": arms,
+                "status": "completed"
+                if len(arms) == 2
+                and comparable
+                and all(arm["status"] == "completed" for arm in arms)
+                else "failed",
+            }
+            atomic_write(
+                args.state / f"pair-{pair}.json", json.dumps(result, indent=2) + "\n"
+            )
+    print(json.dumps(result))
+    return 0 if result.get("status", "completed") == "completed" else 1
+
+
+def terminate(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"codex-navigation-trial: {error}", file=sys.stderr)
+        sys.exit(1)

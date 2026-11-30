@@ -616,3 +616,65 @@ outside the counters. Counters reset when the broker restarts. An `ok` result
 can be empty or truncated. Canary checks against expected locations are the
 separate measure of lookup correctness. The broker metrics contain no paths,
 workspace IDs, symbols, or source contents.
+
+## Compare navigation on and off
+
+Use `scripts/codex-navigation-trial start` to opt a local `codex exec` task into
+random assignment. The launcher chooses once with equal probability when it
+starts the root thread. The root and its descendants use the same embedded
+Codex host, so they share the assigned tool catalog. Continue the same thread
+with `codex-navigation-trial resume <trial-id>` to retain its arm. Use ordinary
+Codex launches for everyday work. The launcher supports Git-linked worktrees
+as the working directory, using the same broker registration and exact saved
+input requirements as other Codex launches.
+
+```bash
+scripts/codex-navigation-trial start --cwd "$checkout" --prompt-file "$prompt"
+scripts/codex-navigation-trial resume "$trial_id" --prompt-file "$followup"
+scripts/codex-navigation-trial pair --cwd "$checkout" --prompt-file "$prompt"
+```
+
+The on arm uses the current owner-only broker socket, with `--socket` available
+for a private fixture. Check the checkout's broker binding before enrolling its
+tasks. The off arm starts an embedded host with the extension omitted. `start`
+uses a read-only sandbox by default and also accepts `--sandbox workspace-write`.
+`pair` runs two fresh read-only roots in randomly chosen order from the same
+clean Git checkout and forwards identical prompt bytes to both. Prepare warm or
+cold broker and file-cache conditions according to the [operator-value plan](https://github.com/epsalmond/management-plane/blob/main/docs/codex-semantic-navigation.md#measuring-operator-value).
+Keep paired and randomized trials separate. Use a neutral prompt for an
+adoption or usefulness measurement.
+
+The launcher prints a private receipt path and trial ID. It keeps CLI JSON
+output and opt-in metadata traces in an owner-only directory under
+`${XDG_STATE_HOME:-$HOME/.local/state}/codex/navigation-trials`. Each execution
+records wall time from CLI launch through process exit. Follow-up executions
+are recorded separately, with the assigned arm preserved and idle time between
+executions excluded. The receipt records the actual worktree, common Git
+directory, source revision, and whether Git reported changes.
+
+Tool use comes from native receipts for attempted direct and nested Code Mode
+calls to `functions.semantic_navigation`. Usage sums provider-reported
+incremental response records for the observed root session and descendants.
+The export separates uncached input, cached input, cache writes, and output.
+Complete coverage requires agreement between those records, the usage trace,
+and each turn's independent sampling count. Missing evidence, retries, or
+startup traffic with unaccounted usage mark coverage partial or unavailable.
+Only complete usage enters exported token comparisons. A CLI completion shows that
+the task ended. Score the final answer separately against its expected result
+and record the initial task's grade with `grade <trial-id> correct` or
+`grade <trial-id> incorrect`.
+
+On NAS, to publish aggregate counts alongside broker health, use the same
+trial-state directory for all launches and set:
+
+```bash
+export CODEX_NAVIGATION_TRIAL_METRICS_FILE=/var/lib/node_exporter/textfile_collector/codex-semantic-navigation-trial.prom
+scripts/codex-navigation-trial metrics
+```
+
+The launcher updates the snapshot at assignment and completion, and when a
+grade is recorded. `metrics` also refreshes the snapshot during quiet periods.
+The snapshot contains only fixed arm, cohort, execution phase, completion,
+coverage, grade, and tool-source labels. Keep the private receipts for paired
+scoring and audit. They contain paths and session identifiers and should stay
+local.
