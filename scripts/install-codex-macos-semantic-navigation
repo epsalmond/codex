@@ -106,6 +106,8 @@ def install(broker, registry):
     plist = plistlib.dumps({
         "Label": LABEL,
         "ProgramArguments": [sys.executable, str(bootstrap), "_serve", str(installed_broker), str(installed_registry)],
+        # Each lookup fingerprints saved inputs while the caller waits on its Unix socket.
+        "ProcessType": "Interactive",
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 15,
