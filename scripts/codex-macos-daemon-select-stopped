@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Select a pinned local package after an existing macOS Codex daemon exits."""
+
+import argparse
+from contextlib import closing
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import pty
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+
+FEATURE = "semantic_navigation_trial"
+PROMPT = "Copy this package? [y/N]: \n"
+START_RACE = b"daemon running state changed while awaiting confirmation"
+RESTART = "The running daemon will restart; active or queued work may be interrupted."
+
+
+class Superseded(Exception):
+    pass
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def selected(profile):
+    return (profile / "packages/app-server-daemon/current/bin/codex").resolve(strict=True)
+
+
+def feature(profile):
+    with (profile / "config.toml").open("rb") as stream:
+        return tomllib.load(stream).get("features", {}).get(FEATURE)
+
+
+def require_expected(profile, baseline, plan):
+    if feature(profile) is False:
+        raise Superseded("The profile disabled the experiment.")
+    if selected(profile) != baseline or digest(baseline) != plan["expected_sha256"]:
+        raise Superseded("The profile selected a different package.")
+
+
+def require_candidate(package, binary, expected):
+    # macOS does not execute ordinary files through /dev/fd. The operator
+    # seals this private package before arming a deferred selection.
+    if any(not (p.stat().st_flags & stat.UF_IMMUTABLE) for p in (package, binary)):
+        raise ValueError("seal the pinned private package and executable with chflags uchg")
+    if digest(binary) != expected:
+        raise ValueError("the staged package executable differs from the pinned SHA-256")
+
+
+def process_path(pid):
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    path = ctypes.create_string_buffer(4096)
+    if library.proc_pidpath(pid, path, len(path)) <= 0:
+        raise ProcessLookupError(pid)
+    return Path(os.fsdecode(path.value))
+
+
+def process_unique_id(pid):
+    # XNU proc_uniqidentifierinfo is UUID[16], unique ID, parent ID,
+    # and three reserved u64s. The daemon pid file uses the same identity.
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    payload = (ctypes.c_uint64 * 7)()
+    if library.proc_pidinfo(pid, 17, 1, payload, ctypes.sizeof(payload)) != ctypes.sizeof(payload):
+        raise ProcessLookupError(pid)
+    return payload[2]
+
+
+def wait_for_exit(profile, baseline):
+    try:
+        entry = json.loads((profile / "app-server-daemon/daemon.pid").read_text())
+    except FileNotFoundError:
+        return False
+    identity = entry["processIdentity"]
+    boot = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
+    pid = entry["pid"]
+    if identity["bootId"].lower() != boot.lower() or not isinstance(pid, int) or pid <= 1:
+        return False
+    with closing(select.kqueue()) as queue:
+        registration = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                     flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                     fflags=select.KQ_NOTE_EXIT)
+        try:
+            queue.control([registration], 0, 0)
+            if process_unique_id(pid) != identity["uniqueId"]:
+                return False
+            if process_path(pid).resolve(strict=True) != baseline:
+                raise Superseded("The running executable differs from the expected package.")
+        except OSError as error:
+            if error.errno == errno.ESRCH or isinstance(error, (ProcessLookupError, FileNotFoundError)):
+                return False
+            raise
+        print("Waiting for the existing daemon to exit naturally.", flush=True)
+        queue.control(None, 1, None)
+        return True
+
+
+def read_terminal(descriptor, deadline):
+    if not select.select([descriptor], [], [], max(0, deadline - time.monotonic()))[0]:
+        raise TimeoutError("the native installer did not finish")
+    try:
+        return os.read(descriptor, 4096)
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
+        return b""
+
+
+def install(profile, baseline, package, binary, plan, env):
+    expected_sha = plan["sha256"]
+    require_candidate(package, binary, expected_sha)
+    primary, terminal = pty.openpty()
+    editor = None
+    try:
+        editor = subprocess.Popen(
+            [binary, "app-server", "daemon", "update", "--from-cli"],
+            cwd=profile, env=env, stdin=terminal, stdout=terminal, stderr=terminal,
+        )
+        os.close(terminal)
+        terminal = None
+        deadline = time.monotonic() + 180
+        received = bytearray()
+        while not received.replace(b"\r\n", b"\n").endswith(PROMPT.encode()):
+            chunk = read_terminal(primary, deadline)
+            if not chunk or len(received) > 16384:
+                raise ValueError("the native installer did not offer the expected confirmation")
+            received.extend(chunk)
+        description = received.decode().replace("\r\n", "\n")
+        expected = (
+            f"from {package}.\nThe daemon package will be installed in "
+            f"{profile / 'packages/app-server-daemon'}.\n"
+            "The daemon keeps running this codex-shake package until codex-shake is updated.\n"
+        )
+        if description.endswith(expected + RESTART + "\n" + PROMPT):
+            os.write(primary, b"no\n")
+            return False
+        if not description.endswith(expected + PROMPT):
+            raise ValueError("the native installer offered an unexpected package or destination")
+        require_expected(profile, baseline, plan)
+        require_candidate(package, binary, expected_sha)
+        if process_path(editor.pid).resolve(strict=True) != binary:
+            raise ValueError("the native installer runs a different executable")
+        os.write(primary, b"yes\n")
+        response = bytearray()
+        while chunk := read_terminal(primary, deadline):
+            if len(response) > 16384:
+                raise ValueError("the native installer returned an unexpected response")
+            response.extend(chunk)
+        result = editor.wait(timeout=5)
+        if START_RACE in response:
+            return False
+        if result != 0:
+            raise ValueError(f"the stopped-only native selection failed with exit status {result}")
+        return True
+    finally:
+        os.close(primary)
+        if terminal is not None:
+            os.close(terminal)
+        if editor is not None and editor.poll() is None:
+            editor.kill()
+            editor.wait()
+
+
+def select_package(plan_file, receipt):
+    metadata = plan_file.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        raise ValueError("the activation plan must be a private owner-controlled file")
+    plan = json.loads(plan_file.read_text())
+    receipt_data = {"source": plan["source"], "sha256": plan["sha256"],
+                    "state": "selected_for_next_normal_start"}
+    if receipt.exists():
+        if json.loads(receipt.read_text()) == receipt_data:
+            return
+        raise ValueError("choose a new receipt path for this package")
+    profile = Path(plan["profile"]).resolve(strict=True)
+    package = Path(plan["package"]).resolve(strict=True)
+    binary = (package / "bin/codex").resolve(strict=True)
+    baseline = Path(plan["expected_binary"]).resolve(strict=True)
+    env = {**os.environ, "CODEX_HOME": str(profile)}
+    require_candidate(package, binary, plan["sha256"])
+    version = subprocess.check_output([binary, "--version"], cwd=profile, env=env, text=True,
+                                      timeout=20).splitlines()
+    if f'Source commit: {plan["source"]}' not in version:
+        raise ValueError("the pinned package does not report the reviewed source")
+    while True:
+        installed = selected(profile)
+        if installed != baseline and digest(installed) == plan["sha256"]:
+            break
+        require_expected(profile, baseline, plan)
+        if not wait_for_exit(profile, baseline) and not install(profile, baseline, package, binary, plan, env):
+            if not wait_for_exit(profile, baseline):
+                raise ValueError("a competing daemon startup is still initializing")
+    with (profile / "app-server-daemon/daemon.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if selected(profile) != installed or digest(installed) != plan["sha256"] or feature(profile) is False:
+            raise Superseded("The selected package or experiment setting changed.")
+        if feature(profile) is not True:
+            subprocess.run([installed, "features", "enable", FEATURE], cwd=profile, env=env,
+                           timeout=20, check=True, stdout=subprocess.DEVNULL)
+        if feature(profile) is not True:
+            raise ValueError("the profile did not enable the trial")
+        with tempfile.NamedTemporaryFile(mode="w", dir=receipt.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(receipt_data, stream)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.replace(temporary, receipt)
+            finally:
+                temporary.unlink(missing_ok=True)
+    print("The verified package is selected for the next ordinary Codex start.", flush=True)
+
+
+def arm(plan_file, receipt):
+    profile = Path(json.loads(plan_file.read_text())["profile"]).resolve(strict=True)
+    names = {Path.home() / ".codex": "default", Path.home() / ".codex-arcade": "arcade"}
+    name = names.get(profile)
+    if name is None:
+        raise ValueError("choose the personal or Arcade Codex home")
+    label = f"com.codex.navigation-trial.{name}"
+    domain = f"gui/{os.getuid()}"
+    launchctl = "/bin/launchctl"
+    directory = Path.home() / "Library/LaunchAgents"
+    directory.mkdir(exist_ok=True)
+    if directory.resolve(strict=True) != directory:
+        raise ValueError("expected the standard real user LaunchAgents directory")
+    destination = directory / f"{label}.plist"
+    if destination.exists() or subprocess.run(
+        [launchctl, "print", f"{domain}/{label}"], capture_output=True,
+    ).returncode == 0:
+        raise ValueError(f"the {label} activation is already defined")
+    log = receipt.with_suffix(".log")
+    with log.open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+    payload = {
+        "Label": label,
+        "ProgramArguments": [sys.executable, str(Path(__file__).resolve(strict=True)),
+                             "--plan", str(plan_file.resolve(strict=True)), "--receipt", str(receipt)],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 60,
+        "StandardOutPath": str(log),
+        "StandardErrorPath": str(log),
+        "Umask": 0o077,
+    }
+    with destination.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        plistlib.dump(payload, stream)
+    subprocess.run([launchctl, "bootstrap", domain, str(destination)], check=True)
+    print(f"Armed {label} for the next stopped-daemon activation.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--receipt", required=True, type=Path)
+    parser.add_argument("--arm", action="store_true", help="install the deferred per-profile user LaunchAgent")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("this selector requires macOS")
+    try:
+        if args.arm:
+            arm(args.plan, args.receipt)
+        else:
+            select_package(args.plan, args.receipt)
+    except Superseded as error:
+        print(error, flush=True)
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))
