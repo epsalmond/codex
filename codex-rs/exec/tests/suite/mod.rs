@@ -16,8 +16,8 @@ mod originator;
 mod output_last_message;
 mod output_schema;
 mod prompt_stdin;
-mod review;
 mod resume;
+mod review;
 mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;

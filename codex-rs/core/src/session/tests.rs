@@ -13648,7 +13648,14 @@ async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
         content: vec![ResolvedUserInput::text("start review".to_string())],
         client_id: None,
     }];
-    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new())
+    let item = TurnItem::EnteredReviewMode(EnteredReviewModeItem {
+        id: "review-item".to_string(),
+        target: codex_protocol::protocol::ReviewTarget::Custom {
+            instructions: "start review".to_string(),
+        },
+        user_facing_hint: "start review".to_string(),
+    });
+    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new(item))
         .await;
 
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;

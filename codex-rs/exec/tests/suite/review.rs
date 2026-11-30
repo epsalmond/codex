@@ -20,7 +20,12 @@ async fn review_jsonl_reports_one_complete_turn() -> anyhow::Result<()> {
     let test = test_codex_exec();
     let output = test
         .cmd_with_server(&server)
-        .args(["--skip-git-repo-check", "--json", "review", "Review this change"])
+        .args([
+            "--skip-git-repo-check",
+            "--json",
+            "review",
+            "Review this change",
+        ])
         .output()?;
     assert!(output.status.success(), "exec review failed: {output:?}");
     mock.single_request();

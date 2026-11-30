@@ -59,7 +59,9 @@ impl SessionTask for ReviewTask {
         cancellation_token: CancellationToken,
     ) -> SessionTaskResult {
         session.emit_turn_started(&ctx, TaskKind::Review).await;
-        session.emit_turn_item_started(&ctx, &self.entered_item).await;
+        session
+            .emit_turn_item_started(&ctx, &self.entered_item)
+            .await;
         session
             .emit_turn_item_completed(&ctx, self.entered_item.clone())
             .await;

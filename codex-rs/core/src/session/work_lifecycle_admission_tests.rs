@@ -128,11 +128,18 @@ async fn closed_root_does_not_announce_unstarted_review() {
         },
     );
     session
-        .spawn_task(turn_context, Vec::new(), crate::tasks::ReviewTask::new(item))
+        .spawn_task(
+            turn_context,
+            Vec::new(),
+            crate::tasks::ReviewTask::new(item),
+        )
         .await;
     let event = events.recv().await.expect("expected admission rejection");
     assert!(matches!(event.msg, EventMsg::Error(_)), "{event:?}");
-    assert!(events.try_recv().is_err(), "unexpected review lifecycle event");
+    assert!(
+        events.try_recv().is_err(),
+        "unexpected review lifecycle event"
+    );
 }
 
 #[tokio::test]
