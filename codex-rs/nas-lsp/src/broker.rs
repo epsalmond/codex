@@ -19,9 +19,12 @@ use codex_lsp_protocol::NavigationRequest;
 use codex_lsp_protocol::NavigationResponse;
 use codex_lsp_protocol::PROTOCOL_VERSION;
 use codex_lsp_protocol::Status;
+use codex_lsp_protocol::WorkspaceEligibilityRequest;
+use codex_lsp_protocol::WorkspaceEligibilityResponse;
 use codex_lsp_protocol::fit_response;
 use codex_lsp_protocol::read_frame;
 use codex_lsp_protocol::write_frame;
+use std::collections::HashSet;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::fs::{self};
@@ -49,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Broker {
     inner: Arc<Inner>,
     metrics: Option<Arc<Metrics>>,
+    synthetic_workspace_ids: Arc<HashSet<String>>,
 }
 struct Inner {
     config: BrokerConfig,
@@ -103,7 +107,11 @@ impl IndexCheckoutAnchors {
         }))
     }
 
-    fn resolve(&self, workspace: &str, checkout: &Path) -> Option<(&CheckoutAnchor, RootIdentity)> {
+    fn resolve(
+        &self,
+        workspace: Option<&str>,
+        checkout: &Path,
+    ) -> Option<(&CheckoutAnchor, RootIdentity)> {
         if let Ok(identity) = self.primary.resolve(checkout) {
             return Some((&self.primary, identity));
         }
@@ -112,11 +120,13 @@ impl IndexCheckoutAnchors {
             Ok(identity) => Some((publisher, identity)),
             Err(CheckoutError::InvalidLink) => None,
             Err(CheckoutError::AnchorChanged) => {
-                self.publisher_warning.call_once(|| {
-                    eprintln!(
-                        "semantic navigation publisher identity for workspace {workspace:?} is unavailable or changed. Verify the publisher checkout and restart the broker"
-                    );
-                });
+                if let Some(workspace) = workspace {
+                    self.publisher_warning.call_once(|| {
+                        eprintln!(
+                            "semantic navigation publisher identity for workspace {workspace:?} is unavailable or changed. Verify the publisher checkout and restart the broker"
+                        );
+                    });
+                }
                 None
             }
         }
@@ -160,6 +170,7 @@ impl Broker {
                 checkout_anchors,
             }),
             metrics: None,
+            synthetic_workspace_ids: Arc::default(),
         })
     }
 
@@ -187,10 +198,12 @@ impl Broker {
                 "synthetic workspace must be registered",
             ));
         }
+        let synthetic_workspace_ids: HashSet<_> = synthetic_workspace_ids.into_iter().collect();
         self.metrics = Some(Arc::new(Metrics::new(
             file,
-            synthetic_workspace_ids.into_iter().collect(),
+            synthetic_workspace_ids.clone(),
         )));
+        self.synthetic_workspace_ids = Arc::new(synthetic_workspace_ids);
         Ok(self)
     }
 
@@ -283,7 +296,7 @@ impl Broker {
                     {
                         return None;
                     }
-                    let (anchor, identity) = anchors.resolve(&workspace.id, checkout)?;
+                    let (anchor, identity) = anchors.resolve(Some(&workspace.id), checkout)?;
                     (checkout, identity, Some(anchor))
                 } else {
                     (
@@ -331,6 +344,62 @@ impl Broker {
                     route.anchor.is_none(),
                     route.checkout == route.workspace.checkout,
                 )
+            })
+    }
+
+    fn workspace_eligible(&self, request: &WorkspaceEligibilityRequest) -> bool {
+        let cwd = &request.cwd;
+        if request.version != PROTOCOL_VERSION
+            || !cwd.is_absolute()
+            || !fs::canonicalize(cwd).is_ok_and(|path| path.as_os_str() == cwd.as_os_str())
+            || !fs::symlink_metadata(cwd).is_ok_and(|metadata| {
+                metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() }
+            })
+        {
+            return false;
+        }
+
+        if let Some((position, workspace)) = self
+            .inner
+            .config
+            .workspaces
+            .iter()
+            .enumerate()
+            .find(|(_, workspace)| cwd.starts_with(&workspace.root))
+        {
+            if self.synthetic_workspace_ids.contains(&workspace.id) {
+                return false;
+            }
+            if RootIdentity::read(&workspace.root).ok().as_ref()
+                == Some(&self.inner.identities[position])
+                && !crosses_checkout_boundary(&workspace.root, cwd)
+            {
+                return true;
+            }
+        }
+
+        let nearest_checkout = self
+            .inner
+            .checkout_anchors
+            .iter()
+            .any(Option::is_some)
+            .then(|| linked_checkout::nearest_checkout(cwd))
+            .flatten();
+        self.inner
+            .config
+            .indexed_workspaces
+            .iter()
+            .enumerate()
+            .any(|(position, workspace)| {
+                if let Some(anchors) = &self.inner.checkout_anchors[position] {
+                    nearest_checkout
+                        .is_some_and(|checkout| anchors.resolve(None, checkout).is_some())
+                } else {
+                    cwd.starts_with(&workspace.checkout)
+                        && RootIdentity::read(&workspace.checkout).ok().as_ref()
+                            == Some(&self.inner.index_identities[position])
+                        && !crosses_checkout_boundary(&workspace.checkout, cwd)
+                }
             })
     }
 
@@ -543,12 +612,22 @@ impl Broker {
         let request: NavigationRequest = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => {
-                send_response(
-                    &mut stream,
-                    status(Status::InvalidRequest, "invalid_json"),
-                    MAX_RESPONSE_BYTES,
-                )
-                .await;
+                if let Ok(request) = serde_json::from_slice::<WorkspaceEligibilityRequest>(&bytes) {
+                    let response = WorkspaceEligibilityResponse {
+                        version: PROTOCOL_VERSION,
+                        eligible: self.workspace_eligible(&request),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&response) {
+                        send_frame_response(&mut stream, &bytes).await;
+                    }
+                } else {
+                    send_response(
+                        &mut stream,
+                        status(Status::InvalidRequest, "invalid_json"),
+                        MAX_RESPONSE_BYTES,
+                    )
+                    .await;
+                }
                 return;
             }
         };
@@ -651,9 +730,13 @@ async fn send_response<W: tokio::io::AsyncWrite + Unpin>(
         Err(_) if budget >= 1 => b"0".to_vec(),
         Err(_) => return,
     };
+    send_frame_response(writer, &bytes).await;
+}
+
+async fn send_frame_response<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) {
     let _ = tokio::time::timeout(
         Duration::from_millis(250),
-        write_frame(writer, &bytes, MAX_RESPONSE_BYTES),
+        write_frame(writer, bytes, MAX_RESPONSE_BYTES),
     )
     .await;
 }
@@ -744,6 +827,7 @@ mod tests {
     use crate::config::WorkspaceConfig;
     use codex_lsp_protocol::Operation;
     use codex_lsp_protocol::Position;
+    use codex_lsp_protocol::WorkspaceEligibilityKind;
     use std::ffi::OsStr;
     use tokio::io::AsyncWriteExt;
 
@@ -786,6 +870,195 @@ mod tests {
         .expect("worktree marker");
         assert!(crosses_checkout_boundary(checkout.path(), &app));
         assert!(!crosses_checkout_boundary(&linked, &app));
+    }
+
+    #[test]
+    fn workspace_eligibility_uses_broker_registrations_and_real_git_links() {
+        let (live, mut config) = fixture();
+        let primary = tempfile::tempdir().expect("primary");
+        let publisher = tempfile::tempdir().expect("publisher");
+        let explicit = tempfile::tempdir().expect("explicit");
+        linked_checkout::tests::git(explicit.path(), &[OsStr::new("init")]);
+        let (primary_root, primary_linked) =
+            linked_checkout::tests::make_linked_checkout(primary.path(), true);
+        let (publisher_root, publisher_linked) =
+            linked_checkout::tests::make_linked_checkout(publisher.path(), false);
+        let catalog = primary.path().join("catalog");
+        fs::create_dir(&catalog).expect("catalog");
+        fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).expect("catalog mode");
+        config.indexed_workspaces = vec![
+            index::IndexConfig {
+                id: "prepared".into(),
+                checkout: primary_root.clone(),
+                project: PathBuf::new(),
+                language: "python".into(),
+                database: Some(catalog.join("local.sqlite3")),
+                prepared: Some(index::PreparedIndex {
+                    catalog: catalog.clone(),
+                    publisher_checkout: publisher_root.clone(),
+                }),
+                inputs: vec![PathBuf::new()],
+                generated_dirs: Vec::new(),
+            },
+            index::IndexConfig {
+                id: "explicit".into(),
+                checkout: explicit.path().to_owned(),
+                project: PathBuf::new(),
+                language: "python".into(),
+                database: Some(catalog.join("explicit.sqlite3")),
+                prepared: None,
+                inputs: vec![PathBuf::new()],
+                generated_dirs: Vec::new(),
+            },
+        ];
+        let broker = Broker::new(config).expect("broker");
+        let eligible = |cwd: &Path| {
+            broker.workspace_eligible(&WorkspaceEligibilityRequest {
+                version: PROTOCOL_VERSION,
+                kind: WorkspaceEligibilityKind::WorkspaceEligibility,
+                cwd: cwd.to_owned(),
+            })
+        };
+
+        let app = primary_linked.join("apps/project");
+        let live_child = live.path().join("src");
+        fs::create_dir_all(&app).expect("linked project");
+        fs::create_dir(&live_child).expect("live subdirectory");
+        for cwd in [
+            live.path(),
+            &live_child,
+            explicit.path(),
+            &primary_root,
+            &primary_linked,
+            &app,
+            &publisher_root,
+            &publisher_linked,
+        ] {
+            assert!(eligible(cwd), "{cwd:?}");
+        }
+
+        let alias = primary.path().join("alias");
+        std::os::unix::fs::symlink(&app, &alias).expect("noncanonical alias");
+        let fake = primary.path().join("fake");
+        fs::create_dir(&fake).expect("forged repository");
+        fs::copy(primary_linked.join(".git"), fake.join(".git")).expect("forged link");
+        fs::create_dir(app.join(".git")).expect("nested repository marker");
+        fs::create_dir(live_child.join(".git")).expect("nested live repository marker");
+        let explicit_child = explicit.path().join("nested");
+        fs::create_dir_all(explicit_child.join(".git")).expect("nested index repository marker");
+        for cwd in [
+            primary.path(),
+            Path::new("relative"),
+            &primary_root.join("missing"),
+            &primary_root.join("./"),
+            &live.path().join("source.py"),
+            &live_child,
+            &explicit_child,
+            &fake,
+            &alias,
+            &app,
+        ] {
+            assert!(!eligible(cwd), "{cwd:?}");
+        }
+
+        let old_publisher = publisher.path().join("old-publisher");
+        fs::rename(&publisher_root, old_publisher).expect("move publisher");
+        fs::create_dir_all(publisher_root.join(".git")).expect("replace publisher");
+        assert!(!eligible(&publisher_root));
+        assert!(!eligible(&publisher_linked));
+        assert!(eligible(&primary_linked));
+    }
+
+    #[tokio::test]
+    async fn workspace_eligibility_wire_coexists_with_counted_lookup() {
+        let (synthetic, mut config) = fixture();
+        let live = tempfile::tempdir().expect("live root");
+        let mut workspace = (*config.workspaces[0]).clone();
+        workspace.id = "live".to_owned();
+        workspace.root = live.path().to_owned();
+        config.workspaces.push(Arc::new(workspace));
+        let metrics_path = synthetic.path().join("navigation.prom");
+        let broker = Broker::new(config.clone())
+            .expect("broker")
+            .with_metrics(metrics_path.clone(), vec!["fixture".to_owned()])
+            .expect("metrics");
+
+        for (version, cwd, expected) in [
+            (PROTOCOL_VERSION, live.path(), true),
+            (PROTOCOL_VERSION, synthetic.path(), false),
+            (PROTOCOL_VERSION + 1, live.path(), false),
+        ] {
+            let payload = serde_json::json!({
+                "version": version,
+                "kind": "workspace_eligibility",
+                "cwd": cwd,
+            });
+            let response = eligibility_test_exchange(&broker, &payload).await;
+            assert_eq!(
+                response,
+                serde_json::json!({"version": PROTOCOL_VERSION, "eligible": expected})
+            );
+        }
+
+        let malformed = serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "kind": "workspace_eligibility",
+            "cwd": live.path(),
+            "operation": "definition",
+        });
+        assert_eq!(
+            eligibility_test_exchange(&broker, &malformed).await,
+            serde_json::json!({
+                "status": "invalid_request", "locations": [], "truncated": false,
+                "reason": "invalid_json"
+            }),
+        );
+
+        let metrics = broker.metrics.as_ref().expect("metrics");
+        metrics.publish(0, false).expect("probe snapshot");
+        let snapshot = fs::read_to_string(&metrics_path).expect("metrics snapshot");
+        assert!(!snapshot.contains("lookups_total{"));
+        assert_eq!(broker.inner.pool.active_workers().await, 0);
+
+        let mut request = request(&config);
+        request.cwd = live.path().to_owned();
+        request.path = "private-absent-file.py".into();
+        let payload = serde_json::to_value(&request).expect("navigation payload");
+        assert_eq!(
+            eligibility_test_exchange(&broker, &payload).await,
+            serde_json::json!({
+                "status": "invalid_request", "locations": [], "truncated": false,
+                "reason": "invalid_source_path"
+            }),
+        );
+        metrics.publish(0, false).expect("lookup snapshot");
+        let snapshot = fs::read_to_string(metrics_path).expect("metrics snapshot");
+        assert!(snapshot.contains(
+            r#"codex_semantic_navigation_lookups_total{traffic="operator",language="python",operation="definition",status="invalid_request",reason="invalid_source_path"} 1"#
+        ));
+    }
+
+    async fn eligibility_test_exchange(
+        broker: &Broker,
+        payload: &serde_json::Value,
+    ) -> serde_json::Value {
+        let (mut client, server) = UnixStream::pair().expect("pair");
+        let broker = broker.clone();
+        let handler = tokio::spawn(async move {
+            broker.connection(server, CancellationToken::new()).await;
+        });
+        write_frame(
+            &mut client,
+            &serde_json::to_vec(payload).expect("request JSON"),
+            MAX_REQUEST_BYTES,
+        )
+        .await
+        .expect("write");
+        let response = read_frame(&mut client, MAX_RESPONSE_BYTES)
+            .await
+            .expect("response");
+        handler.await.expect("handler");
+        serde_json::from_slice(&response).expect("response JSON")
     }
 
     #[test]
