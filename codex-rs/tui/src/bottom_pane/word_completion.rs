@@ -22,10 +22,13 @@ const ENGLISH_FREQUENCIES: &str =
     include_str!("../../assets/word_completion/english-frequency.txt");
 const PHRASES: &str = include_str!("../../assets/word_completion/phrases.txt");
 const MAX_DRAFT_BYTES: usize = 16 * 1024;
-const MIN_PREFIX_CHARS: usize = 2;
 const MAX_WORD_BYTES: usize = 64;
 const MIN_LEARNED_WORD_CHARS: usize = 4;
 const MAX_LEARNED_WORD_BYTES: usize = 32;
+const LOW_FREQUENCY_WEIGHT: u32 = 23;
+const BIGRAM_WEIGHT: u32 = 3_600;
+const TRIGRAM_WEIGHT: u32 = 5_500;
+const DRAFT_WORD_WEIGHT: u32 = 2_500;
 
 type Followers = HashMap<&'static str, u32>;
 
@@ -53,10 +56,9 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
         .enumerate()
     {
         let weight = match rank {
-            0..100 => 12,
-            100..300 => 8,
-            300..600 => 5,
-            _ => 3,
+            0..300 => 800,
+            300..600 => 500,
+            _ => 300,
         };
         prior
             .words
@@ -69,6 +71,11 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
             continue;
         };
         let weight: u32 = weight.parse().expect("valid seed vocabulary weight");
+        let weight = if weight <= 2 {
+            weight * 10
+        } else {
+            weight.min(8) * 100
+        };
         for word in words.split_whitespace() {
             prior
                 .words
@@ -82,7 +89,7 @@ static PRIOR: LazyLock<Prior> = LazyLock::new(|| {
         let mut earlier = None;
         let mut previous = None;
         for word in line.split_whitespace() {
-            prior.words.entry(word).or_insert(2);
+            prior.words.entry(word).or_insert(LOW_FREQUENCY_WEIGHT);
             if let Some(previous) = previous {
                 *prior
                     .bigrams
@@ -129,7 +136,7 @@ impl WordCompleter {
             && PRIOR
                 .words
                 .get(word.to_lowercase().as_str())
-                .is_none_or(|&weight| weight <= 2)
+                .is_none_or(|&weight| weight <= LOW_FREQUENCY_WEIGHT)
         {
             self.learned.record(word);
         }
@@ -138,12 +145,12 @@ impl WordCompleter {
     pub(super) fn predict(&self, draft_before_cursor: &str) -> Option<String> {
         let (line, token, prefix) = final_prose_token(draft_before_cursor)?;
         let prefix_chars = prefix.chars().count();
-        if prefix_chars < MIN_PREFIX_CHARS {
-            return None;
-        }
-        let uppercase = prefix
-            .chars()
-            .all(|ch| !ch.is_alphabetic() || ch.is_uppercase());
+        // A lone capital begins a title-case word. Preserve explicit all-caps
+        // typing once there is a second letter to distinguish it.
+        let uppercase = prefix_chars > 1
+            && prefix
+                .chars()
+                .all(|ch| !ch.is_alphabetic() || ch.is_uppercase());
         let initial = prefix.chars().next()?;
         if !uppercase && prefix[initial.len_utf8()..].chars().any(char::is_uppercase) {
             return None;
@@ -181,7 +188,7 @@ impl WordCompleter {
                 .unwrap_or(0);
             scores.insert(
                 Cow::Borrowed(word),
-                weight + 12 * bigram.min(4) + 18 * trigram.min(4),
+                weight + BIGRAM_WEIGHT * bigram.min(4) + TRIGRAM_WEIGHT * trigram.min(4),
             );
         }
 
@@ -200,7 +207,7 @@ impl WordCompleter {
             }
             let word = word.to_lowercase();
             if word.starts_with(&key) {
-                *scores.entry(Cow::Owned(word)).or_default() += 12;
+                *scores.entry(Cow::Owned(word)).or_default() += DRAFT_WORD_WEIGHT;
             }
         }
         let mut learned_surfaces = HashMap::new();
@@ -216,8 +223,8 @@ impl WordCompleter {
             if !word.starts_with(&key) || learned_surfaces.contains_key(&word) {
                 continue;
             }
-            let weight = if index < 16 { 80 } else { 64 };
-            let case_match = 12 * u32::from(surface.starts_with(prefix));
+            let weight = if index < 16 { 8_000 } else { 6_400 };
+            let case_match = 1_200 * u32::from(surface.starts_with(prefix));
             *scores.entry(Cow::Owned(word.clone())).or_default() += weight + case_match;
             learned_surfaces.insert(word, surface);
         }
@@ -231,25 +238,25 @@ impl WordCompleter {
             .max()
             .unwrap_or(0);
         let word: &str = word.as_ref();
+        if word == key {
+            return None;
+        }
         let complete_word = scores.contains_key(key.as_str());
-        let dominates_runner_up = score >= 2 * runner_up;
-        let total = || scores.values().sum::<u32>();
         // A complete word needs evidence beyond the built-in frequencies.
-        // For short prefixes, consider both the lead and the weight of all
-        // candidates, unless a personally learned word leads clearly.
+        // Short prefixes also require the best match to stand out against
+        // both its nearest alternative and the full set of matches.
         let confident = if complete_word {
-            score >= 24 && dominates_runner_up
-        } else if prefix_chars == MIN_PREFIX_CHARS {
-            dominates_runner_up
-                && (learned_surfaces.contains_key(word) || (score >= 10 && 4 * score >= total()))
-        } else if prefix_chars == 3 {
-            score >= 5
-                && (dominates_runner_up
-                    || (5 * score >= 7 * runner_up && 20 * score >= 7 * total()))
+            let frequency = PRIOR.words.get(word).copied().unwrap_or(0);
+            score - frequency >= 2 * DRAFT_WORD_WEIGHT && score >= 2 * runner_up
+        } else if prefix_chars <= 3 {
+            let share_denominator = if prefix_chars == 1 { 10 } else { 12 };
+            10 * score >= 11 * runner_up
+                && (learned_surfaces.contains_key(word)
+                    || share_denominator * score >= scores.values().sum::<u32>())
         } else {
-            score * 4 >= runner_up * 5
+            4 * score >= 5 * runner_up
         };
-        if word == key || !confident {
+        if !confident {
             return None;
         }
         if let Some(suffix) = learned_surfaces

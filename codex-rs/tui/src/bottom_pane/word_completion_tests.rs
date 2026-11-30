@@ -37,16 +37,12 @@ fn completes_ordinary_prose_from_the_frequency_vocabulary() {
 #[test]
 fn completes_short_words_when_the_prefix_is_decisive() {
     let completer = WordCompleter::default();
+    assert_eq!(completer.predict("can y"), Some("ou".into()));
+    assert_eq!(completer.predict("can Y"), Some("ou".into()));
     assert_eq!(completer.predict("can yo"), Some("u".into()));
     assert_eq!(completer.predict("can you tell me a jok"), Some("e".into()));
     assert_eq!(completer.predict("that's funn"), Some("y".into()));
-    for draft in [
-        "can y",
-        "can you",
-        "tell me a jo",
-        "tell me a joke",
-        "that's fun",
-    ] {
+    for draft in ["can you", "tell me a jo", "tell me a joke", "that's fun"] {
         assert_eq!(completer.predict(draft), None, "{draft:?}");
     }
 }
