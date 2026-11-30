@@ -45,11 +45,14 @@ EOF
 cat > "$stage/pricing.json" <<'EOF'
 {}
 EOF
+mkdir -p "$stage/codex-resources"
+printf 'Embedded vocabulary notices\nCreative Commons Attribution-ShareAlike 4.0\n' \
+  > "$stage/codex-resources/NOTICE"
 
 tarball="$work/codex-x86_64-unknown-linux-gnu.tar.gz"
 tar -C "$stage" -czf "$tarball" \
   codex codex-code-mode-host codex-shake-estimate \
-  shake-savings-estimate.py pricing_lib.py pricing.json
+  shake-savings-estimate.py pricing_lib.py pricing.json codex-resources
 
 # glibc-version.txt must sit next to the tarball; use whatever this host's
 # ldd reports so the builder's ldd-consistency assertion passes (it compares
@@ -106,6 +109,9 @@ grep -Fq "./DEBIAN" <<< "$contents" && true # DEBIAN itself must not appear in d
 extract_dir="$work/extract"
 mkdir -p "$extract_dir"
 dpkg-deb -x "$deb_path" "$extract_dir"
+cmp "$stage/codex-resources/NOTICE" "$extract_dir/usr/lib/codex-shake/codex-resources/NOTICE"
+cmp "$stage/codex-resources/NOTICE" "$extract_dir/usr/share/doc/codex-shake/NOTICE"
+grep -Fq '/usr/share/doc/codex-shake/NOTICE.' "$extract_dir/usr/share/doc/codex-shake/copyright"
 
 wrapper_content="$(cat "$extract_dir/usr/bin/codex-shake")"
 grep -Fq '#!/bin/sh' <<< "$wrapper_content"
@@ -171,6 +177,10 @@ deb_path2=$(sed -n 's/^deb_path=//p' "$work/build-output2.txt")
 contents2="$(dpkg-deb -c "$deb_path2")"
 if grep -Fq "./usr/bin/codex-shake-estimate" <<< "$contents2"; then
   echo "test_build_fork_deb: estimate wrapper must be absent without the full estimator payload" >&2
+  exit 1
+fi
+if grep -Fq './usr/share/doc/codex-shake/NOTICE' <<< "$contents2"; then
+  echo "test_build_fork_deb: legacy tarball unexpectedly received bundled notices" >&2
   exit 1
 fi
 
