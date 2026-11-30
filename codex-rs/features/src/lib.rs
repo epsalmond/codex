@@ -149,6 +149,8 @@ pub enum Feature {
     StableEnvironmentTools,
     /// Copy files between explicitly selected execution environments.
     MultiEnvCopyFile,
+    /// Enroll eligible new interactive roots in the local navigation experiment.
+    SemanticNavigationTrial,
     /// Send per-content-entry classifications in internal Responses metadata.
     ContentItemKinds,
     /// Render client-supplied untrusted context as standalone named tool outputs.
@@ -1248,6 +1250,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::MultiEnvCopyFile,
         key: "multi_env_copy_file",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::SemanticNavigationTrial,
+        key: "semantic_navigation_trial",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

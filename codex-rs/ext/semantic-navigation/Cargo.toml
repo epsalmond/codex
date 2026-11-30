@@ -19,14 +19,16 @@ codex-tools = { workspace = true }
 codex-uds = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 libc = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 tokio-util = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 codex-attachment-store = { workspace = true }
 codex-exec-server = { workspace = true }
 pretty_assertions = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

@@ -1704,6 +1704,19 @@ impl ThreadRequestProcessor {
         if !selected_capability_roots.is_empty() {
             thread_extension_init.insert(selected_capability_roots);
         }
+        if app_server_client_name.as_deref() == Some("codex-tui")
+            && !config.ephemeral
+            && config
+                .features
+                .enabled(codex_features::Feature::SemanticNavigationTrial)
+            && matches!(
+                thread_source.as_ref(),
+                Some(codex_app_server_protocol::ThreadSource::User)
+            )
+        {
+            thread_extension_init
+                .insert(codex_extension_api::LocalNavigationTrialCandidate::Requested);
+        }
         let mut start_options = StartThreadOptions::new(config);
         let reserved_thread_id = if start_options.config.ephemeral {
             None

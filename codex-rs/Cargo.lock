@@ -5076,11 +5076,13 @@ dependencies = [
  "codex-utils-path-uri",
  "libc",
  "pretty_assertions",
+ "rand 0.9.3",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

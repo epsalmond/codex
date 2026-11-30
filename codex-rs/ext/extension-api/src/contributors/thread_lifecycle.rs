@@ -16,6 +16,16 @@ use codex_protocol::protocol::TurnEnvironmentSelection;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThreadOriginator(pub String);
 
+/// A fresh interactive root whose host may evaluate local navigation enrollment.
+///
+/// The app server requests enrollment. Core replaces that request only when the
+/// resolved startup environment grants the same local reads as the tool.
+#[derive(Clone, Debug)]
+pub enum LocalNavigationTrialCandidate {
+    Requested,
+    LocalWorkspace(std::path::PathBuf),
+}
+
 /// Input supplied when the host starts a runtime for a thread.
 pub struct ThreadStartInput<'a, C> {
     /// Host configuration visible at thread start.
