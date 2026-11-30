@@ -118,22 +118,20 @@ async fn closed_root_does_not_announce_unstarted_review() {
         observation.shutdown_if_quiescent(&snapshot.revision),
         crate::GuardedShutdownOutcome::Closed(_)
     ));
-    let item = codex_protocol::items::TurnItem::EnteredReviewMode(
-        codex_protocol::items::EnteredReviewModeItem {
-            id: "review-item".to_string(),
+    crate::session::spawn_review_thread(
+        Arc::clone(&session),
+        Arc::clone(&turn_context.config),
+        turn_context,
+        "closed-review".to_string(),
+        crate::review_prompts::ResolvedReviewRequest {
             target: ReviewTarget::Custom {
                 instructions: "review".to_string(),
             },
+            prompt: "review".to_string(),
             user_facing_hint: "review".to_string(),
         },
-    );
-    session
-        .spawn_task(
-            turn_context,
-            Vec::new(),
-            crate::tasks::ReviewTask::new(item),
-        )
-        .await;
+    )
+    .await;
     let event = events.recv().await.expect("expected admission rejection");
     assert!(matches!(event.msg, EventMsg::Error(_)), "{event:?}");
     assert!(

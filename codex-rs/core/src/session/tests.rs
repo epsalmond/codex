@@ -13658,6 +13658,21 @@ async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
     sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new(item))
         .await;
 
+    let mut started = false;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timeout waiting for review entry")
+            .expect("event");
+        match event.msg {
+            EventMsg::TurnStarted(_) => started = true,
+            EventMsg::EnteredReviewMode(_) => {
+                assert!(started, "turn must start before entering review mode");
+                break;
+            }
+            _ => {}
+        }
+    }
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
 
     // Aborting a review task should exit review mode before surfacing the abort to the client.
@@ -13708,7 +13723,7 @@ async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
             let ResponseItem::Message { role, content, .. } = item else {
                 return false;
             };
-            if role != "user" {
+            if role != "user" && role != "developer" {
                 return false;
             }
             content.iter().any(|content_item| {
