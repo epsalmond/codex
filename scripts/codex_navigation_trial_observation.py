@@ -32,9 +32,8 @@ def trace_fields(line):
 
 
 def trace_summary(path):
-    profiles = collections.defaultdict(set)
+    profiles = collections.defaultdict(dict)
     responses = collections.defaultdict(collections.Counter)
-    warmups = collections.Counter()
     calls = {}
     started = set()
     bad_usage = bad_navigation = False
@@ -47,12 +46,19 @@ def trace_summary(path):
                     started.add(thread)
                 case "codex.turn_profile", _:
                     if thread and fields.get("turn_id"):
-                        profiles[thread].add(fields["turn_id"])
-                case "codex.startup_phase", _ if (
-                    fields.get("startup.phase") == "startup_prewarm_websocket_warmup"
-                ):
-                    if thread:
-                        warmups[thread] += 1
+                        try:
+                            requests = int(fields["sampling_request_count"])
+                            retries = int(fields["sampling_retry_count"])
+                            if requests < 0 or retries != 0:
+                                raise ValueError("sampling coverage is ambiguous")
+                            turn = fields["turn_id"]
+                            if profiles[thread].setdefault(turn, requests) != requests:
+                                raise ValueError("conflicting sampling profiles")
+                        except (KeyError, ValueError):
+                            profiles[thread][fields["turn_id"]] = None
+                            bad_usage = True
+                    else:
+                        bad_usage = True
                 case "codex.sse_event", "response.completed":
                     try:
                         usage = token_values(
@@ -74,6 +80,11 @@ def trace_summary(path):
                 case "codex.tool_call_received", _ if (
                     fields.get("tool_name") == "semantic_navigation"
                 ):
+                    namespace = fields.get("tool_namespace")
+                    if not namespace:
+                        bad_navigation = True
+                    if namespace != "functions":
+                        continue
                     identity = (thread, fields.get("call_id"))
                     source = fields.get("tool_source")
                     if (
@@ -84,7 +95,7 @@ def trace_summary(path):
                         calls[identity] = source
                     else:
                         bad_navigation = True
-    return started, profiles, responses, warmups, calls, bad_usage, bad_navigation
+    return started, profiles, responses, calls, bad_usage, bad_navigation
 
 
 def records(path):
@@ -151,8 +162,9 @@ def rollout_usage(home, root, thread, start, end):
                 # Forked rollouts can contain copied history from other threads.
                 continue
             key = data["response_id"]
-            if not key:
-                raise ValueError("missing response identity")
+            turn = data["turn_id"]
+            if not key or not turn:
+                raise ValueError("missing response or turn identity")
             usage = data["usage"]
             value = token_values(
                 (
@@ -162,34 +174,37 @@ def rollout_usage(home, root, thread, start, end):
                     usage["output_tokens"],
                 )
             )
-            if unique.setdefault(key, value) != value:
+            if unique.setdefault(key, (turn, value)) != (turn, value):
                 raise ValueError("conflicting response usage")
         elif data.get("turn_id"):
             completed.add(data["turn_id"])
-    return collections.Counter(unique.values()), completed
+    by_turn = collections.Counter(turn for turn, _ in unique.values())
+    usage = collections.Counter(value for _, value in unique.values())
+    return by_turn, usage, completed
 
 
 def observe(events, trace, home, start, end):
     root, complete = cli_result(events)
-    started, profiles, responses, warmups, calls, bad_usage, bad_navigation = (
-        trace_summary(trace)
+    started, profiles, responses, calls, bad_usage, bad_navigation = trace_summary(
+        trace
     )
     threads = started | set(profiles) | set(responses) | {thread for thread, _ in calls}
     covered = bool(complete and root in profiles)
     observed = collections.Counter()
     for thread in threads:
         try:
-            native, completed = rollout_usage(home, root, thread, start, end)
-            trace_counts = responses[thread]
-            extra = trace_counts - native
-            # The embedded startup prewarm sometimes has provider-reported usage
-            # outside model turns. Retain it only when separately identified.
-            if native - trace_counts or sum(extra.values()) > warmups[thread]:
+            by_turn, native, completed = rollout_usage(home, root, thread, start, end)
+            expected = profiles[thread]
+            # Token records and usage traces both omit responses without usage.
+            # Require independent per-turn sampling counts and agreement with
+            # the usage trace. A prewarm marker cannot explain a missing sample.
+            if native != responses[thread] or any(
+                expected.get(turn) != by_turn[turn]
+                for turn in expected.keys() | by_turn.keys()
+            ):
                 bad_usage = True
-                observed.update(native)
-            else:
-                observed.update(trace_counts)
-            if not profiles[thread] or not profiles[thread].issubset(completed):
+            observed.update(native)
+            if not expected or not expected.keys() <= completed:
                 covered = False
         except (OSError, ValueError, KeyError, TypeError):
             covered = False

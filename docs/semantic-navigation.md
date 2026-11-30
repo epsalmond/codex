@@ -652,12 +652,14 @@ are recorded separately, with the assigned arm preserved and idle time between
 executions excluded. The receipt records the actual worktree, common Git
 directory, source revision, and whether Git reported changes.
 
-Tool use comes from native call receipts for direct and nested Code Mode
-calls. Usage sums provider-reported incremental response records for the
-observed root session and descendants. The export separates uncached input,
-cached input, cache writes, and output. A missing rollout, unaccounted
-response, or incomplete thread marks coverage partial or unavailable. Only
-complete usage enters exported token comparisons. A CLI completion shows that
+Tool use comes from native receipts for attempted direct and nested Code Mode
+calls to `functions.semantic_navigation`. Usage sums provider-reported
+incremental response records for the observed root session and descendants.
+The export separates uncached input, cached input, cache writes, and output.
+Complete coverage requires agreement between those records, the usage trace,
+and each turn's independent sampling count. Missing evidence, retries, or
+startup traffic with unaccounted usage mark coverage partial or unavailable.
+Only complete usage enters exported token comparisons. A CLI completion shows that
 the task ended. Score the final answer separately against its expected result
 and record the initial task's grade with `grade <trial-id> correct` or
 `grade <trial-id> incorrect`.

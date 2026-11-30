@@ -62,6 +62,7 @@ class ObservationTest(unittest.TestCase):
             "payload": {
                 "thread_id": thread,
                 "session_id": self.root,
+                "turn_id": "turn-1",
                 "response_id": "response-1",
                 "usage": usage,
             },
@@ -99,12 +100,13 @@ class ObservationTest(unittest.TestCase):
                 [
                     f'event.name="codex.sse_event" event.kind=response.completed conversation.id={thread} '
                     f"input_token_count={total} cached_token_count=2 cache_write_token_count=1 output_token_count=4",
-                    f'event.name="codex.turn_profile" conversation.id={thread} turn_id="turn-1"',
+                    f'event.name="codex.turn_profile" conversation.id={thread} turn_id="turn-1" '
+                    "sampling_request_count=1 sampling_retry_count=0",
                 ]
             )
         if child:
             call = f'event.name="codex.tool_call_received" conversation.id={self.child} call_id="call-1" '
-            call += 'tool_name="semantic_navigation" tool_source="code_mode"'
+            call += 'tool_name="semantic_navigation" tool_namespace="functions" tool_source="code_mode"'
             lines.extend([call, call])
         self.trace.write_text(
             "".join(
@@ -112,6 +114,9 @@ class ObservationTest(unittest.TestCase):
                 for line in lines
             )
         )
+
+    def observe_run(self):
+        return observe(self.events, self.trace, self.home, self.now - 1, self.now + 1)
 
     def test_child_usage_dedup_cache_split_and_nested_call(self):
         self.rollout(self.root, 13)
@@ -139,6 +144,70 @@ class ObservationTest(unittest.TestCase):
         result = observe(self.events, self.trace, self.home, self.now - 1, self.now + 1)
         self.assertEqual(result["usage_coverage"], "partial")
         self.assertEqual(result["navigation_use"], "unknown")
+
+    def test_missing_usage_with_matching_native_and_trace_rows_is_partial(self):
+        self.rollout(self.root, 13)
+        self.rollout(self.child, 23)
+        for thread in (self.root, self.child):
+            with self.subTest(thread=thread):
+                self.traces()
+                profile = (
+                    f'conversation.id={thread} turn_id="turn-1" sampling_request_count='
+                )
+                self.trace.write_text(
+                    self.trace.read_text().replace(profile + "1", profile + "2")
+                )
+                result = self.observe_run()
+                self.assertEqual(result["usage_coverage"], "partial")
+                self.assertEqual(result["tokens"]["fresh_input"], 30)
+                self.assertEqual(result["navigation_use"], "used")
+
+    def test_prewarm_event_neither_supplies_nor_replaces_usage(self):
+        self.rollout(self.root, 13)
+        self.traces(child=False)
+        line, profile = self.trace.read_text().splitlines(keepends=True)
+        warmup = (
+            "2026-11-30T10:11:12Z INFO codex_otel.trace_safe: "
+            f'event.name="codex.startup_phase" conversation.id={self.root} '
+            'startup.phase="startup_prewarm_websocket_warmup"\n'
+        )
+        self.trace.write_text(warmup + line + profile)
+        self.assertEqual(self.observe_run()["usage_coverage"], "complete")
+        self.trace.write_text(warmup + line + line + profile)
+        self.assertEqual(self.observe_run()["usage_coverage"], "partial")
+        self.trace.write_text(
+            warmup + line + line + profile.replace("request_count=1", "request_count=2")
+        )
+        result = self.observe_run()
+        self.assertEqual(result["usage_coverage"], "partial")
+        self.assertEqual(result["tokens"]["fresh_input"], 10)
+
+    def test_missing_sampling_count_and_retries_mark_usage_partial(self):
+        self.rollout(self.root, 13)
+        self.traces(child=False)
+        raw = self.trace.read_text()
+        for field, replacement in (
+            (" sampling_request_count=1", ""),
+            ("sampling_retry_count=0", "sampling_retry_count=1"),
+        ):
+            with self.subTest(field=field):
+                self.trace.write_text(raw.replace(field, replacement))
+                self.assertEqual(self.observe_run()["usage_coverage"], "partial")
+
+    def test_navigation_counts_only_native_functions_identity(self):
+        self.rollout(self.root, 13)
+        self.rollout(self.child, 23)
+        self.traces()
+        raw = self.trace.read_text()
+        expected_counts = {"direct": 0, "code_mode": 0}
+        for namespace, use in ((' tool_namespace="plugin"', "unused"), ("", "unknown")):
+            with self.subTest(namespace=namespace):
+                self.trace.write_text(
+                    raw.replace(' tool_namespace="functions"', namespace)
+                )
+                result = self.observe_run()
+                self.assertEqual(result["navigation_use"], use)
+                self.assertEqual(result["navigation_calls"], expected_counts)
 
 
 class MetricsTest(unittest.TestCase):
