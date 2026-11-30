@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Produce a private Codex generation from a fresh Xcode Swift Index Store."""
+
+import argparse
+from contextlib import contextmanager
+import ctypes as c
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+CAPTURE = '.codex-swift-capture.json'
+MAX_MANIFEST = 16 * 1024 * 1024
+MAX_CAPTURE = 20 * 1024 * 1024
+MAX_SOURCE = 4 * 1024 * 1024
+MAX_LINE_BYTES = 64 * 1024
+MAX_DATABASE = 2 * 1024 * 1024 * 1024
+MAX_STORE_BYTES = 4 * 1024 * 1024 * 1024
+MAX_STORE_FILE = 32 * 1024 * 1024
+MAX_STORE_ENTRIES = 400_000
+MAX_UNITS = 80_000
+MAX_DEPENDENCIES = 1_000_000
+MAX_RECORD_NAMES = 16 * 1024 * 1024
+MAX_OCCURRENCES = 5_000_000
+MAX_STRING = 4096
+DIGEST = re.compile(r'[0-9a-f]{64}\Z')
+OPERATORS = './=+-!*%&|^~?<>'
+
+# C ABI and constants from clang/include/indexstore/indexstore.h in Swift LLVM.
+RECORD_DEPENDENCY = 2
+FILE_DEPENDENCY = 3
+MACRO_SYMBOL = 4
+DECLARATION_OR_DEFINITION = (1 << 0) | (1 << 1)
+REFERENCE = 1 << 2
+IMPLICIT = 1 << 8
+
+
+class IndexErrorDetail(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise IndexErrorDetail(message)
+
+
+def directory(path, private=False):
+    info = path.stat()
+    require(path.is_absolute() and path == path.resolve(strict=True)
+            and stat.S_ISDIR(info.st_mode), f'expected canonical directory: {path}')
+    if private:
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                f'expected private directory: {path}')
+    return info
+
+
+def external_directory(path, checkout, private=False):
+    require(path != checkout and checkout not in path.parents,
+            f'directory must be outside checkout: {path}')
+    return directory(path, private)
+
+
+def validate_store(path, started_ns, depth=0, totals=None):
+    # Check the private compiler output tree before the C API opens it. File
+    # names here have no bearing on which source documents the producer claims.
+    if totals is None:
+        totals = [0, 0]
+    require(depth <= 8, 'Index Store directory is too deep')
+    with os.scandir(path) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            totals[0] += 1
+            require(totals[0] <= MAX_STORE_ENTRIES and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o022, f'invalid Index Store entry: {entry.path}')
+            if stat.S_ISDIR(info.st_mode):
+                validate_store(entry.path, started_ns, depth + 1, totals)
+            else:
+                totals[1] += info.st_size
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and info.st_size <= MAX_STORE_FILE and totals[1] <= MAX_STORE_BYTES,
+                        f'invalid Index Store file: {entry.path}')
+                require(info.st_mtime_ns >= started_ns,
+                        f'Index Store file predates the capture: {entry.path}')
+
+
+def read_file(path, limit, private=False, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= limit,
+                f'invalid input file: {path}')
+        if private:
+            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                    f'expected private file: {path}')
+        data = stream.read(limit + 1)
+        require(file_identity(os.fstat(stream.fileno())) == file_identity(info),
+                f'input changed while reading: {path}')
+    require(len(data) <= limit, f'input file is too large: {path}')
+    return data, info
+
+
+def valid_manifest(manifest):
+    require(isinstance(manifest, dict) and set(manifest) == {'files', 'fingerprint'},
+            'invalid broker manifest')
+    files = manifest['files']
+    require(isinstance(files, dict) and 0 < len(files) <= 20_000, 'invalid manifest file count')
+    fingerprint = hashlib.sha256(b'codex-managed-index-v1\0')
+    for relative, digest in sorted(files.items()):
+        path = Path(relative)
+        encoded = relative.encode('utf-8')
+        require(not path.is_absolute() and path.as_posix() == relative
+                and path.parts and '..' not in path.parts and b'\0' not in encoded
+                and len(encoded) <= MAX_STRING and isinstance(digest, str)
+                and DIGEST.fullmatch(digest), f'invalid manifest entry: {relative!r}')
+        fingerprint.update(len(encoded).to_bytes(8, 'little'))
+        fingerprint.update(encoded)
+        fingerprint.update(digest.encode('ascii'))
+    require(fingerprint.hexdigest() == manifest['fingerprint'], 'invalid manifest fingerprint')
+    return manifest
+
+
+def broker_manifest(args):
+    # The broker bounds the input scan. Keep substitutions and child stdout out of the artifact.
+    with tempfile.TemporaryFile(dir=args.build_dir) as stream:
+        subprocess.run([args.broker, '--config', args.config, '--manifest', args.workspace],
+                       check=True, timeout=45, stdout=stream)
+        stream.seek(0)
+        result = stream.read(MAX_MANIFEST + 1)
+    require(len(result) <= MAX_MANIFEST, 'broker manifest is too large')
+    return valid_manifest(json.loads(result))
+
+
+def directory_identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def file_identity(info):
+    return [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size]
+
+
+@contextmanager
+def source_parent(root, relative):
+    parts = Path(relative).parts
+    parent = os.dup(root)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        yield parent, parts[-1]
+    finally:
+        os.close(parent)
+
+
+def source_identities(root, manifest, started_ns):
+    identities = []
+    for relative in sorted(manifest['files']):
+        with source_parent(root, relative) as (parent, name):
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= MAX_SOURCE,
+                f'invalid index input: {relative}')
+        require(max(info.st_mtime_ns, info.st_ctime_ns) <= started_ns,
+                f'index input changed during the build: {relative}')
+        identities.append(file_identity(info))
+    return identities
+
+
+def build_identity(args):
+    require(args.broker.is_absolute() and args.config.is_absolute(),
+            'broker and config paths must be absolute')
+    require(0 < len(args.workspace.encode('utf-8')) <= 128, 'invalid workspace name')
+    swiftc = Path(subprocess.check_output(['xcrun', '--find', 'swiftc'], timeout=30,
+                                         text=True).strip())
+    library = swiftc.parent.parent / 'lib/libIndexStore.dylib'
+    require(swiftc.is_absolute(), 'xcrun did not resolve the Xcode Swift compiler')
+    return {
+        'workspace': args.workspace,
+        'checkout': str(args.checkout),
+        'checkout_identity': directory_identity(args.checkout.stat()),
+        'build_dir_identity': directory_identity(args.build_dir.stat()),
+        'broker': str(args.broker),
+        'broker_identity': file_identity(args.broker.stat()),
+        'config': str(args.config),
+        'config_digest': hashlib.sha256(read_file(args.config, 65_536)[0]).hexdigest(),
+        'swiftc': str(swiftc),
+        'swiftc_identity': file_identity(swiftc.stat()),
+        'library': str(library),
+        'library_identity': file_identity(library.stat()),
+    }
+
+
+def capture(args, root, build):
+    require(not any(args.build_dir.iterdir()), 'capture requires an empty build directory')
+    started_ns = time.time_ns()
+    manifest = broker_manifest(args)
+    files = source_identities(root, manifest, started_ns)
+    data = json.dumps({'build': build, 'started_ns': started_ns, 'manifest': manifest,
+                       'files': files}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    require(len(data) <= MAX_CAPTURE, 'capture is too large')
+    fd = os.open(args.build_dir / CAPTURE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400)
+    with os.fdopen(fd, 'wb') as marker:
+        marker.write(data)
+
+
+class StringRef(c.Structure):
+    _fields_ = [('data', c.c_void_p), ('length', c.c_size_t)]
+
+    def bytes(self):
+        if self.length == 0:
+            return b''
+        require(self.data and self.length <= MAX_STRING, 'Index Store string is too large')
+        result = c.string_at(self.data, self.length)
+        require(b'\0' not in result, 'invalid Index Store string')
+        return result
+
+
+Handle = c.c_void_p
+UnitCallback = c.CFUNCTYPE(c.c_bool, Handle, StringRef)
+HandleCallback = c.CFUNCTYPE(c.c_bool, Handle, Handle)
+
+
+class IndexStore:
+    def __init__(self, library):
+        library = c.CDLL(str(library))
+        error_out = c.POINTER(Handle)
+        uint_out = c.POINTER(c.c_uint)
+        signatures = {
+            'error_get_description': (c.c_char_p, Handle),
+            'error_dispose': (None, Handle),
+            'store_create': (Handle, c.c_char_p, error_out),
+            'store_dispose': (None, Handle),
+            'store_units_apply_f': (c.c_bool, Handle, c.c_uint, Handle, UnitCallback),
+            'unit_reader_create': (Handle, Handle, c.c_char_p, error_out),
+            'unit_reader_dispose': (None, Handle),
+            'unit_reader_get_provider_identifier': (StringRef, Handle),
+            'unit_reader_is_system_unit': (c.c_bool, Handle),
+            'unit_reader_has_main_file': (c.c_bool, Handle),
+            'unit_reader_get_main_file': (StringRef, Handle),
+            'unit_reader_get_output_file': (StringRef, Handle),
+            'unit_reader_dependencies_apply_f': (c.c_bool, Handle, Handle, HandleCallback),
+            'unit_dependency_get_kind': (c.c_uint, Handle),
+            'unit_dependency_is_system': (c.c_bool, Handle),
+            'unit_dependency_get_filepath': (StringRef, Handle),
+            'unit_dependency_get_name': (StringRef, Handle),
+            'record_reader_create': (Handle, Handle, c.c_char_p, error_out),
+            'record_reader_dispose': (None, Handle),
+            'record_reader_occurrences_apply_f': (c.c_bool, Handle, Handle, HandleCallback),
+            'occurrence_get_symbol': (Handle, Handle),
+            'occurrence_get_roles': (c.c_uint64, Handle),
+            'occurrence_get_line_col': (None, Handle, uint_out, uint_out),
+            'symbol_get_kind': (c.c_uint, Handle),
+            'symbol_get_name': (StringRef, Handle),
+            'symbol_get_usr': (StringRef, Handle),
+        }
+        for name, (result, *arguments) in signatures.items():
+            function = getattr(library, f'indexstore_{name}')
+            function.restype = result
+            function.argtypes = arguments
+            setattr(self, name, function)
+
+    @contextmanager
+    def opened(self, kind, *args):
+        error = Handle()
+        handle = getattr(self, f'{kind}_create')(*args, c.byref(error))
+        if error:
+            try:
+                message = self.error_get_description(error).decode('utf-8', 'replace')
+            finally:
+                self.error_dispose(error)
+        else:
+            message = 'unknown error'
+        require(handle, f'cannot open Index Store {kind}: {message}')
+        try:
+            yield handle
+        finally:
+            getattr(self, f'{kind}_dispose')(handle)
+
+    @staticmethod
+    def visit(function, callback_type, callback, *args):
+        error = None
+
+        @callback_type
+        def apply(_context, item):
+            nonlocal error
+            try:
+                callback(item)
+                return True
+            except BaseException as exception:
+                # ctypes cannot propagate Python exceptions through the C traversal.
+                error = exception
+                return False
+
+        completed = function(*args, None, apply)
+        if error is not None:
+            raise error
+        require(completed, 'Index Store traversal failed')
+
+
+def is_captured_output(output, build_dir, store_path, build_fd, started_ns):
+    if not output.is_absolute() or '..' in output.parts:
+        return False
+    if build_dir in output.parents:
+        return True
+    # Xcode records primary object paths relative to Intermediates.noindex,
+    # with a synthetic leading slash. Anchor that form to this build's store.
+    parts = output.parts
+    if (store_path.name != 'DataStore' or store_path.parent.name != 'Index.noindex'
+            or len(parts) != 7 or parts[0] != '/' or not parts[1].endswith('.build')
+            or not parts[3].endswith('.build') or parts[4] != 'Objects-normal'
+            or output.suffix != '.o'):
+        return False
+    derived = store_path.parent.parent.relative_to(build_dir)
+    artifact = derived / 'Build/Intermediates.noindex' / output.relative_to('/')
+    try:
+        with source_parent(build_fd, artifact) as (parent, name):
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except OSError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022 and info.st_mtime_ns >= started_ns)
+
+
+def record_paths(api, store, args, manifest, started_ns):
+    source_paths = {
+        os.fsencode(args.checkout / relative): relative
+        for relative in manifest['files'] if relative.endswith('.swift')
+    }
+    records = {}
+    unit_count = 0
+    dependency_count = 0
+    record_name_bytes = 0
+
+    def checkout_source(path):
+        relative = source_paths.get(path)
+        source = Path(os.fsdecode(path))
+        require(relative or source.suffix != '.swift' or args.checkout not in source.parents,
+                f'compiled Swift source is outside the saved manifest: {source}')
+        return relative
+
+    def visit_unit(unit_name):
+        nonlocal unit_count
+        unit_count += 1
+        require(unit_count <= MAX_UNITS, 'too many Index Store units')
+        name = unit_name.bytes()
+        require(name and b'/' not in name and name not in (b'.', b'..'), 'invalid unit name')
+        with api.opened('unit_reader', store, name) as unit:
+            if (api.unit_reader_is_system_unit(unit)
+                    or api.unit_reader_get_provider_identifier(unit).bytes() != b'swift'):
+                return
+            output = Path(os.fsdecode(api.unit_reader_get_output_file(unit).bytes()))
+            if not is_captured_output(output, args.build_dir, args.store, build_fd, started_ns):
+                return
+            if (api.unit_reader_has_main_file(unit)
+                    and not checkout_source(api.unit_reader_get_main_file(unit).bytes())):
+                return
+            def visit_dependency(dependency):
+                nonlocal dependency_count, record_name_bytes
+                dependency_count += 1
+                require(dependency_count <= MAX_DEPENDENCIES, 'too many Index Store dependencies')
+                kind = api.unit_dependency_get_kind(dependency)
+                if (kind not in (RECORD_DEPENDENCY, FILE_DEPENDENCY)
+                        or api.unit_dependency_is_system(dependency)):
+                    return
+                relative = checkout_source(api.unit_dependency_get_filepath(dependency).bytes())
+                if relative and kind == RECORD_DEPENDENCY:
+                    record = api.unit_dependency_get_name(dependency).bytes()
+                    require(record and b'/' not in record and record not in (b'.', b'..'),
+                            'invalid record name')
+                    names = records.setdefault(relative, set())
+                    if record not in names:
+                        record_name_bytes += len(record)
+                        require(record_name_bytes <= MAX_RECORD_NAMES, 'too many Swift record names')
+                        names.add(record)
+
+            api.visit(api.unit_reader_dependencies_apply_f, HandleCallback, visit_dependency, unit)
+
+    build_fd = os.open(args.build_dir, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        api.visit(api.store_units_apply_f, UnitCallback, visit_unit, store, 0)
+    finally:
+        os.close(build_fd)
+    require(records, 'no Swift record dependencies in the captured checkout and build directory')
+    return records
+
+
+def identifier_char(character):
+    # Non-ASCII source can extend a Swift identifier (including emoji and marks).
+    return character and (character.isalnum() or character in '_$' or not character.isascii())
+
+
+def token_range(lines, line, byte_column, name):
+    """Verify the source spelling and convert a UTF-8 column to Unicode scalars."""
+    if not 0 < line <= len(lines):
+        return None
+    source = lines[line - 1]
+    if not 0 < byte_column <= len(source) <= MAX_LINE_BYTES:
+        return None
+    base = name.split('(', 1)[0]
+    if not base or '\n' in base or '\r' in base:
+        return None
+    try:
+        prefix = source[:byte_column - 1].decode('utf-8')
+        tail = source[byte_column - 1:].decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    if tail.startswith(f'`{base}`'):
+        base = f'`{base}`'
+    elif prefix.endswith('`') and tail.startswith(f'{base}`'):
+        base = f'`{base}`'
+        prefix = prefix[:-1]
+        tail = '`' + tail
+    elif base[0] in OPERATORS:
+        if any(character and character in OPERATORS
+               for character in (prefix[-1:], tail[len(base):len(base) + 1])):
+            return None
+    elif (prefix.endswith('#') or identifier_char(prefix[-1:])
+          or identifier_char(tail[len(base):len(base) + 1])):
+        return None
+    if not tail.startswith(base):
+        return None
+    start = len(prefix) + 1
+    return start, start + len(base)
+
+
+def verified_source(root, relative, digest, identity):
+    with source_parent(root, relative) as (parent, name):
+        data, info = read_file(name, MAX_SOURCE, dir_fd=parent)
+    require(file_identity(info) == identity and hashlib.sha256(data).hexdigest() == digest,
+            f'index source changed: {relative}')
+    return data.splitlines()
+
+
+def populate(database, api, store, args, root, manifest, identities, started_ns):
+    records = record_paths(api, store, args, manifest, started_ns)
+    database.executescript(f'''
+        PRAGMA user_version = 1;
+        PRAGMA page_size = 4096;
+        PRAGMA max_page_count = {MAX_DATABASE // 4096};
+        CREATE TABLE generation (workspace TEXT, checkout TEXT, fingerprint TEXT);
+        CREATE TABLE documents (path TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE occurrences (path TEXT, start_line INTEGER, start_column INTEGER,
+            end_line INTEGER, end_column INTEGER, symbol TEXT, definition INTEGER,
+            PRIMARY KEY (path, start_line, start_column, end_line, end_column, symbol)
+        ) WITHOUT ROWID;
+    ''')
+    database.execute('INSERT INTO generation VALUES (?, ?, ?)',
+                     (args.workspace, str(args.checkout), manifest['fingerprint']))
+    occurrence_count = 0
+    for relative, names in sorted(records.items()):
+        lines = verified_source(root, relative, manifest['files'][relative], identities[relative])
+        database.execute('INSERT INTO documents VALUES (?)', (relative,))
+
+        def visit_occurrence(occurrence):
+            nonlocal occurrence_count
+            occurrence_count += 1
+            require(occurrence_count <= MAX_OCCURRENCES, 'too many Index Store occurrences')
+            roles = api.occurrence_get_roles(occurrence)
+            if roles & IMPLICIT or not roles & (DECLARATION_OR_DEFINITION | REFERENCE):
+                return
+            symbol = api.occurrence_get_symbol(occurrence)
+            if api.symbol_get_kind(symbol) == MACRO_SYMBOL:
+                return
+            usr = api.symbol_get_usr(symbol).bytes().decode('utf-8')
+            name = api.symbol_get_name(symbol).bytes().decode('utf-8')
+            if not usr:
+                return
+            line, column = c.c_uint(), c.c_uint()
+            api.occurrence_get_line_col(occurrence, c.byref(line), c.byref(column))
+            columns = token_range(lines, line.value, column.value, name)
+            if columns:
+                start, end = columns
+                database.execute('''
+                    INSERT INTO occurrences VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT DO UPDATE SET definition = max(definition, excluded.definition)
+                ''', (relative, line.value, start, line.value, end, usr,
+                      int(bool(roles & DECLARATION_OR_DEFINITION))))
+
+        for name in sorted(names):
+            with api.opened('record_reader', store, name) as reader:
+                api.visit(api.record_reader_occurrences_apply_f, HandleCallback,
+                          visit_occurrence, reader)
+
+    database.executescript('''
+        DELETE FROM occurrences WHERE (path, start_line, start_column) IN (
+            SELECT path, start_line, start_column FROM occurrences
+            GROUP BY path, start_line, start_column HAVING count(DISTINCT symbol) > 1
+        );
+        CREATE INDEX occurrences_by_symbol ON occurrences (symbol, definition);
+    ''')
+    count = database.execute('SELECT count(*) FROM occurrences').fetchone()[0]
+    require(count, 'no unambiguous Swift source occurrences in build')
+    return len(records), count
+
+
+def index(args, root, build):
+    data, _ = read_file(args.build_dir / CAPTURE, MAX_CAPTURE, private=True)
+    captured = json.loads(data)
+    require(captured['build'] == build, 'capture was made for a different checkout or build')
+    started_ns = captured['started_ns']
+    require(isinstance(started_ns, int) and 0 < started_ns <= time.time_ns(),
+            'invalid capture timestamp')
+    manifest = valid_manifest(captured['manifest'])
+    require(broker_manifest(args) == manifest, 'saved inputs changed during the Swift build')
+    identities = source_identities(root, manifest, started_ns)
+    require(identities == captured['files'], 'saved file identity changed during the Swift build')
+    require(args.build_dir in args.store.parents, 'Index Store must be inside the captured build')
+    store_info = directory(args.store)
+    require(store_info.st_uid == os.geteuid() and not store_info.st_mode & 0o022,
+            'Index Store directory is not owner-controlled')
+    validate_store(args.store, started_ns)
+    external_directory(args.output.parent, args.checkout, private=True)
+    require(not os.path.lexists(args.output), 'output already exists')
+    api = IndexStore(build['library'])
+
+    with tempfile.TemporaryDirectory(prefix='.swift-index-', dir=args.output.parent) as staging:
+        temporary = Path(staging) / 'index.sqlite3'
+        database = sqlite3.connect(temporary)
+        try:
+            with api.opened('store', os.fsencode(args.store)) as store:
+                documents, occurrences = populate(database, api, store, args, root, manifest,
+                                                  dict(zip(sorted(manifest['files']), identities)),
+                                                  started_ns)
+            database.commit()
+        finally:
+            database.close()
+        require(temporary.stat().st_size <= MAX_DATABASE, 'index database is too large')
+        require(broker_manifest(args) == manifest and build_identity(args) == build,
+                'saved inputs or compiler configuration changed during indexing')
+        require(source_identities(root, manifest, started_ns) == identities,
+                'saved file identity changed during indexing')
+        temporary.chmod(0o400)
+        os.link(temporary, args.output)
+    print(json.dumps({'fingerprint': manifest['fingerprint'], 'documents': documents,
+                      'occurrences': occurrences, 'coverage': 'partial'}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for command in ('capture', 'index'):
+        subcommand = commands.add_parser(command)
+        for option in ('checkout', 'config', 'broker', 'build-dir'):
+            subcommand.add_argument(f'--{option}', type=Path, required=True)
+        subcommand.add_argument('--workspace', required=True)
+        if command == 'index':
+            subcommand.add_argument('--store', type=Path, required=True)
+            subcommand.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        directory(args.checkout)
+        external_directory(args.build_dir, args.checkout, private=True)
+        build = build_identity(args)
+        root = os.open(args.checkout, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        try:
+            require(directory_identity(os.fstat(root)) == build['checkout_identity'],
+                    'checkout identity changed')
+            if args.command == 'capture':
+                capture(args, root, build)
+            else:
+                index(args, root, build)
+        finally:
+            os.close(root)
+    except (AttributeError, IndexErrorDetail, KeyError, OSError, TypeError, ValueError,
+            sqlite3.Error, subprocess.SubprocessError) as error:
+        print(f'codex-swift-index-producer: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

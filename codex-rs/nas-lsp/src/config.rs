@@ -140,6 +140,7 @@ pub(crate) fn extensions(language: &str) -> &[&str] {
         "python" => &["py", "pyi"],
         "typescript" => &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"],
         "rust" => &["rs"],
+        "swift" => &["swift"],
         _ => &[],
     }
 }
@@ -236,6 +237,15 @@ impl BrokerConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         validate_reserved_path(&self.socket_path)?;
+        if cfg!(target_os = "macos")
+            && (!self.workspaces.is_empty()
+                || self
+                    .indexed_workspaces
+                    .iter()
+                    .any(|workspace| workspace.language != "swift"))
+        {
+            return Err(invalid("macOS supports only managed Swift workspaces"));
+        }
         let l = &self.limits;
         if !(1..=32).contains(&l.max_workers)
             || l.max_queue_per_worker > 64
@@ -473,6 +483,7 @@ mod tests {
         assert!(validate_registry_file(&File::open(&path).expect("open")).is_err());
         assert!(validate_registry_file(&File::open(dir.path()).expect("open directory")).is_err());
     }
+    #[cfg(target_os = "linux")]
     #[test]
     fn registry_schema_load_is_private_immutable_and_rejects_unknown_fields() {
         let directory = codex_uds::prepare_shared_daemon_socket_directory().expect("directory");
@@ -513,11 +524,12 @@ readiness = "pyrefly_lazy_blocking"
     #[test]
     fn source_policy_rejects_absolute_traversal_and_symlink() {
         let root = tempfile::tempdir().expect("root");
-        fs::write(root.path().join("a.py"), "value=1").expect("source");
-        symlink(root.path().join("a.py"), root.path().join("alias.py")).expect("symlink");
+        let root_path = root.path().canonicalize().expect("canonical root");
+        fs::write(root_path.join("a.py"), "value=1").expect("source");
+        symlink(root_path.join("a.py"), root_path.join("alias.py")).expect("symlink");
         let workspace = WorkspaceConfig {
             id: "one".into(),
-            root: root.path().to_owned(),
+            root: root_path,
             language: "python".into(),
             executable: PathBuf::from("/unused"),
             args: Vec::new(),
@@ -535,9 +547,10 @@ readiness = "pyrefly_lazy_blocking"
     #[test]
     fn workspace_key_includes_root_identity_and_argument_boundaries() {
         let root = tempfile::tempdir().expect("root");
+        let root_path = root.path().canonicalize().expect("canonical root");
         let workspace = WorkspaceConfig {
             id: "one".into(),
-            root: root.path().to_owned(),
+            root: root_path,
             language: "python".into(),
             executable: PathBuf::from("/unused"),
             args: vec!["ab".into(), "c".into()],
@@ -547,7 +560,7 @@ readiness = "pyrefly_lazy_blocking"
             typescript_tsserver: None,
             rustc: None,
         };
-        let identity = RootIdentity::read(root.path()).expect("identity");
+        let identity = RootIdentity::read(&workspace.root).expect("identity");
         let mut changed = workspace.clone();
         changed.args = vec!["a".into(), "bc".into()];
         assert_ne!(workspace.key(&identity), changed.key(&identity));
@@ -560,6 +573,7 @@ readiness = "pyrefly_lazy_blocking"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn language_profiles_require_fixed_runtime_fields_and_distinct_keys() {
         let root = tempfile::tempdir().expect("root");

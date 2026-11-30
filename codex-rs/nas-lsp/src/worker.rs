@@ -529,6 +529,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn normalized_links_dedup_sort_caps_and_external_failure() {
         let directory = tempfile::tempdir().unwrap();

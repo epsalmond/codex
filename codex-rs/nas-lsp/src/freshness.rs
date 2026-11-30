@@ -166,7 +166,7 @@ pub(crate) async fn snapshot(
     .map_err(|_| "workspace_unreadable")?
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::time::Duration;

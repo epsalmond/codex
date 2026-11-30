@@ -308,7 +308,7 @@ pub(crate) async fn secure_connect(socket: &Path) -> Result<tokio::net::UnixStre
     let stream = tokio::net::UnixStream::connect(socket)
         .await
         .map_err(|_| "broker_unavailable")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !stream
         .peer_cred()
         .is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() })
