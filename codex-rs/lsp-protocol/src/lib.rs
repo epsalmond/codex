@@ -67,6 +67,28 @@ pub struct NavigationRequest {
     pub timeout_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceEligibilityKind {
+    WorkspaceEligibility,
+}
+
+/// Check whether the broker has a registration covering the supplied cwd.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceEligibilityRequest {
+    pub version: u32,
+    pub kind: WorkspaceEligibilityKind,
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceEligibilityResponse {
+    pub version: u32,
+    pub eligible: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NavigationResponse {
