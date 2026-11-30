@@ -2,15 +2,21 @@
 """Install the user-owned Swift navigation broker on the default Mac socket."""
 
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
 import plistlib
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit("this installer requires Python 3.11 or newer")
 
 
 LABEL = "com.codex.semantic-navigation"
@@ -48,7 +54,8 @@ def swift_workspaces(payload):
     if registry.get("socket_path") != str(daemon_directory() / SOCKET_NAME):
         raise ValueError("registry must point to the default canonical broker socket")
     workspaces = registry.get("indexed_workspaces", [])
-    if not workspaces or registry.get("workspaces") or any(w.get("language") != "swift" for w in workspaces):
+    if (not isinstance(workspaces, list) or not workspaces or registry.get("workspaces")
+            or any(not isinstance(w, dict) or w.get("language") != "swift" for w in workspaces)):
         raise ValueError("macOS requires at least one managed Swift workspace")
     return [w["id"] for w in workspaces]
 
@@ -112,8 +119,16 @@ def install(broker, registry):
             print(f"{LABEL} is already installed with broker SHA-256 {digest}.")
             return
         raise ValueError(f"{LABEL} is already loaded with different files. Unload that broker before replacing it.")
-    if (daemon_directory() / SOCKET_NAME).is_socket():
-        raise ValueError("a broker already owns the default socket")
+    endpoint = daemon_directory() / SOCKET_NAME
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(str(endpoint))
+        except OSError as error:
+            if error.errno not in {errno.ENOENT, errno.ECONNREFUSED}:
+                raise
+        else:
+            raise ValueError("a broker already owns the default socket")
 
     write_file(installed_broker, binary, mode=0o700)
     verify_registry(installed_broker, payload, workspaces)

@@ -18,7 +18,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit("this selector requires Python 3.11 or newer")
 
 
 FEATURE = "semantic_navigation_trial"
@@ -41,8 +45,11 @@ def selected(profile):
 
 
 def feature(profile):
-    with (profile / "config.toml").open("rb") as stream:
-        return tomllib.load(stream).get("features", {}).get(FEATURE)
+    try:
+        with (profile / "config.toml").open("rb") as stream:
+            return tomllib.load(stream).get("features", {}).get(FEATURE)
+    except FileNotFoundError:
+        return None
 
 
 def require_expected(profile, baseline, plan):
@@ -52,13 +59,38 @@ def require_expected(profile, baseline, plan):
         raise Superseded("The profile selected a different package.")
 
 
-def require_candidate(package, binary, expected):
-    # macOS does not execute ordinary files through /dev/fd. The operator
-    # seals this private package before arming a deferred selection.
-    if any(not (p.stat().st_flags & stat.UF_IMMUTABLE) for p in (package, binary)):
-        raise ValueError("seal the pinned private package and executable with chflags uchg")
-    if digest(binary) != expected:
-        raise ValueError("the staged package executable differs from the pinned SHA-256")
+def package_digest(package):
+    # Native installation copies the whole package. macOS cannot execute from
+    # a pinned /dev/fd, so all copied paths must be inside a sealed tree.
+    entries = [package, *sorted(package.rglob("*"))]
+    checksum = hashlib.sha256()
+    for entry in entries:
+        metadata = entry.lstat()
+        mode = metadata.st_mode
+        if stat.S_ISLNK(mode):
+            link = entry.readlink()
+            if link.is_absolute() or not entry.resolve(strict=True).is_relative_to(package):
+                raise ValueError("the staged package contains a link outside its own tree")
+            payload = str(link)
+        else:
+            if not metadata.st_flags & stat.UF_IMMUTABLE:
+                raise ValueError("seal the private package tree with chflags -R uchg")
+            if stat.S_ISDIR(mode):
+                payload = ""
+            elif stat.S_ISREG(mode):
+                payload = digest(entry)
+            else:
+                raise ValueError("the staged package contains an unsupported file type")
+        checksum.update(os.fsencode(entry.relative_to(package)))
+        checksum.update(b"\0")
+        checksum.update(f"{mode:o}:{payload}".encode())
+        checksum.update(b"\0")
+    return checksum.hexdigest()
+
+
+def require_candidate(package, binary, plan):
+    if digest(binary) != plan["sha256"] or package_digest(package) != plan["package_sha256"]:
+        raise ValueError("the staged package differs from the pinned checksums")
 
 
 def process_path(pid):
@@ -79,26 +111,58 @@ def process_unique_id(pid):
     return payload[2]
 
 
-def wait_for_exit(profile, baseline):
+def process_start(pid):
+    # XNU struct proc_bsdinfo stores its seconds and microseconds at the tail.
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    payload = (ctypes.c_uint64 * 17)()
+    if library.proc_pidinfo(pid, 3, 0, payload, ctypes.sizeof(payload)) != ctypes.sizeof(payload):
+        raise ProcessLookupError(pid)
+    return payload[15], payload[16]
+
+
+def daemon_identity(profile):
     try:
         entry = json.loads((profile / "app-server-daemon/daemon.pid").read_text())
     except FileNotFoundError:
-        return False
+        return None
     identity = entry["processIdentity"]
-    boot = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
     pid = entry["pid"]
-    if identity["bootId"].lower() != boot.lower() or not isinstance(pid, int) or pid <= 1:
+    if type(pid) is not int or pid <= 1:
+        raise ValueError("the recorded daemon PID is invalid")
+    if "bootId" in identity:
+        boot = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
+        if identity["bootId"].lower() != boot.lower():
+            return None
+    return pid, identity
+
+
+def matches_identity(pid, identity):
+    if "uniqueId" in identity:
+        return process_unique_id(pid) == identity["uniqueId"]
+    return process_start(pid) == (identity["startSeconds"], identity["startMicroseconds"])
+
+
+def live_daemon(profile):
+    record = daemon_identity(profile)
+    try:
+        return record is not None and matches_identity(*record)
+    except ProcessLookupError:
         return False
+
+
+def wait_for_exit(profile):
+    record = daemon_identity(profile)
+    if record is None:
+        return False
+    pid, identity = record
     with closing(select.kqueue()) as queue:
         registration = select.kevent(pid, filter=select.KQ_FILTER_PROC,
                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                                      fflags=select.KQ_NOTE_EXIT)
         try:
             queue.control([registration], 0, 0)
-            if process_unique_id(pid) != identity["uniqueId"]:
+            if not matches_identity(pid, identity):
                 return False
-            if process_path(pid).resolve(strict=True) != baseline:
-                raise Superseded("The running executable differs from the expected package.")
         except OSError as error:
             if error.errno == errno.ESRCH or isinstance(error, (ProcessLookupError, FileNotFoundError)):
                 return False
@@ -120,8 +184,7 @@ def read_terminal(descriptor, deadline):
 
 
 def install(profile, baseline, package, binary, plan, env):
-    expected_sha = plan["sha256"]
-    require_candidate(package, binary, expected_sha)
+    require_candidate(package, binary, plan)
     primary, terminal = pty.openpty()
     editor = None
     try:
@@ -150,7 +213,7 @@ def install(profile, baseline, package, binary, plan, env):
         if not description.endswith(expected + PROMPT):
             raise ValueError("the native installer offered an unexpected package or destination")
         require_expected(profile, baseline, plan)
-        require_candidate(package, binary, expected_sha)
+        require_candidate(package, binary, plan)
         if process_path(editor.pid).resolve(strict=True) != binary:
             raise ValueError("the native installer runs a different executable")
         os.write(primary, b"yes\n")
@@ -180,9 +243,10 @@ def select_package(plan_file, receipt):
         raise ValueError("the activation plan must be a private owner-controlled file")
     plan = json.loads(plan_file.read_text())
     receipt_data = {"source": plan["source"], "sha256": plan["sha256"],
-                    "state": "selected_for_next_normal_start"}
+                    "package_sha256": plan["package_sha256"], "state": "selected_and_configured"}
     if receipt.exists():
-        if json.loads(receipt.read_text()) == receipt_data:
+        existing = json.loads(receipt.read_text())
+        if all(existing.get(key) == value for key, value in receipt_data.items()):
             return
         raise ValueError("choose a new receipt path for this package")
     profile = Path(plan["profile"]).resolve(strict=True)
@@ -190,7 +254,7 @@ def select_package(plan_file, receipt):
     binary = (package / "bin/codex").resolve(strict=True)
     baseline = Path(plan["expected_binary"]).resolve(strict=True)
     env = {**os.environ, "CODEX_HOME": str(profile)}
-    require_candidate(package, binary, plan["sha256"])
+    require_candidate(package, binary, plan)
     version = subprocess.check_output([binary, "--version"], cwd=profile, env=env, text=True,
                                       timeout=20).splitlines()
     if f'Source commit: {plan["source"]}' not in version:
@@ -200,13 +264,14 @@ def select_package(plan_file, receipt):
         if installed != baseline and digest(installed) == plan["sha256"]:
             break
         require_expected(profile, baseline, plan)
-        if not wait_for_exit(profile, baseline) and not install(profile, baseline, package, binary, plan, env):
-            if not wait_for_exit(profile, baseline):
+        if not wait_for_exit(profile) and not install(profile, baseline, package, binary, plan, env):
+            if not wait_for_exit(profile):
                 raise ValueError("a competing daemon startup is still initializing")
     with (profile / "app-server-daemon/daemon.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if selected(profile) != installed or digest(installed) != plan["sha256"] or feature(profile) is False:
             raise Superseded("The selected package or experiment setting changed.")
+        receipt_data["daemon_started_before_configuration"] = live_daemon(profile)
         if feature(profile) is not True:
             subprocess.run([installed, "features", "enable", FEATURE], cwd=profile, env=env,
                            timeout=20, check=True, stdout=subprocess.DEVNULL)
@@ -222,16 +287,25 @@ def select_package(plan_file, receipt):
                 os.replace(temporary, receipt)
             finally:
                 temporary.unlink(missing_ok=True)
-    print("The verified package is selected for the next ordinary Codex start.", flush=True)
+    print("The verified package is selected and the profile enables the trial.", flush=True)
 
 
-def arm(plan_file, receipt):
-    profile = Path(json.loads(plan_file.read_text())["profile"]).resolve(strict=True)
+def activation_label(plan):
+    profile = Path(plan["profile"]).resolve(strict=True)
     names = {Path.home() / ".codex": "default", Path.home() / ".codex-arcade": "arcade"}
     name = names.get(profile)
     if name is None:
         raise ValueError("choose the personal or Arcade Codex home")
-    label = f"com.codex.navigation-trial.{name}"
+    checksum = plan["sha256"]
+    if len(checksum) != 64 or any(c not in "0123456789abcdef" for c in checksum):
+        raise ValueError("the executable SHA-256 must be 64 lowercase hexadecimal characters")
+    return f"com.codex.navigation-trial.{name}.{checksum[:16]}"
+
+
+def arm(plan_file, receipt):
+    plan_file = plan_file.resolve(strict=True)
+    receipt = receipt.parent.resolve(strict=True) / receipt.name
+    label = activation_label(json.loads(plan_file.read_text()))
     domain = f"gui/{os.getuid()}"
     launchctl = "/bin/launchctl"
     directory = Path.home() / "Library/LaunchAgents"
@@ -239,17 +313,12 @@ def arm(plan_file, receipt):
     if directory.resolve(strict=True) != directory:
         raise ValueError("expected the standard real user LaunchAgents directory")
     destination = directory / f"{label}.plist"
-    if destination.exists() or subprocess.run(
-        [launchctl, "print", f"{domain}/{label}"], capture_output=True,
-    ).returncode == 0:
-        raise ValueError(f"the {label} activation is already defined")
     log = receipt.with_suffix(".log")
-    with log.open("x") as stream:
-        os.fchmod(stream.fileno(), 0o600)
     payload = {
         "Label": label,
         "ProgramArguments": [sys.executable, str(Path(__file__).resolve(strict=True)),
-                             "--plan", str(plan_file.resolve(strict=True)), "--receipt", str(receipt)],
+                             "--plan", str(plan_file), "--receipt", str(receipt),
+                             "--launchd"],
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 60,
@@ -257,27 +326,49 @@ def arm(plan_file, receipt):
         "StandardErrorPath": str(log),
         "Umask": 0o077,
     }
-    with destination.open("xb") as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        plistlib.dump(payload, stream)
+    if subprocess.run([launchctl, "print", f"{domain}/{label}"], capture_output=True).returncode == 0:
+        if destination.is_file() and plistlib.loads(destination.read_bytes()) == payload:
+            print(f"{label} is already armed.")
+            return
+        raise ValueError(f"the {label} activation is already defined")
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    data = plistlib.dumps(payload)
+    if destination.exists():
+        if plistlib.loads(destination.read_bytes()) != payload:
+            raise ValueError(f"the {label} activation is already defined with different settings")
+    else:
+        with destination.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
     subprocess.run([launchctl, "bootstrap", domain, str(destination)], check=True)
     print(f"Armed {label} for the next stopped-daemon activation.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", required=True, type=Path)
-    parser.add_argument("--receipt", required=True, type=Path)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--package-digest", type=Path, help="hash a recursively sealed staged package")
+    parser.add_argument("--launchd", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--arm", action="store_true", help="install the deferred per-profile user LaunchAgent")
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("this selector requires macOS")
     try:
-        if args.arm:
+        if args.package_digest:
+            print(package_digest(args.package_digest.resolve(strict=True)))
+        elif not args.plan or not args.receipt:
+            parser.error("provide --plan and --receipt, or --package-digest")
+        elif args.arm:
             arm(args.plan, args.receipt)
         else:
-            select_package(args.plan, args.receipt)
-    except Superseded as error:
-        print(error, flush=True)
+            try:
+                select_package(args.plan, args.receipt)
+            except Superseded as error:
+                print(error, flush=True)
+            if args.launchd:
+                label = activation_label(json.loads(args.plan.read_text()))
+                (Path.home() / "Library/LaunchAgents" / f"{label}.plist").unlink(missing_ok=True)
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(str(error))
