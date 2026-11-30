@@ -110,6 +110,32 @@ async fn closed_root_rejects_task_spawn_before_replacing_active_work() {
 }
 
 #[tokio::test]
+async fn closed_root_does_not_announce_unstarted_review() {
+    let (session, turn_context, events) = make_session_and_context_with_rx().await;
+    let observation = observe_root(&session);
+    let (snapshot, _updates) = observation.subscribe();
+    assert!(matches!(
+        observation.shutdown_if_quiescent(&snapshot.revision),
+        crate::GuardedShutdownOutcome::Closed(_)
+    ));
+    let item = codex_protocol::items::TurnItem::EnteredReviewMode(
+        codex_protocol::items::EnteredReviewModeItem {
+            id: "review-item".to_string(),
+            target: ReviewTarget::Custom {
+                instructions: "review".to_string(),
+            },
+            user_facing_hint: "review".to_string(),
+        },
+    );
+    session
+        .spawn_task(turn_context, Vec::new(), crate::tasks::ReviewTask::new(item))
+        .await;
+    let event = events.recv().await.expect("expected admission rejection");
+    assert!(matches!(event.msg, EventMsg::Error(_)), "{event:?}");
+    assert!(events.try_recv().is_err(), "unexpected review lifecycle event");
+}
+
+#[tokio::test]
 async fn closed_root_keeps_pending_wakeup_mail_queued() {
     let (session, _turn_context, _events) = make_session_and_context_with_rx().await;
     session

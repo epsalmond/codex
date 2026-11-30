@@ -32,12 +32,13 @@ use codex_user_input::ResolvedUserInput;
 use super::SessionTask;
 use super::SessionTaskResult;
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReviewTask;
+pub(crate) struct ReviewTask {
+    entered_item: TurnItem,
+}
 
 impl ReviewTask {
-    pub(crate) fn new() -> Self {
-        Self
+    pub(crate) fn new(entered_item: TurnItem) -> Self {
+        Self { entered_item }
     }
 }
 
@@ -57,6 +58,11 @@ impl SessionTask for ReviewTask {
         input: Vec<TurnInput>,
         cancellation_token: CancellationToken,
     ) -> SessionTaskResult {
+        session.emit_turn_started(&ctx, TaskKind::Review).await;
+        session.emit_turn_item_started(&ctx, &self.entered_item).await;
+        session
+            .emit_turn_item_completed(&ctx, self.entered_item.clone())
+            .await;
         session
             .services
             .session_telemetry

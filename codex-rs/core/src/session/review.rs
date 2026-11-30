@@ -181,16 +181,11 @@ pub(super) async fn spawn_review_thread(
     sess.abort_all_tasks(TurnAbortReason::Replaced).await;
     sess.clear_connector_selection().await;
 
-    sess.emit_turn_started(&tc, TaskKind::Review).await;
-    // Announce entering review mode so UIs can switch modes.
     let item = TurnItem::EnteredReviewMode(EnteredReviewModeItem {
         id: uuid::Uuid::now_v7().to_string(),
         target: resolved.target,
         user_facing_hint: resolved.user_facing_hint,
     });
-    sess.emit_turn_item_started(&tc, &item).await;
-    sess.emit_turn_item_completed(&tc, item).await;
-
-    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new())
+    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new(item))
         .await;
 }
