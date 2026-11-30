@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import plistlib
 import pty
+import re
 import select
 import stat
 import subprocess
@@ -59,31 +60,39 @@ def require_expected(profile, baseline, plan):
         raise Superseded("The profile selected a different package.")
 
 
-def package_digest(package):
+def package_digest(package, *, sealed=True):
     # Native installation copies the whole package. macOS cannot execute from
     # a pinned /dev/fd, so all copied paths must be inside a sealed tree.
     entries = [package, *sorted(package.rglob("*"))]
     checksum = hashlib.sha256()
     for entry in entries:
+        relative = entry.relative_to(package)
         metadata = entry.lstat()
         mode = metadata.st_mode
         if stat.S_ISLNK(mode):
             link = entry.readlink()
-            if link.is_absolute() or not entry.resolve(strict=True).is_relative_to(package):
-                raise ValueError("the staged package contains a link outside its own tree")
-            payload = str(link)
+            target = entry.resolve(strict=True)
+            if (link.is_absolute() or ".." in link.parts or not target.is_relative_to(package)
+                    or not target.is_file()):
+                raise ValueError("the package contains a link outside its own file tree")
+            # The native copy adds this alias independently and flattens other
+            # contained file links into regular files with the target's mode.
+            if relative == Path("codex") and link == Path("bin/codex"):
+                continue
+            metadata = target.stat()
+            payload = f"file:{stat.S_IMODE(metadata.st_mode):o}:{digest(target)}"
         else:
-            if not metadata.st_flags & stat.UF_IMMUTABLE:
+            if sealed and not metadata.st_flags & stat.UF_IMMUTABLE:
                 raise ValueError("seal the private package tree with chflags -R uchg")
             if stat.S_ISDIR(mode):
-                payload = ""
+                payload = "directory"
             elif stat.S_ISREG(mode):
-                payload = digest(entry)
+                payload = f"file:{stat.S_IMODE(mode):o}:{digest(entry)}"
             else:
                 raise ValueError("the staged package contains an unsupported file type")
-        checksum.update(os.fsencode(entry.relative_to(package)))
+        checksum.update(os.fsencode(relative))
         checksum.update(b"\0")
-        checksum.update(f"{mode:o}:{payload}".encode())
+        checksum.update(payload.encode())
         checksum.update(b"\0")
     return checksum.hexdigest()
 
@@ -122,9 +131,12 @@ def process_start(pid):
 
 def daemon_identity(profile):
     try:
-        entry = json.loads((profile / "app-server-daemon/daemon.pid").read_text())
+        data = (profile / "app-server-daemon/daemon.pid").read_text()
     except FileNotFoundError:
         return None
+    if not data.strip():
+        return None
+    entry = json.loads(data)
     identity = entry["processIdentity"]
     pid = entry["pid"]
     if type(pid) is not int or pid <= 1:
@@ -246,7 +258,7 @@ def select_package(plan_file, receipt):
                     "package_sha256": plan["package_sha256"], "state": "selected_and_configured"}
     if receipt.exists():
         existing = json.loads(receipt.read_text())
-        if all(existing.get(key) == value for key, value in receipt_data.items()):
+        if isinstance(existing, dict) and all(existing.get(key) == value for key, value in receipt_data.items()):
             return
         raise ValueError("choose a new receipt path for this package")
     profile = Path(plan["profile"]).resolve(strict=True)
@@ -271,6 +283,8 @@ def select_package(plan_file, receipt):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if selected(profile) != installed or digest(installed) != plan["sha256"] or feature(profile) is False:
             raise Superseded("The selected package or experiment setting changed.")
+        if package_digest(installed.parents[1], sealed=False) != plan["package_sha256"]:
+            raise Superseded("The selected package tree differs from the staged package.")
         receipt_data["daemon_started_before_configuration"] = live_daemon(profile)
         if feature(profile) is not True:
             subprocess.run([installed, "features", "enable", FEATURE], cwd=profile, env=env,
@@ -318,7 +332,7 @@ def arm(plan_file, receipt):
         "Label": label,
         "ProgramArguments": [sys.executable, str(Path(__file__).resolve(strict=True)),
                              "--plan", str(plan_file), "--receipt", str(receipt),
-                             "--launchd"],
+                             "--launchd-label", label],
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 60,
@@ -350,7 +364,7 @@ if __name__ == "__main__":
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--package-digest", type=Path, help="hash a recursively sealed staged package")
-    parser.add_argument("--launchd", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--launchd-label", help=argparse.SUPPRESS)
     parser.add_argument("--arm", action="store_true", help="install the deferred per-profile user LaunchAgent")
     args = parser.parse_args()
     if sys.platform != "darwin":
@@ -363,12 +377,17 @@ if __name__ == "__main__":
         elif args.arm:
             arm(args.plan, args.receipt)
         else:
+            label = args.launchd_label
+            if label and not re.fullmatch(r"com\.codex\.navigation-trial\.(default|arcade)\.[a-f0-9]{16}", label):
+                parser.error("invalid LaunchAgent label")
             try:
+                if label and activation_label(json.loads(args.plan.read_text())) != label:
+                    raise Superseded("The LaunchAgent's pinned package changed.")
                 select_package(args.plan, args.receipt)
             except Superseded as error:
                 print(error, flush=True)
-            if args.launchd:
-                label = activation_label(json.loads(args.plan.read_text()))
+            if label:
                 (Path.home() / "Library/LaunchAgents" / f"{label}.plist").unlink(missing_ok=True)
+                subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{label}"], check=False)
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(str(error))
