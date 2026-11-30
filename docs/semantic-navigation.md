@@ -505,6 +505,64 @@ health and quiescence before navigation, and discards results if indexing races
 with the request. The successful text check is reused only within one saved
 generation; every warm query still needs a fresh readiness permit.
 
+### Swift on macOS (Fujikage)
+
+Use a release build of `codex-nas-lsp` and an owner-only registry. The broker
+listens at `/private/tmp/codex-daemon-$(id -u)/semantic-navigation.sock`. Start
+a fresh Codex app-server after installing the broker so ordinary terminal
+sessions can discover the socket.
+
+Register the canonical checkout as `fujikage-apple` in
+`[[indexed_workspaces]]` with `project = "apps/apple"`, `language = "swift"`,
+and a private `database` path outside the checkout. Set `inputs` to the
+checkout-relative paths for:
+
+- `apps/apple/Sources`, `apps/apple/Tests`, `apps/apple/Resources`,
+  `apps/apple/Config` (including optional local settings), and `apps/apple/project.yml`.
+- The Xcode `project.pbxproj`, shared `Fujikage.xcscheme`, and
+  `project.xcworkspace/xcshareddata/swiftpm/Package.resolved`, all under
+  `apps/apple/Fujikage.xcodeproj`.
+- `Info.plist` and `ios-arm64_x86_64-simulator/Headers` under
+  `apps/apple/Vendor/CameraProtocolFFI/CameraProtocolFFI.xcframework`.
+- `image-import-passthrough.json` and
+  `image-import-passthrough-acceptance-sequences.json` under
+  `packages/usb-transport/fixtures/transaction`.
+
+Refresh in a new owner-only build directory outside the checkout. Use an
+unchanged candidate registry under the reserved socket directory, with a
+separate socket (`$candidate_socket`) and database path. In the Bash example,
+`$checkout`, `$config`, `$broker`, `$build`, and `$candidate` are canonical paths. The build directory
+starts empty and the candidate database does not exist. Use your pinned
+`$source_packages` cache.
+
+```bash
+args=(--checkout "$checkout" --config "$config" --broker "$broker"
+      --workspace fujikage-apple --build-dir "$build")
+scripts/codex-swift-index-producer capture "${args[@]}"
+xcodebuild -project "$checkout/apps/apple/Fujikage.xcodeproj" \
+  -scheme Fujikage -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath "$build/DerivedData" \
+  -clonedSourcePackagesDirPath "$source_packages" \
+  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=YES build-for-testing
+scripts/codex-swift-index-producer index "${args[@]}" \
+  --store "$build/DerivedData/Index.noindex/DataStore" --output "$candidate"
+```
+
+Check the candidate with `"$broker" --config "$config"` and
+`CODEX_SEMANTIC_NAVIGATION_SOCKET="$candidate_socket" codex --no-daemon -C "$checkout"`.
+Find the definition of `shouldDisableIdleTimer` at
+`apps/apple/Sources/FujikageCore/LiveView/LiveViewIdleTimerPolicy.swift:4:24`
+and references in `apps/apple/Tests/FujikageCoreTests/LiveViewIdleTimerPolicyTests.swift`.
+After verification, atomically rename the sealed database over the registered
+path on the same filesystem. Retain the previous generation for rollback.
+Replacing the database alone needs no broker restart.
+
+The selected scheme defines Swift coverage. References and empty definition
+results carry `index_scope_partial`. Saved source or registered build-input
+edits return `stale` until refresh. Lookups run without compiling sources.
+Register each linked worktree and build its own generation.
+
 ## Dedicated Linux user service
 
 Build the broker from the same reviewed source as the Codex client. Use a

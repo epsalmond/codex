@@ -1127,13 +1127,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = fixture(&dir.path().canonicalize().unwrap());
         config.language = "swift".to_owned();
-        let settings = "apps/project/build.xcconfig";
+        let settings = "apps/project/Config/Base.xcconfig";
+        let optional_settings = "apps/project/Config/Local.xcconfig";
         let excluded = "apps/project/static.a";
-        config.inputs = ["apps/project/Sources", settings]
+        config.inputs = ["apps/project/Sources", "apps/project/Config"]
             .map(PathBuf::from)
             .to_vec();
         config.generated_dirs.clear();
         fs::create_dir(config.checkout.join("apps/project/Sources")).unwrap();
+        fs::create_dir(config.checkout.join("apps/project/Config")).unwrap();
         for (path, source) in [
             (SWIFT_SOURCES.0, "func sample() { _ = value }\n"),
             (SWIFT_SOURCES.1, "value = 1\n"),
@@ -1171,12 +1173,17 @@ pub(crate) mod tests {
         assert!(references.truncated);
         assert_eq!(references.reason.as_deref(), Some("index_scope_partial"));
 
-        fs::write(config.checkout.join(settings), "SWIFT_VERSION = 5\n").unwrap();
-        let stale = lookup(&config, &identity, &request, &work)
-            .await
-            .unwrap_err();
-        assert_eq!(stale.status, Status::Stale);
-        assert!(stale.locations.is_empty());
+        for path in [optional_settings, settings] {
+            fs::write(config.checkout.join(path), "SWIFT_VERSION = 5\n").unwrap();
+            let stale = lookup(&config, &identity, &request, &work)
+                .await
+                .unwrap_err();
+            assert_eq!(stale.status, Status::Stale);
+            assert!(stale.locations.is_empty());
+            if path == optional_settings {
+                fs::remove_file(config.checkout.join(path)).unwrap();
+            }
+        }
 
         fs::set_permissions(database, fs::Permissions::from_mode(0o600)).unwrap();
         let unsealed = lookup(&config, &identity, &request, &work)

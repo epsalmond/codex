@@ -124,9 +124,10 @@ fn owned_directory(path: &Path) -> io::Result<RootIdentity> {
 fn owned(metadata: &fs::Metadata) -> bool {
     metadata.uid() == unsafe { libc::geteuid() }
         && metadata.mode() & 0o002 == 0
-        // Ordinary Git worktrees can inherit group write under umask 002.
-        // Only the operator's own effective group is trusted in that case.
-        && (metadata.mode() & 0o020 == 0 || metadata.gid() == unsafe { libc::getegid() })
+        // NAS worktrees can use the operator's private group under umask 002.
+        // A Mac's effective group can be shared across login accounts.
+        && (metadata.mode() & 0o020 == 0
+            || (cfg!(target_os = "linux") && metadata.gid() == unsafe { libc::getegid() }))
 }
 
 fn read_metadata(path: &Path) -> io::Result<Vec<u8>> {
@@ -238,6 +239,27 @@ pub(crate) mod tests {
         assert_nearest_is_unregistered(&anchor, &subdir);
         fs::set_permissions(linked.join(".git"), fs::Permissions::from_mode(0o666)).unwrap();
         assert!(anchor.resolve(&linked).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn linked_checkout_requires_owner_only_write_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (repository, linked) = make_linked_checkout(&root, false);
+        let anchor = CheckoutAnchor::new(&repository).unwrap();
+        assert!(anchor.resolve(&linked).is_ok());
+
+        let pointer = linked.join(".git");
+        let administration = repository.join(".git/worktrees/elsewhere");
+        for path in [&repository, &linked, &pointer, &administration] {
+            let permissions = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(permissions.mode() | 0o020))
+                .unwrap();
+            assert!(anchor.resolve(&linked).is_err(), "{}", path.display());
+            fs::set_permissions(path, permissions).unwrap();
+        }
+        assert!(anchor.resolve(&linked).is_ok());
     }
 
     fn assert_nearest_is_unregistered(anchor: &CheckoutAnchor, cwd: &Path) {

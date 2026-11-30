@@ -101,11 +101,17 @@ print(json.dumps({'fingerprint': fingerprint.hexdigest(), 'files': files}))
                                '--broker', self.broker, '--build-dir', self.build, *extra],
                               capture_output=True, text=True, check=False)
 
-    def compile_primary(self, primary, *others, module='NavigationFixture'):
-        subprocess.run(['xcrun', 'swiftc', '-frontend', '-typecheck', '-sdk', self.sdk,
+    def compile_primary(self, primary, *others, module='NavigationFixture', virtual_output=None):
+        output = self.build / f'{module}-{primary.stem}.o'
+        if virtual_output:
+            output = self.build / 'DerivedData/Build/Intermediates.noindex' / virtual_output.relative_to('/')
+            output.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['xcrun', 'swiftc', '-frontend', '-emit-object' if virtual_output else '-typecheck',
+                        '-sdk', self.sdk,
                         '-module-name', module, '-primary-file', primary,
                         *others, '-index-store-path', self.store, '-index-unit-output-path',
-                        self.build / f'{module}-{primary.stem}.o'], check=True)
+                        virtual_output or output, *(['-o', output] if virtual_output else [])], check=True)
+        return output
 
     def compile(self, root):
         definition = root / 'Definition.swift'
@@ -136,6 +142,23 @@ print(json.dumps({'fingerprint': fingerprint.hexdigest(), 'files': files}))
         self.assertEqual(rows[1][:5], ('Reference.swift', 1, 46, 1, 54))
         self.assertEqual(rows[0][5], rows[1][5])
         self.assertEqual((rows[0][6], rows[1][6]), (1, 0))
+
+    def test_virtual_xcode_outputs_require_fresh_captured_objects(self):
+        self.store = self.build / 'DerivedData/Index.noindex/DataStore'
+        definition = self.checkout / 'Definition.swift'
+        reference = self.checkout / 'Reference.swift'
+        virtual = Path('/Fixture.build/Debug/Fixture.build/Objects-normal/arm64')
+        outputs = [self.compile_primary(primary, other, virtual_output=virtual / (primary.stem + '.o'))
+                   for primary, other in ((definition, reference), (reference, definition))]
+        accepted = self.run_producer('index')
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(accepted.stdout)['documents'], 2)
+        self.output = self.root / 'rejected.sqlite3'
+        for output in outputs:
+            os.utime(output, (1, 1))
+        rejected = self.run_producer('index')
+        self.assertIn('no Swift record dependencies', rejected.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_other_checkout_is_rejected_with_no_database(self):
         unrelated = self.root / 'other-checkout'
