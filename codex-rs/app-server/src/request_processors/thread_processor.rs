@@ -76,9 +76,17 @@ const MAX_STREAM_SEARCH_TERM_BYTES: usize = 64 * 1024;
 
 fn navigation_trial_enabled_by_user(stack: &codex_config::ConfigLayerStack) -> bool {
     let key = codex_features::Feature::SemanticNavigationTrial.key();
+    if stack
+        .requirements()
+        .feature_requirements
+        .as_ref()
+        .and_then(|requirements| requirements.value.entries.get(key))
+        == Some(&false)
+    {
+        return false;
+    }
     stack
-        .layers_low_to_high()
-        .rev()
+        .layers_high_to_low()
         .filter(|layer| matches!(layer.name, codex_config::ConfigLayerSource::User { .. }))
         .find_map(|layer| layer.config.get("features")?.get(key)?.as_bool())
         .unwrap_or(false)

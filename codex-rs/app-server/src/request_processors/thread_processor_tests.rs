@@ -7,6 +7,10 @@ fn navigation_trial_enrollment_ignores_project_and_request_flags() {
     use codex_config::ConfigLayerEntry;
     use codex_config::ConfigLayerSource;
     use codex_config::ConfigLayerStack;
+    use codex_config::ConfigRequirements;
+    use codex_config::FeatureRequirementsToml;
+    use codex_config::RequirementSource;
+    use codex_config::Sourced;
     use codex_utils_absolute_path::AbsolutePathBuf;
 
     let directory = tempfile::tempdir().expect("tempdir");
@@ -17,7 +21,25 @@ fn navigation_trial_enrollment_ignores_project_and_request_flags() {
         ))
         .expect("trial config")
     };
-    for enabled in [true, false] {
+    for (user, overlay, required, expected) in [
+        (Some(true), false, None, true),
+        (Some(false), true, None, false),
+        (None, true, None, false),
+        (None, true, Some(true), false),
+        (Some(true), false, Some(false), false),
+    ] {
+        let requirements = ConfigRequirements {
+            feature_requirements: required.map(|enabled| {
+                Sourced::new(
+                    FeatureRequirementsToml {
+                        entries: [("semantic_navigation_trial".to_owned(), enabled)].into(),
+                        ..Default::default()
+                    },
+                    RequirementSource::Unknown,
+                )
+            }),
+            ..Default::default()
+        };
         let stack = ConfigLayerStack::new(
             vec![
                 ConfigLayerEntry::new(
@@ -25,21 +47,21 @@ fn navigation_trial_enrollment_ignores_project_and_request_flags() {
                         file: directory.join("config.toml"),
                         profile: None,
                     },
-                    config(enabled),
+                    user.map_or_else(|| toml::Value::Table(Default::default()), config),
                 ),
                 ConfigLayerEntry::new(
                     ConfigLayerSource::Project {
                         dot_codex_folder: directory.join(".codex"),
                     },
-                    config(!enabled),
+                    config(overlay),
                 ),
-                ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, config(!enabled)),
+                ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, config(overlay)),
             ],
-            Default::default(),
+            requirements,
             Default::default(),
         )
         .expect("layer stack");
-        assert_eq!(super::navigation_trial_enabled_by_user(&stack), enabled);
+        assert_eq!(super::navigation_trial_enabled_by_user(&stack), expected);
     }
 }
 

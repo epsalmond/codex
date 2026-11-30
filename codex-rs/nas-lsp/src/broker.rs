@@ -392,10 +392,13 @@ impl Broker {
             .enumerate()
             .any(|(position, workspace)| {
                 if let Some(anchors) = &self.inner.checkout_anchors[position] {
-                    nearest_checkout
-                        .is_some_and(|checkout| anchors.resolve(None, checkout).is_some())
+                    nearest_checkout.is_some_and(|checkout| {
+                        cwd_reaches_project(cwd, &checkout.join(&workspace.project))
+                            && anchors.resolve(None, checkout).is_some()
+                    })
                 } else {
                     cwd.starts_with(&workspace.checkout)
+                        && cwd_reaches_project(cwd, &workspace.checkout.join(&workspace.project))
                         && RootIdentity::read(&workspace.checkout).ok().as_ref()
                             == Some(&self.inner.index_identities[position])
                         && !crosses_checkout_boundary(&workspace.checkout, cwd)
@@ -695,6 +698,10 @@ impl IndexRoute<'_> {
     }
 }
 
+fn cwd_reaches_project(cwd: &Path, project: &Path) -> bool {
+    (cwd.starts_with(project) || project.starts_with(cwd)) && RootIdentity::read(project).is_ok()
+}
+
 fn crosses_checkout_boundary(checkout: &Path, cwd: &Path) -> bool {
     cwd.ancestors()
         .take_while(|ancestor| *ancestor != checkout)
@@ -886,18 +893,22 @@ mod tests {
         let catalog = primary.path().join("catalog");
         fs::create_dir(&catalog).expect("catalog");
         fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).expect("catalog mode");
+        let project = PathBuf::from("apps/project");
+        fs::create_dir_all(primary_root.join(&project)).expect("primary project");
+        fs::create_dir_all(publisher_root.join(&project)).expect("published project");
+        fs::create_dir_all(publisher_linked.join(&project)).expect("linked publisher project");
         config.indexed_workspaces = vec![
             index::IndexConfig {
                 id: "prepared".into(),
                 checkout: primary_root.clone(),
-                project: PathBuf::new(),
+                project: project.clone(),
                 language: "python".into(),
                 database: Some(catalog.join("local.sqlite3")),
                 prepared: Some(index::PreparedIndex {
                     catalog: catalog.clone(),
                     publisher_checkout: publisher_root.clone(),
                 }),
-                inputs: vec![PathBuf::new()],
+                inputs: vec![project.clone()],
                 generated_dirs: Vec::new(),
             },
             index::IndexConfig {
@@ -920,9 +931,12 @@ mod tests {
             })
         };
 
-        let app = primary_linked.join("apps/project");
+        let app = primary_linked.join(&project);
+        let app_parent = app.parent().expect("apps directory").to_path_buf();
+        let app_sibling = app_parent.join("unregistered");
         let live_child = live.path().join("src");
         fs::create_dir_all(&app).expect("linked project");
+        fs::create_dir(&app_sibling).expect("unregistered linked project");
         fs::create_dir(&live_child).expect("live subdirectory");
         for cwd in [
             live.path(),
@@ -930,6 +944,7 @@ mod tests {
             explicit.path(),
             &primary_root,
             &primary_linked,
+            &app_parent,
             &app,
             &publisher_root,
             &publisher_linked,
@@ -950,6 +965,7 @@ mod tests {
             primary.path(),
             Path::new("relative"),
             &primary_root.join("missing"),
+            &app_sibling,
             &primary_root.join("./"),
             &live.path().join("source.py"),
             &live_child,
@@ -960,6 +976,11 @@ mod tests {
         ] {
             assert!(!eligible(cwd), "{cwd:?}");
         }
+        fs::remove_dir_all(publisher_linked.join(&project))
+            .expect("remove linked publisher project");
+        assert!(!eligible(&publisher_linked));
+        fs::create_dir_all(publisher_linked.join(&project))
+            .expect("restore linked publisher project");
 
         let old_publisher = publisher.path().join("old-publisher");
         fs::rename(&publisher_root, old_publisher).expect("move publisher");

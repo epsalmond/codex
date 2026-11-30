@@ -58,8 +58,12 @@ sessions omit the tool from both the ordinary and Code Mode catalogs. All
 delegated subagents in the same session and subsequent resumes keep the original
 assignment. Existing sessions without an assignment, explicit forks, remote or
 restricted-read workspaces and non-TUI launches are outside automatic enrollment.
-Turning off the feature stops new assignments. Broker registration is checked
-before assignment using the broker's normal checkout and linked-worktree routing.
+Turning off the feature in the user profile or in managed requirements stops new
+assignments. Project and per-session settings cannot change enrollment. Broker
+registration is checked before assignment using the broker's normal checkout
+and linked-worktree routing. For indexed workspaces, the checkout root and
+registered project directories qualify, including ancestors on the path from
+the checkout root to the project.
 Individual lookups still enforce saved-file freshness and language support.
 
 Assignments and per-turn counts are recorded under
