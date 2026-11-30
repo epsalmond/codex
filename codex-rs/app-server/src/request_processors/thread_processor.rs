@@ -74,6 +74,16 @@ const PAGINATED_THREAD_READ_DEPRECATION_SUMMARY: &str = "Full-history hydration 
 
 const MAX_STREAM_SEARCH_TERM_BYTES: usize = 64 * 1024;
 
+fn navigation_trial_enabled_by_user(stack: &codex_config::ConfigLayerStack) -> bool {
+    let key = codex_features::Feature::SemanticNavigationTrial.key();
+    stack
+        .layers_low_to_high()
+        .rev()
+        .filter(|layer| matches!(layer.name, codex_config::ConfigLayerSource::User { .. }))
+        .find_map(|layer| layer.config.get("features")?.get(key)?.as_bool())
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ThreadSearchDelivery {
     FinalOnly,
@@ -1706,13 +1716,11 @@ impl ThreadRequestProcessor {
         }
         if app_server_client_name.as_deref() == Some("codex-tui")
             && !config.ephemeral
-            && config
-                .features
-                .enabled(codex_features::Feature::SemanticNavigationTrial)
             && matches!(
                 thread_source.as_ref(),
-                Some(codex_app_server_protocol::ThreadSource::User)
+                Some(codex_protocol::protocol::ThreadSource::User)
             )
+            && navigation_trial_enabled_by_user(&config.config_layer_stack)
         {
             thread_extension_init
                 .insert(codex_extension_api::LocalNavigationTrialCandidate::Requested);

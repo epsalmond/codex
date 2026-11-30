@@ -2,6 +2,47 @@ use codex_app_server_protocol::JSONRPCErrorError;
 use codex_thread_store::ThreadStoreError;
 use pretty_assertions::assert_eq;
 
+#[test]
+fn navigation_trial_enrollment_ignores_project_and_request_flags() {
+    use codex_config::ConfigLayerEntry;
+    use codex_config::ConfigLayerSource;
+    use codex_config::ConfigLayerStack;
+    use codex_utils_absolute_path::AbsolutePathBuf;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = AbsolutePathBuf::from_absolute_path(directory.path()).expect("absolute path");
+    let config = |enabled: bool| {
+        toml::from_str(&format!(
+            "[features]\nsemantic_navigation_trial = {enabled}\n"
+        ))
+        .expect("trial config")
+    };
+    for enabled in [true, false] {
+        let stack = ConfigLayerStack::new(
+            vec![
+                ConfigLayerEntry::new(
+                    ConfigLayerSource::User {
+                        file: directory.join("config.toml"),
+                        profile: None,
+                    },
+                    config(enabled),
+                ),
+                ConfigLayerEntry::new(
+                    ConfigLayerSource::Project {
+                        dot_codex_folder: directory.join(".codex"),
+                    },
+                    config(!enabled),
+                ),
+                ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, config(!enabled)),
+            ],
+            Default::default(),
+            Default::default(),
+        )
+        .expect("layer stack");
+        assert_eq!(super::navigation_trial_enabled_by_user(&stack), enabled);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn thread_cwd_rejects_invalid_utf8() {
