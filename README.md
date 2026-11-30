@@ -102,6 +102,9 @@ push build.
 
 ### What codex-shake does by default
 
+- **Composer word completion** suggests the rest of a word as you type in the
+  terminal. See [Composer word completion](docs/config.md#composer-word-completion)
+  for shortcuts, local vocabulary, and the setting to turn it off.
 - **Auto-shake** frees context before compaction is needed. When a session
   reaches its model's threshold, or resumes after the prompt cache has
   expired, it replaces older tool outputs with short placeholders, without

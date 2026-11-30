@@ -870,6 +870,9 @@ pub struct Config {
     /// Generate automatic TUI recaps. Manual `/recap` remains available when disabled.
     pub tui_auto_recap: bool,
 
+    /// Offer local TUI composer word completions.
+    pub tui_word_completion: bool,
+
     /// Persisted startup availability NUX state for model tooltips.
     pub model_availability_nux: ModelAvailabilityNuxConfig,
 
@@ -5234,6 +5237,7 @@ impl Config {
                 .map(|t| t.show_server_version_notice)
                 .unwrap_or(true),
             tui_auto_recap: cfg.tui.as_ref().map(|t| t.auto_recap).unwrap_or(/*default*/ true),
+            tui_word_completion: cfg.tui.as_ref().map(|t| t.word_completion).unwrap_or(true),
             model_availability_nux: cfg
                 .tui
                 .as_ref()

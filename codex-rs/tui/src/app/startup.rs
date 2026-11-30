@@ -1942,6 +1942,7 @@ See the Codex keymap documentation for supported actions and examples."
             cancellation.cancel();
         }
         app.chat_widget.mention_usage_mut().flush().await;
+        app.chat_widget.flush_word_completion().await;
         // Closing a remote or embedded connection can abandon an outstanding archive.
         let archive_warnings = app
             .finish_pending_archives(tokio::time::Instant::now() + Duration::from_secs(/*secs*/ 5))

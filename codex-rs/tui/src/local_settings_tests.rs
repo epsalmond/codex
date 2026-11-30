@@ -130,6 +130,7 @@ animations = false
 show_tooltips = false
 show_server_version_notice = false
 auto_recap = false
+word_completion = false
 fullscreen_transcript = true
 mouse_scroll_speed = 0.5
 copy_on_select = "never"
@@ -192,6 +193,7 @@ fast_default_opt_out = true
             .await?;
         assert_eq!(config.startup_warnings, Vec::<String>::new());
         assert_eq!(config.tui_mouse_scroll_speed, Some(1.5));
+        assert_eq!(config.tui_word_completion, config_text.is_empty());
         assert!(config.tui_fullscreen_transcript);
         let bootstrap = crate::legacy_core::config::load_config_toml_with_layer_stack(
             home.path(),

@@ -66,7 +66,7 @@
 //!
 //! # Completion and Popup Dismissal
 //!
-//! All completion suggestions render above the composer and preserve its footer.
+//! Completion menus render above the composer and preserve its footer.
 //! Owned transcript frames overlay suggestions with blank rows above and below, without reserving
 //! layout space. Those rows show scroll arrows when suggestions extend beyond the visible menu.
 //! Warning and transcript views hide suggestions without losing the draft, query, or selection.
@@ -97,6 +97,14 @@
 //! Editing the command token clears the dismissal and allows the popup to reopen.
 //! Slash argument completion revalidates the live token before Tab replaces it; restricted
 //! command dispatch dismisses completion immediately when it clears the draft.
+//! While editing prose, a local word completer can paint a dim suffix at the caret. The
+//! preview shares the real draft's wrapping and cursor and leaves submission text untouched.
+//! Plain Right accepts the visible suffix as one draft edit. While idle, Tab can also accept it
+//! and adds a space at the end of the draft. During a task, Tab queues the draft. Popups and
+//! paste detection keep their key handling.
+//! A word finished by typing a separator or submitting can enter the local vocabulary once its
+//! characters have been classified as ordinary typing. Pasted, restored, or completed text does
+//! not enter this vocabulary.
 //!
 //! # History Navigation (↑/↓)
 //!
@@ -428,6 +436,7 @@ mod draft_state;
 mod footer_state;
 mod history_search;
 mod inline_input;
+mod inline_word_completion;
 mod mouse;
 pub(crate) use mouse::ClipboardPasteTarget;
 mod passive_hints;
@@ -660,6 +669,7 @@ pub(crate) struct ChatComposer {
     pub(super) mention_usage: MentionUsage,
     app_event_tx: AppEventSender,
     history: ChatComposerHistory,
+    word_completion: inline_word_completion::WordCompletion,
     pub(super) command_center_enabled: bool,
     // Keep the footer payload out of the composer's stack frame during session navigation.
     footer: Box<FooterState>,
@@ -806,6 +816,7 @@ impl ChatComposer {
             mention_usage: MentionUsage::default(),
             app_event_tx,
             history: ChatComposerHistory::new(),
+            word_completion: inline_word_completion::WordCompletion::default(),
             command_center_enabled: false,
             footer: Box::new(FooterState {
                 quit_shortcut_expires_at: None,
@@ -1652,6 +1663,8 @@ impl ChatComposer {
         mention_bindings: Vec<MentionBinding>,
         shell_prefix: ShellPrefixHandling,
     ) {
+        self.word_completion.clear_preview();
+        self.word_completion.clear_typing();
         if !self.sparkle.history_preview {
             if local_image_paths.is_empty() {
                 self.note_sparkle_replaced_text(&text);
@@ -1754,6 +1767,7 @@ impl ChatComposer {
     }
 
     pub(super) fn restore_draft(&mut self, draft: ComposerDraft) {
+        self.word_completion.clear_preview();
         let ComposerDraft {
             is_bash_mode,
             text,
@@ -2127,14 +2141,20 @@ impl ChatComposer {
         }
 
         if self.handle_edit_history_key(key_event) {
+            self.word_completion.clear_typing();
             return (InputResult::None, true);
         }
 
         if Self::is_history_search_key(&key_event, &self.history_search_previous_keys) {
+            self.word_completion.clear_typing();
             return self.begin_history_search();
         }
 
         if self.handle_paste_tab(key_event, tokio::time::Instant::now().into_std()) {
+            return (InputResult::None, true);
+        }
+
+        if self.try_accept_word_completion(key_event) {
             return (InputResult::None, true);
         }
 
@@ -2197,7 +2217,7 @@ impl ChatComposer {
         if self.draft.disable_paste_burst {
             // When burst detection is disabled, treat IME/non-ASCII input as normal typing.
             // In particular, do not retro-capture or buffer already-inserted prefix text.
-            self.draft.textarea.input(input);
+            self.input_with_word_completion_typing(input);
             let text_after = self.draft.textarea.text();
             self.draft
                 .pending_pastes
@@ -2259,7 +2279,7 @@ impl ChatComposer {
             self.apply_paste(pasted);
         }
         let elements_before = self.draft.textarea.element_payloads();
-        self.draft.textarea.input(input);
+        self.input_with_word_completion_typing(input);
         self.reconcile_deleted_elements(elements_before);
         (InputResult::None, true)
     }
@@ -3181,6 +3201,7 @@ impl ChatComposer {
         slash_validation: SlashValidation,
         pending_paste_handling: PendingPasteHandling,
     ) -> Option<(String, Vec<TextElement>)> {
+        let completed_word = self.word_completion_before_submission();
         let mut text = self.current_text();
         let original_input = text.clone();
         let original_text_elements = self.current_text_elements();
@@ -3268,6 +3289,9 @@ impl ChatComposer {
         }
         self.draft.recent_submission_mention_bindings = original_mention_bindings.clone();
         if record_history && (!text.is_empty() || !self.attachments.is_empty()) {
+            if let Some(word) = completed_word {
+                self.remember_completed_word(&word);
+            }
             let preserve_literal_paste = self.slash_commands_enabled()
                 && text.starts_with('!')
                 && !original_input.trim_start().starts_with('!');
@@ -3956,6 +3980,7 @@ impl ChatComposer {
             && !self.draft.textarea.is_vim_operator_pending()
             && self.vim_normal_keymap.repeat_last_change.is_pressed(input)
         {
+            self.word_completion.clear_typing();
             self.draft.textarea.set_cursor(self.draft.textarea.cursor());
             if let Some(edits) = self.draft.textarea.begin_vim_repeat() {
                 for edit in edits {
@@ -3974,9 +3999,9 @@ impl ChatComposer {
                 self.draft.textarea.finish_vim_repeat();
             }
         } else {
+            let before_len = self.draft.textarea.text().len();
+            self.input_with_word_completion_typing(input);
             let textarea = &mut self.draft.textarea;
-            let before_len = textarea.text().len();
-            textarea.input(input);
             // Check that the key inserted punctuation, since an editor binding can consume it.
             if let Some((space, ch)) = completion_punctuation
                 && textarea.text().len() == before_len + ch.len_utf8()
@@ -3987,6 +4012,7 @@ impl ChatComposer {
                     .is_some_and(|suffix| suffix.starts_with(ch))
             {
                 textarea.replace_range(space..space + 1, "");
+                self.word_completion.clear_typing();
             }
             vim_register::sync(self);
         }
@@ -4509,10 +4535,18 @@ impl ChatComposer {
 
     fn set_has_focus(&mut self, has_focus: bool) {
         self.has_focus = has_focus;
+        if !has_focus {
+            self.word_completion.clear_preview();
+            self.word_completion.clear_typing();
+        }
     }
 
     #[allow(dead_code)]
     pub(crate) fn set_input_enabled(&mut self, enabled: bool, placeholder: Option<String>) {
+        if !enabled {
+            self.word_completion.clear_preview();
+            self.word_completion.clear_typing();
+        }
         self.draft.input_enabled = enabled;
         self.draft.input_disabled_placeholder = if enabled { None } else { placeholder };
 
@@ -4531,6 +4565,9 @@ impl ChatComposer {
     }
 
     pub fn set_task_running(&mut self, running: bool) {
+        if self.is_task_running != running {
+            self.word_completion.clear_preview();
+        }
         self.is_task_running = running;
     }
 
@@ -4737,6 +4774,7 @@ impl ChatComposer {
         mask_char: Option<char>,
         options: ComposerRenderOptions<'_>,
     ) {
+        self.word_completion.clear_preview();
         let ComposerLayout {
             status,
             composer: composer_rect,
@@ -5033,6 +5071,13 @@ impl ChatComposer {
                 let placeholder = Span::from(text).dim();
                 Line::from(vec![placeholder]).render(textarea_rect.inner(Margin::new(0, 0)), buf);
             }
+        }
+        if mask_char.is_none()
+            && !options.unfocused
+            && !options.is_dialog_backdrop
+            && options.footer.is_none_or(|footer| !footer.is_interactive)
+        {
+            self.render_word_completion(textarea_rect, buf, *state);
         }
         // The reserved right margin indicates hidden rows without changing wrapping.
         if options.max_height.is_some()

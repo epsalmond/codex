@@ -18,6 +18,15 @@ impl ChatWidget {
         self.bottom_pane.mention_usage_mut()
     }
 
+    pub(crate) fn inherit_word_completion(&mut self, previous: &mut Self) {
+        self.bottom_pane
+            .inherit_word_completion(&mut previous.bottom_pane);
+    }
+
+    pub(crate) async fn flush_word_completion(&mut self) {
+        self.bottom_pane.flush_word_completion().await;
+    }
+
     pub(crate) fn take_kill_buffer_snapshot(&mut self) -> KillBufferSnapshot {
         self.bottom_pane.take_kill_buffer_snapshot()
     }

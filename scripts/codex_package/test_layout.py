@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -24,6 +25,55 @@ from codex_package.targets import default_target
 
 
 class PackageLayoutTest(unittest.TestCase):
+    def test_binary_archives_include_dataset_notices(self) -> None:
+        cases = (
+            ("aarch64-apple-darwin", ".tar.gz"),
+            ("x86_64-unknown-linux-gnu", ".tar.gz"),
+            ("x86_64-pc-windows-msvc", ".zip"),
+        )
+        for target, suffix in cases:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                package = root / "package"
+                package.mkdir()
+                binary = touch_executable(root / "binary")
+                variant = PACKAGE_VARIANTS["codex"]
+                spec = TARGET_SPECS[target]
+                inputs = PackageInputs(
+                    entrypoint_bin=binary,
+                    code_mode_host_bin=binary,
+                    exec_server_bin=binary,
+                    rg_bin=binary,
+                    bwrap_bin=binary if spec.is_linux else None,
+                    codex_command_runner_bin=binary if spec.is_windows else None,
+                    codex_windows_sandbox_setup_bin=binary if spec.is_windows else None,
+                )
+                build_package_dir(package, "1.2.3", variant, spec, inputs)
+                validate_package_dir(package, variant, spec)
+                notice_path = "codex-resources/NOTICE"
+                if sys.platform != "win32":
+                    self.assertEqual(
+                        (package / notice_path).stat().st_mode & 0o777, 0o644
+                    )
+                archive = root / f"package{suffix}"
+                write_archive(package, archive, force=False)
+                if spec.is_windows:
+                    with zipfile.ZipFile(archive) as zf:
+                        notice = zf.read(notice_path).decode("utf-8")
+                else:
+                    with tarfile.open(archive) as tar:
+                        notice = tar.extractfile(notice_path).read().decode("utf-8")
+                for attribution in (
+                    "Copyright 2022 Robyn Speer. Copyright 2023 Shunsuke Kanda.",
+                    "https://creativecommons.org/licenses/by-sa/4.0/",
+                    "Changes: keep lowercase ASCII words",
+                    "Permission to use, copy, modify, distribute and sell these word",
+                    "Copyright 1993, Geoff Kuenning",
+                    "Grady Ward, Moby Words II FREQ.TXT. Public domain.",
+                ):
+                    self.assertIn(attribution, notice)
+                self.assertNotIn("\nabandon 58\n", notice)
+
     @unittest.skipIf(sys.platform == "win32", "MSVC symbols are separate PDB files")
     def test_strip_policy_preserves_inputs_and_runs_packaged_executables(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

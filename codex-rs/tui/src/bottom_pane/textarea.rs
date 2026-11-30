@@ -18,6 +18,7 @@
 //! masked rendering never exposes hyperlink destinations.
 //! Mouse selection and wheel browsing use those same visual rows and keep graphemes and elements
 //! atomic. Wheel browsing leaves the caret in place; moving or editing returns to caret following.
+//! Word completion can insert a display-only suffix into spare cells on the caret's existing row.
 //! The editing module resolves replacement targets shared by insertion and paste-context inspection.
 
 use crate::key_hint::KeyBindingListExt;
@@ -39,6 +40,7 @@ use crossterm::event::KeyModifiers;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Span;
@@ -2296,6 +2298,64 @@ impl TextArea {
         let lines = self.wrapped_lines(area.width);
         let visible = self.visible_rows(area, &lines, state);
         self.render_lines(area, buf, &lines, visible, base_style, highlights);
+    }
+
+    /// Paint a ghost after the already-rendered caret, using only spare cells on its row. Real
+    /// cells to its right keep their symbols and styles, and the source wrapping remains intact.
+    pub(super) fn render_word_completion(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        state: TextAreaState,
+        suffix: &str,
+    ) -> Option<Rect> {
+        if area.is_empty() || self.single_line {
+            return None;
+        }
+        let lines = self.wrapped_lines(area.width);
+        let (row, column) =
+            wrapping::cursor_position(&self.text, &lines, area.width, self.cursor_pos)?;
+        let screen_row = row.checked_sub(self.effective_scroll(area, &lines, state))?;
+        if screen_row >= usize::from(area.height) {
+            return None;
+        }
+        let line = &lines[row];
+        let visible = wrapping::visible_prefix(&self.text[line.start..line.end - 1], area.width);
+        let before = visible.get(..self.cursor_pos.checked_sub(line.start)?)?;
+        if display_width(text_for_display(before).as_ref()) != column {
+            // Do not draw at a caret clamped onto an occupied cell.
+            return None;
+        }
+        let text_width = display_width(text_for_display(visible).as_ref());
+        let spare = usize::from(area.width).checked_sub(text_width)?;
+        let mut ghost_width = 0;
+        let mut ghost_end = 0;
+        for (start, grapheme) in suffix.grapheme_indices(/*is_extended*/ true) {
+            let width = display_width(grapheme);
+            if width == 0 || ghost_width + width > spare {
+                break;
+            }
+            ghost_width += width;
+            ghost_end = start + grapheme.len();
+        }
+        if ghost_width == 0 {
+            return None;
+        }
+
+        let x = area.x + column as u16;
+        let y = area.y + screen_row as u16;
+        let ghost_width = ghost_width as u16;
+        let style = buf[(x, y)].style().add_modifier(Modifier::DIM);
+        for source in (x..area.x + text_width as u16).rev() {
+            buf[(source + ghost_width, y)] = buf[(source, y)].clone();
+        }
+        for column in x..x + ghost_width {
+            let cell = &mut buf[(column, y)];
+            cell.reset();
+            cell.set_style(style);
+        }
+        buf.set_stringn(x, y, &suffix[..ghost_end], usize::from(ghost_width), style);
+        Some(Rect::new(x, y, ghost_width, /*height*/ 1))
     }
 
     /// Renders visible text and styled overlays without writing outside the textarea viewport.

@@ -1,0 +1,126 @@
+# Original seed vocabulary. Each row starts with a relative frequency weight.
+12 a an and are as at be but by can do for from had has have how i if in is it me my no of on one
+12 or our out so than that the their them then there these they this to up use was we were what
+12 when where which who why will with would you your
+8 about accept add after again all allow also another answer any apply author available back base
+8 before best better both break build call change check choose clear close code come comment
+8 compare complete could create current data default delete does down each edit end enough error
+8 even example explain file find first fix follow form found full get give good great help here
+8 high idea include just keep know last later leave less let line list little live local long look
+8 make many mean message might more most move much must name need new next note now number only
+8 open order other over own part pass path plan please point problem put read real remove report
+8 request result return review right run same save say see select send set shell short should show
+8 since small some start state still stop support take test text thing think through time too top
+8 try turn two under update used user very wait want way well work write yes yet
+5 above access account accuracy across action active actual actually adapt address adjust advance
+5 alert allocate already alternative although always amount analyze annotation anything api
+5 approve archive argument around arrange article association assume attach attached attention
+5 audit authentication authorization automate automatic avoid backup bad based baseline basic
+5 batch become behavior below benchmark between blocker body boundary branch browser button cache
+5 cancel candidate capture case catalog catch category cause center certain certificate chance
+5 changelog channel character choice clean cleanup client clone closure cold collaboration collect
+5 collection combine command common compatibility completion component condition configuration
+5 configure confirm connect connection consider consistency construction contain content context
+5 continue contributor control convention conversation copy correct cost count cover credential
+5 cursor custom daily database dataset date debug decide decision declaration define dependency
+5 deploy derivation describe design destination details detection develop development diagnostics
+5 difference different direct directory disable dismiss display documentation double download
+5 draft duration early easy effective either else enable enter entire environment equal evaluation
+5 event exception execution exercise existing expect expected extension external extra failure
+5 fallback fast feature feedback field filter fingerprint finish fixture flow focus followup
+5 forecast format formatting frame framework fresh function future general generation going
+5 governance gradient grouping guideline handle happen happy hard highlight history hold home hope
+5 hostname human identifier ignore image impact implementation important improve improvement index
+5 influence initialization input inside inspection install installation instead integration
+5 interaction interrupt introduction inventory isolation issue item join known language large
+5 latency latest layer layout level lifecycle likely limit link load loading located location log
+5 logging lower machine main maintain management manifest mapping match matter measure metadata
+5 method metric migration minimum minor mission mitigation mock model modern module monitor month
+5 morning namespace navigation network normal notice notification object observer occurrence offer
+5 often operation operator option organization output override package page pagination pair
+5 parameter parent parsing pending permission persistence personal pipeline place plain platform
+5 pointer policy portability position possible power present preserve press preview previous
+5 priority private procedure process progress project protocol provide provision public
+5 publication quick ready reason recent record reduce reference refresh regression release
+5 rendering renewal replace reply repository reproduce reproducible requirement reset resistance
+5 resolution resolve resource response responsibility restore restriction resume retention retry
+5 rollback root rotate route routing safe sample sandbox schema scope screen script scroll search
+5 second section security selection semantic separate sequence serialize server session settings
+5 signature simple single skip slow snapshot solution source specific specification spelling
+5 stable statistics status storage store stream structure submission success summary supply syntax
+5 system table target task team telemetry template temporary terminal termination timeout title
+5 today together token tool topology total touch trace track transaction translation transport
+5 tree troubleshooting true truncate type unicode until useful validation value variable
+5 verification version view visibility visible vocabulary watch whole window without word workflow
+5 workspace world wrong year
+3 ability absolute absorb abuse accessible accident accomplish accurate achieve acknowledge
+3 acquire adult advice afford agree agreement ahead alarm album alphabet amazing animal announce
+3 announcement annual apartment apparent appeal appear appearance approach appropriate arrive
+3 artist asked asleep assistant atmosphere attempt audience authority background balance bank
+3 barrier beautiful because begin beginning believe benefit beyond bias bicycle binding biology
+3 blank boat book borrowed bottle bottom box bridge bright bring broad budget buffer business busy
+3 buyer calendar campaign capacity capital careful carefully carry central century chapter charge
+3 chart city class climate clock cloud coach coast coffee column comfortable commitment
+3 communication community compact company comparison competition complain complaint compose
+3 concept conclusion confidence conflict consequence constant contact contract contrast
+3 contribution convert cook country course creative credit culture customer cut damage danger
+3 darkness dashboard dead deep delay demand density depend description desire desktop detail
+3 determine device dialogue differ digital direction discover discussion distance document domain
+3 domestic done door drawn drink drive drove due duplicate dust earlier earth east education
+3 effect efficient effort election element empty encourage engine ensure envelope episode
+3 especially essay estimate everybody evidence exactly exchange excited exit experience expert
+3 explanation explore export express family famous farmer father favorite federal feeling fell
+3 felt festival fiction film final financial firm flight floor flower fly food force foreign
+3 forest forget forward friend front fund gallery game garden gather gear geography global goal
+3 govern grant green ground group grow guess guide habit hall hand hang hangar head health heard
+3 heart heavy hidden highway hill hire holiday honest hospital hotel hour however huge identify
+3 identity immediate incident income increase independent industry inform information insert
+3 instance interest internet interview introduced island itself job journal judge judgment jump
+3 junior justice keyboard kind knowledge label land late launch lead learn learning led length
+3 letter library lifetime light linear listen literal loan loose loss lost loud love lunch major
+3 majority manager manual market material mathematics maybe meaning member mental merge middle
+3 mile military minister minute mistake money motion mount music nation national nature necessary
+3 neighbor neither nevertheless news night none north nothing novel objective observed office
+3 official okay once online operate opinion opportunity ordinary original outcome outside overall
+3 owner painting paper paragraph partial partner party patient pattern people percent performance
+3 perhaps period phrase picture piece pitch plant play plenty plus popular population portion
+3 portrait potential practice prepare pressure price principle print probable product production
+3 profession profit programming promise proper protect prove published purpose quality quantity
+3 quarter question quickly radio random range rather reach reaction really receive recently
+3 recognize recovery reject relationship relative remaining remember rent repeat represent
+3 research resident respond restaurant revise rhythm rich ride risk river role room round rule
+3 salary scene school science season secret sector serve service shape share shift shoot shop side
+3 sign signal silence silver similar skill slide smart social society soft solve sometimes sound
+3 south space speak special speed spend split sport spring square staff stage stand started
+3 statement step stick stock story straight street strong student study style subject suffer
+3 suggest suggestion suitable sure surface survey switch talk tape television term thanks theory
+3 therefore though thought thousand threat ticket tight till tiny topic toward trade traffic train
+3 transfer travel treatment trial trust truth twin typically unique unit universe unknown upload
+3 upper urgent usual valley various vehicle video visit voice volume vote wall warm weather week
+3 weight welcome west whatever whenever whether while white wide willing within wonder wood worst
+3 worth written young zero zone
+2 accepted accepting added adding adjusted adjusting applied applying attaching automatically
+2 built called calling changed changes changing checked checking cleaned cleaning closed closing
+2 collected collecting compared comparing completed completing configured configuring connected
+2 connecting continued continuing copied copying created creating debugged debugging defined
+2 defining deleted deleting denied deployed deploying described describing designed designing
+2 developed developing disabled disabling displayed displaying downloaded downloading edited
+2 editing enabled enabling entered entering estimated estimating executed executing expecting
+2 explained explaining exported exporting failed failing filtered filtering finished finishing
+2 fixed fixing followed following formatted generated generating grouped handled handling ignored
+2 ignoring imported importing included including indexed indexing inserted inserting inspected
+2 inspecting installed installing integrated integrating interrupted interrupting joined joining
+2 launched launching learned limited limiting linked linking loaded logged maintained maintaining
+2 matched matching measured measuring merged merging migrated migrating monitored monitoring moved
+2 moving opened opening packaged packaging parsed passed passing pasted pasting planned planning
+2 pointed pointing predicted predicting pressed pressing produced producing publishing reading
+2 recorded recording refactored refactoring refreshed refreshing removed removing renamed renaming
+2 rendered repeated repeating replaced replacing reported reporting reproduced reproducing
+2 requested requesting resetting resolved resolving responded responding restored restoring
+2 resumed resuming returned returning reviewed reviewing revised revising routed saved saving
+2 scheduled scheduling searched searching selected selecting sending sent separated separating
+2 shared sharing showed showing skipped skipping sorted sorting starting stopped stopping stored
+2 storing streamed streaming submitted submitting succeeded succeeding supported supporting
+2 switched switching tested testing tracked tracking transferred transferring trimmed trimming
+2 updated updating uploaded uploading using validated validating verified verifying waited waiting
+2 watched watching worked working writing

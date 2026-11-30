@@ -4,3 +4,9 @@ Copyright 2025 OpenAI
 This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
 Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers
+
+The terminal composer's embedded English frequency data is adapted from wordfreq-rs models-v1
+(Copyright 2022 Robyn Speer, Copyright 2023 Shunsuke Kanda) under CC BY-SA 4.0, with a vocabulary
+filter from SCOWL 2020.12.07 (Copyright 2000-2018 Kevin Atkinson and contributors).
+The data file `codex-rs/tui/assets/word_completion/english-frequency.txt` includes the source
+references, data credits, changes, and permissions.

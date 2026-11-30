@@ -132,6 +132,7 @@ impl ChatComposer {
             return false;
         }
         if matches!(event.kind, MouseEventKind::Down(_)) {
+            self.word_completion.clear_typing();
             if let Some(pasted) = self.draft.paste_burst.flush_before_modified_input() {
                 self.apply_paste(pasted);
             }
@@ -142,6 +143,11 @@ impl ChatComposer {
 
     /// Dispatch after preparation and rendering have refreshed the viewport.
     pub(crate) fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+        let event = if self.draft.textarea.contains_mouse(event) {
+            self.word_completion.unproject_mouse(event)
+        } else {
+            event
+        };
         if self
             .draft
             .textarea

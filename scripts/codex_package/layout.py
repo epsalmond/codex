@@ -3,10 +3,12 @@
 import json
 import shutil
 import stat
+from itertools import takewhile
 from pathlib import Path
 
 from .targets import PackageInputs
 from .targets import PackageVariant
+from .targets import REPO_ROOT
 from .targets import TargetSpec
 
 
@@ -43,6 +45,8 @@ def build_package_dir(
     bin_dir.mkdir()
     resources_dir.mkdir()
     path_dir.mkdir()
+
+    write_package_notice(resources_dir / "NOTICE")
 
     entrypoint_name = variant.entrypoint_name(spec)
     copy_executable(
@@ -92,6 +96,24 @@ def build_package_dir(
     write_json(package_dir / "codex-package.json", metadata)
 
 
+def write_package_notice(destination: Path) -> None:
+    # Keep the vocabulary terms next to the source data and copy only the
+    # attribution headers into binary packages.
+    word_completion_dir = REPO_ROOT / "codex-rs/tui/assets/word_completion"
+    notices = [(REPO_ROOT / "NOTICE").read_text(encoding="utf-8").rstrip()]
+    for filename in ("english-frequency.txt", "moby-frequency.txt"):
+        with (word_completion_dir / filename).open(encoding="utf-8") as source:
+            header = "".join(
+                line.removeprefix("#").removeprefix(" ")
+                for line in takewhile(lambda line: line.startswith("#"), source)
+            ).rstrip()
+        if not header:
+            raise RuntimeError(f"Missing vocabulary notice: {filename}")
+        notices.append(header)
+    destination.write_text("\n\n".join(notices) + "\n", encoding="utf-8")
+    destination.chmod(0o644)
+
+
 def validate_package_dir(
     package_dir: Path,
     variant: PackageVariant,
@@ -137,6 +159,7 @@ def validate_package_dir(
         Path("codex-path") / spec.rg_name,
     ]
     executable_files = list(required_files)
+    required_files.append(Path("codex-resources") / "NOTICE")
 
     if spec.is_linux:
         required_files.append(Path("codex-resources") / "bwrap")

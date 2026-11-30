@@ -120,6 +120,7 @@ use codex_app_server_protocol::WindowsSandboxSetupMode;
 use codex_config::Constrained;
 use codex_config::ConstraintResult;
 use codex_config::types::ApprovalsReviewer;
+use codex_config::types::HistoryPersistence;
 use codex_config::types::Notifications;
 use codex_connectors::AppInfo;
 use codex_features::Feature;
@@ -985,6 +986,24 @@ fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsage
 }
 
 impl ChatWidget {
+    pub(crate) fn configure_word_completion(
+        &mut self,
+        enabled: bool,
+        persistence: HistoryPersistence,
+        ephemeral: bool,
+    ) {
+        self.local_settings.tui.word_completion = enabled;
+        self.bottom_pane.configure_word_completion(
+            enabled,
+            self.local_settings.codex_home.as_path(),
+            if ephemeral {
+                HistoryPersistence::None
+            } else {
+                persistence
+            },
+        );
+    }
+
     /// Stores or overwrites the cached nickname and role for a collab agent thread.
     ///
     /// Called by `App::upsert_agent_picker_thread` and `App::replace_chat_widget` to keep the

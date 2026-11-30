@@ -75,6 +75,10 @@ impl TextArea {
         (!range.is_empty()).then_some(range)
     }
 
+    pub(in crate::bottom_pane) fn is_mouse_dragging(&self) -> bool {
+        self.mouse_selection.as_ref().is_some_and(|s| s.dragging)
+    }
+
     /// Consume events at the edges too, but only detach from the caret if the viewport moves.
     pub(crate) fn scroll_mouse(&self, event: MouseEvent, state: &mut TextAreaState) -> bool {
         let area = self.rendered_area.get();
@@ -99,7 +103,7 @@ impl TextArea {
 
     pub(crate) fn handle_mouse(&mut self, event: MouseEvent, state: TextAreaState) -> bool {
         let area = self.rendered_area.get();
-        let dragging = self.mouse_selection.as_ref().is_some_and(|s| s.dragging);
+        let dragging = self.is_mouse_dragging();
         if area.is_empty() {
             self.end_mouse_drag();
             return false;

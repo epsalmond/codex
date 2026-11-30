@@ -6253,6 +6253,11 @@
           "default": false,
           "description": "Start the composer in Vim mode (`Normal`) by default. Defaults to `false`.",
           "type": "boolean"
+        },
+        "word_completion": {
+          "default": true,
+          "description": "Offer local word completions while typing in the chat composer. Defaults to `true`.",
+          "type": "boolean"
         }
       },
       "type": "object"

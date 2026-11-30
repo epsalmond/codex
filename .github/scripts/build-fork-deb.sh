@@ -123,11 +123,22 @@ WRAPPER
   chmod 0755 "$pkg_root/usr/bin/codex-shake-estimate"
 fi
 
-# Doc/copyright.
-cat > "$pkg_root/usr/share/doc/codex-shake/copyright" <<EOF
+# Doc/copyright. Historical tarballs may predate the bundled notices.
+doc_dir="$pkg_root/usr/share/doc/codex-shake"
+notice="$payload_dir/codex-resources/NOTICE"
+cat > "$doc_dir/copyright" <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: codex-shake
 Source: https://github.com/epsalmond/codex
+EOF
+if [[ -f "$notice" ]]; then
+  install -m 0644 "$notice" "$doc_dir/NOTICE"
+  cat >> "$doc_dir/copyright" <<'EOF'
+Comment: The CLI contains separately licensed word completion data. Its
+ attributions and license terms are in /usr/share/doc/codex-shake/NOTICE.
+EOF
+fi
+cat >> "$doc_dir/copyright" <<'EOF'
 
 Files: *
 Copyright: OpenAI and codex-shake (epsalmond/codex) contributors
