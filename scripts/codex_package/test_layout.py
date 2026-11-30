@@ -50,9 +50,13 @@ class PackageLayoutTest(unittest.TestCase):
                 )
                 build_package_dir(package, "1.2.3", variant, spec, inputs)
                 validate_package_dir(package, variant, spec)
+                notice_path = "codex-resources/NOTICE"
+                if sys.platform != "win32":
+                    self.assertEqual(
+                        (package / notice_path).stat().st_mode & 0o777, 0o644
+                    )
                 archive = root / f"package{suffix}"
                 write_archive(package, archive, force=False)
-                notice_path = "codex-resources/NOTICE"
                 if spec.is_windows:
                     with zipfile.ZipFile(archive) as zf:
                         notice = zf.read(notice_path).decode("utf-8")

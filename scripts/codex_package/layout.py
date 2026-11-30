@@ -111,6 +111,7 @@ def write_package_notice(destination: Path) -> None:
             raise RuntimeError(f"Missing vocabulary notice: {filename}")
         notices.append(header)
     destination.write_text("\n\n".join(notices) + "\n", encoding="utf-8")
+    destination.chmod(0o644)
 
 
 def validate_package_dir(
