@@ -8,17 +8,26 @@ For a full configuration reference, see [this documentation](https://developers.
 
 ## Composer word completion
 
-The interactive terminal composer suggests the rest of a word while you type.
-It starts with a built-in English vocabulary and uses nearby words in the draft
-to rank matches. Finishing an uncommon word by hand lets the composer suggest
-its spelling the next time you type its prefix. It keeps up to 512 such words in
-your Codex home in `word_completion_history.json`, with their original casing.
-With `history.persistence = "none"` or in an ephemeral session, newly learned
-words stay in memory. Word completion is enabled by default and runs locally
-without model requests.
+Word completion is on by default in the interactive terminal composer. It runs
+locally, using a built-in English vocabulary and words in your draft. For
+example, typing `We should sched` can show `ule` in dim text at the cursor.
+The suggestion becomes part of your draft when you accept it. The composer
+hides suggestions in recognized code and file paths and while a completion
+menu is open.
 
-Use Right to accept a visible suggestion. When Codex is idle, Tab can also
-accept it. During a task, Tab queues the text you typed.
+With the default shortcuts, Right Arrow accepts a visible suggestion without
+adding a space. While Codex is idle, Tab also accepts it and adds a space at the
+end of the draft. While a task is running, use Right Arrow to accept a suggestion.
+Tab keeps its usual role of queuing the draft.
+
+Type an uncommon word yourself and finish it with a space, a newline, or by
+submitting the draft. For example, after typing `Lasse` and a space, try `Ask Las`
+to see the learned spelling. The completion history records individual words
+you finish typing yourself. Pasted words and accepted suggestions are excluded.
+By default, it saves up to 512 recent words with their original casing in
+`word_completion_history.json` in your Codex home. Later terminal sessions using
+that same Codex home can reuse them. With `history.persistence = "none"` or in
+an ephemeral session, the personal vocabulary stays in memory for that launch.
 
 To turn word completion off, add this to `config.toml`:
 
