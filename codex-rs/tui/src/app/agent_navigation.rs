@@ -25,6 +25,7 @@ use crate::multi_agents::SubAgentActivityDisplay;
 use crate::multi_agents::format_agent_picker_item_name;
 use crate::multi_agents::next_agent_shortcut;
 use crate::multi_agents::previous_agent_shortcut;
+use codex_app_server_protocol::ServerNotification;
 use codex_protocol::ThreadId;
 use ratatui::text::Span;
 use std::collections::HashMap;
@@ -75,6 +76,8 @@ pub(crate) struct AgentNavigationState {
     pub(super) pending_approvals: HashSet<ThreadId>,
     /// Coalesces root refreshes while rejecting replies from a previous session.
     pub(super) picker_refresh: Option<AgentPickerRefreshState>,
+    /// Ancestry discovery is queued or needed for a child observed while parked.
+    pub(super) needs_discovery: bool,
 }
 
 /// Direction of keyboard traversal through the first-seen order.
@@ -90,6 +93,16 @@ pub(crate) enum AgentNavigationDirection {
 pub(super) enum AgentPickerThreadVisibility {
     Visible,
     Hidden,
+}
+
+impl AgentPickerThreadVisibility {
+    pub(super) fn for_notification(notification: &ServerNotification) -> Option<Self> {
+        match notification {
+            ServerNotification::ThreadArchived(_) => Some(Self::Hidden),
+            ServerNotification::ThreadUnarchived(_) => Some(Self::Visible),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -110,6 +123,7 @@ impl AgentNavigationState {
             return None;
         }
         let request_id = Uuid::new_v4();
+        self.needs_discovery = false;
         self.picker_refresh = Some(AgentPickerRefreshState {
             root: thread_id,
             request_id,
@@ -548,6 +562,7 @@ impl AgentNavigationState {
         self.unload_checks.clear();
         self.pending_approvals.clear();
         self.picker_refresh = None;
+        self.needs_discovery = false;
     }
 
     /// Removes a tracked thread entirely from picker metadata and traversal order.
@@ -622,6 +637,7 @@ impl AgentNavigationState {
         match visibility {
             AgentPickerThreadVisibility::Visible => self.picker_excluded_threads.remove(&thread_id),
             AgentPickerThreadVisibility::Hidden => {
+                self.mark_stopped(thread_id);
                 track_hidden && self.picker_excluded_threads.insert(thread_id)
             }
         };

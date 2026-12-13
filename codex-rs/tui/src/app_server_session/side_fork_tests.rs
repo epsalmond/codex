@@ -69,13 +69,14 @@ async fn side_fork_overrides_disable_agents_and_survive_pagination_retry() -> Re
                 ])
                 .build()
                 .await?;
-            let launch_overrides = config_request_overrides_from_config(&config, mode);
+            let launch_overrides = LaunchOverrides::for_session(&config, mode).into_request();
             let mut session = AppServerSession::new(
                 crate::backend_id::BackendId::new(),
                 crate::connect_remote_app_server(endpoint).await?,
                 mode,
             );
-            let local_settings = LocalSettings::from(&config);
+            let local_settings =
+                LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
             let thread_id = ThreadId::new();
             let result = match presentation {
                 ForkPresentation::SideConversation(storage) => {
@@ -130,7 +131,7 @@ async fn side_fork_overrides_disable_agents_and_survive_pagination_retry() -> Re
                 assert_eq!(requests[1], fallback);
             }
             assert_eq!(
-                config_request_overrides_from_config(&config, mode),
+                LaunchOverrides::for_session(&config, mode).into_request(),
                 launch_overrides
             );
         }

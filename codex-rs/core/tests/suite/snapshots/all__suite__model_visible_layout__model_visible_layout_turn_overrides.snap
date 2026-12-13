@@ -13,18 +13,22 @@ Scenario: Second turn changes cwd and approval policy while keeping model consta
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     first turn
 -- request 2 (turn; Second Request (Turn Overrides)) --
-04:message/assistant:
+06:message/assistant:
     turn one complete
-05:message/developer:
+07:message/developer:
     <PERMISSIONS_INSTRUCTIONS>
-06:message/user:
+08:message/user:
     <ENVIRONMENT_CONTEXT>
-07:message/user:
+09:message/user:
     second turn with context updates

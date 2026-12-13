@@ -15,20 +15,20 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (9; hash=58d178a1bd09ac83):
-    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=6836684674883151
+  tools (9; hash=d1550b3f95711c80):
+    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=0d38657e5736d8d2
     - function/write_stdin: Writes characters to an existing unified exec session owned by this agent and returns recent outp...; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=bb589a88bd0ab0fa
-    - function/request_user_input: Request user input for one to three short questions and wait for the response. This tool is only ...; args=[questions]; hash=64a729b25c424fc6
-    - function/request_permissions: Request additional filesystem or network permissions from the user and wait for the client to gra...; args=[environment_id, permissions, reason]; hash=2ed084e2fc688abd
     - custom/apply_patch: The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the pat...; hash=dea9f12b0111a4ba
     - function/view_image: View a local image file from the filesystem when visual inspection is needed. Use this for images...; args=[path]; hash=1908de9c0be7118a
-    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=630765df4da76392
+    - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
+    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
       - function/followup_task
       - function/interrupt_agent
       - function/list_agents
       - function/send_message
       - function/spawn_agent
     - function/close_agents: Close agents you spawned, and their descendants, once you no longer need them. Closing is permane...; args=[targets]; hash=e5bc72874d41d04b
+    - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
     - web_search; hash=f103e327c6870a46
 -- request 1 (request) --
 00:message/developer:
@@ -49,26 +49,31 @@ Settings:
     - Before performing file edits of any kind, you provide updates explaining what edits you are making.
     - Tone of your updates must match your personality.
 
-01:message/developer:
-    <permissions instructions>
-    Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The san... permits reading files. Network access is restricted. [hash=be7da4425f89053c]
-    # Escalation Requests
+01:message/developer[2]:
+    [01] <permissions instructions>
+        Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The san... permits reading files. Network access is restricted. [hash=be7da4425f89053c]
+        # Escalation Requests
 
-    Commands are run outside the sandbox if they are approved by the user, or match an existing rule that al...hell control operators, including but not limited to: [hash=d24ebf5fa4e4b9bb]
+        Commands are run outside the sandbox if they are approved by the user, or match an existing rule that al...hell control operators, including but not limited to: [hash=d24ebf5fa4e4b9bb]
 
-    - Pipes: |
-    - Logical operators: &&, ||
-    <OMITTED 49 LINES; ~825 TOKENS; hash=b34b831026c6991f>
-    - ["gh", "pr", "check"]
-    - ["cargo", "test"]
+        - Pipes: |
+        - Logical operators: &&, ||
+        <OMITTED 49 LINES; ~825 TOKENS; hash=b34b831026c6991f>
+        - ["gh", "pr", "check"]
+        - ["cargo", "test"]
 
 
-    # request_permissions Tool
+        # request_permissions Tool
 
-    The built-in `request_permissions` tool is available in this session. Invoke it when you need to request... only the specific permissions required for the task. [hash=a29255aad0722385]
-    </permissions instructions>
+        The built-in `request_permissions` tool is available in this session. Invoke it when you need to request... only the specific permissions required for the task. [hash=a29255aad0722385]
+        </permissions instructions>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        - permissions: Request additional filesystem or network permissions.
+        </tools>
 02:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
     At the start of your turn, you are the active agent.
     You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
@@ -84,7 +89,7 @@ Settings:
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no...ve `fork_turns` unset or `"none"`.</multi_agent_role> [hash=7634be108ccad4c6]
 03:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 04:message/user:

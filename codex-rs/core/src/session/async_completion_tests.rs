@@ -741,7 +741,7 @@ async fn native_watcher_closes_terminal_events_before_child_acceptance(
     use crate::agent::control::AssignmentPhase;
     use crate::agent::control::TurnEndDisposition;
     use crate::unified_exec::UnifiedExecContext;
-    use crate::unified_exec::async_watcher::spawn_exit_watcher;
+    use crate::unified_exec::async_watcher::exit_watcher;
     use crate::unified_exec::async_watcher::start_streaming_output;
     use crate::unified_exec::async_watcher::tests::StreamingOutputHarness;
     use crate::unified_exec::async_watcher::tests::streaming_output_harness_with_context;
@@ -834,7 +834,7 @@ async fn native_watcher_closes_terminal_events_before_child_acceptance(
         start_streaming_output(&process, &context);
         #[allow(deprecated)]
         let cwd = turn.cwd.clone().into();
-        spawn_exit_watcher(
+        tokio::spawn(exit_watcher(
             Arc::clone(&process),
             &context,
             vec!["native-event-held".to_owned()],
@@ -844,10 +844,11 @@ async fn native_watcher_closes_terminal_events_before_child_acceptance(
             output_buffer,
             Instant::now(),
             None,
+            /*publication*/ None,
             None,
             Some(publisher),
             Some(work),
-        );
+        ));
         stdout_tx.send(b"terminal tail".to_vec())?;
         drop(stdout_tx);
         exit_tx.send(exit_code).expect("send native exit");

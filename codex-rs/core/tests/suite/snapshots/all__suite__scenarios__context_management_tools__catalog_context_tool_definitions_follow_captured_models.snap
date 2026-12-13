@@ -15,14 +15,21 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (9; hash=eefa420158cfe342):
-    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction.; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, tty, workdir, yield_time_ms]; hash=24f4b6739dd5d940
-    - function/write_stdin: Writes characters to an existing unified exec session and returns recent output.; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=7fb62d8a3e2df4e2
-    - function/request_user_input: Request user input for one to three short questions and wait for the response. This tool is only ...; args=[questions]; hash=64a729b25c424fc6
+  tools (11; hash=14f5fdf4d587276b):
+    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=0d38657e5736d8d2
+    - function/write_stdin: Writes characters to an existing unified exec session owned by this agent and returns recent outp...; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=bb589a88bd0ab0fa
     - function/new_context: Catalog context guidance.; args=[]; hash=8d300f346fb11d84
     - function/get_context_remaining: Catalog context guidance.; args=[]; hash=802b1cf4a796b439
     - custom/apply_patch: The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the pat...; hash=dea9f12b0111a4ba
     - function/view_image: View a local image file from the filesystem when visual inspection is needed. Use this for images...; args=[path]; hash=1908de9c0be7118a
+    - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
+    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+      - function/followup_task
+      - function/interrupt_agent
+      - function/list_agents
+      - function/send_message
+      - function/spawn_agent
+    - function/close_agents: Close agents you spawned, and their descendants, once you no longer need them. Closing is permane...; args=[targets]; hash=e5bc72874d41d04b
     - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
     - web_search; hash=f103e327c6870a46
 -- request 1 (turn) --
@@ -32,7 +39,7 @@ Settings:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer[3]:
     [01] <context_window>
@@ -42,15 +49,19 @@ Settings:
         Current context window id: <UUID 1>
 
     [03] </context_window>
-03:message/user:
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-04:message/user:
+06:message/user:
     Begin work.
 
 ## Window 2 (after request 1)
 Settings: relative to window 1
   model: "context-tools-updated"
-  tools (9; hash=1665ab0675121e2c):
+  tools (11; hash=3f5686c88534f8e5):
     ~ function/new_context; args=[]; hash=b9263827b0adbb78
     ~ function/get_context_remaining; args=[]; hash=3e96d66806c56bdd
 -- request 2 (turn) --
@@ -60,7 +71,7 @@ Settings: relative to window 1
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer[3]:
     [01] <context_window>
@@ -70,11 +81,15 @@ Settings: relative to window 1
         Current context window id: <UUID 1>
 
     [03] </context_window>
-03:message/user:
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-04:message/user:
-    Begin work.
-05:message/developer:
-    <MODEL_SWITCH>
 06:message/user:
+    Begin work.
+07:message/developer:
+    <MODEL_SWITCH>
+08:message/user:
     Continue with updated tools.

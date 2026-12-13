@@ -33,7 +33,7 @@ impl Session {
         if !is_v2_child {
             // Preserve the earlier interruption restoration for other session sources.
             let last_status = items.iter().rev().find_map(|item| match item {
-                RolloutItem::EventMsg(event) => agent_status_from_event(event),
+                RolloutItem::EventMsg { event, .. } => agent_status_from_event(event),
                 _ => None,
             });
             if matches!(last_status, Some(AgentStatus::Interrupted)) {
@@ -124,7 +124,7 @@ impl Session {
 
 fn last_history_status(items: &[RolloutItem]) -> Option<AgentStatus> {
     items.iter().rev().find_map(|item| match item {
-        RolloutItem::EventMsg(event) => resumed_status_from_event(event),
+        RolloutItem::EventMsg { event, .. } => resumed_status_from_event(event),
         _ => None,
     })
 }
@@ -181,6 +181,9 @@ mod tests {
     }
 
     impl store::ThreadStore for StatusStore {
+        fn model_ids(&self) -> store::ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+            self.inner.model_ids()
+        }
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -273,6 +276,9 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 duration_ms: None,
+                client_turn_id: None,
+                cursor: None,
+                metadata_position: None,
             },
             terminal,
         });
@@ -289,6 +295,7 @@ mod tests {
             completed_at: None,
             duration_ms: None,
             time_to_first_token_ms: None,
+            client_turn_id: None,
         }))
     }
 
@@ -372,6 +379,7 @@ mod tests {
                             started_at: None,
                             completed_at: None,
                             duration_ms: None,
+                            client_turn_id: None,
                         })),
                     ])
                     .await;
@@ -448,6 +456,7 @@ mod tests {
             completed_at: None,
             duration_ms: None,
             time_to_first_token_ms: None,
+            client_turn_id: None,
         };
         session
             .restore_resumed_agent_status(&[RolloutItem::EventMsg(EventMsg::TurnComplete(

@@ -12,22 +12,26 @@ Scenario: Named context changes are appended before the user; unchanged values a
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/developer:
     <application>Keep the answer brief.</application>
-03:message/user:
+05:message/user:
     <external_selection>The launch is on Monday.</external_selection>
-04:message/user:
+06:message/user:
     Summarize the selected document.
 -- request 2 (turn) --
-05:message/user:
+07:message/user:
     The same document is now open in the editor.
 -- request 3 (turn) --
-06:message/user:
+08:message/user:
     Check the date again.
 -- request 4 (turn) --
-07:message/user:
+09:message/user:
     <external_selection>The launch is on Tuesday.</external_selection>
-08:message/user:
+10:message/user:
     Summarize the updated document.

@@ -154,7 +154,6 @@ async fn stale_failure_finalizer_does_not_pause_newer_generation() {
         turn_id: context.sub_id.clone(),
         last_agent_message: None,
         error: Some(ErrorEvent {
-            rejected_audio_file_ids: Vec::new(),
             message: "old failure".to_owned(),
             codex_error_info: None,
             misalignment: None,
@@ -164,6 +163,7 @@ async fn stale_failure_finalizer_does_not_pause_newer_generation() {
         duration_ms: None,
         time_to_first_token_ms: None,
         root_turn_id: None,
+        client_turn_id: None,
     });
     session.classify_wake_turn_end(&context, &event).await;
     assert!(session.input_queue.wakeups_paused());
@@ -185,9 +185,10 @@ async fn stale_failure_finalizer_does_not_pause_newer_generation() {
 async fn stale_followup_report_does_not_record_recovery() {
     let session = paused_wake_session().await;
     let generation = session.input_queue.wakeup_generation();
+    // Coordinator reports travel from a child to its ancestor.
     let mut communication = InterAgentCommunication::new(
-        AgentPath::root(),
         AgentPath::try_from("/root/worker").expect("worker path"),
+        AgentPath::root(),
         Vec::new(),
         "stale followup".to_string(),
         true,

@@ -13,6 +13,7 @@ RESIDENCY = (
 CONTROL = "agent::control::tests::"
 WAKE = CONTROL + "multi_agent_v2_completion_marks_only_root_parent_wake::"
 THREAD = "thread_manager::tests::"
+TRUNCATION = "thread_rollout_truncation::tests::"
 TUI = "app::owned_transcript::tests::"
 
 # Issue #238 cases remain 8 residency + 8 core + 2 TUI; readiness is separate.
@@ -37,7 +38,8 @@ SELECTIONS = {
             WAKE + "root_parent_with_wake_mode_child",
             WAKE + "non_root_parent",
             WAKE + "root_parent_with_polling_child",
-            THREAD + "ignores_session_prefix_messages_when_truncating",
+            TRUNCATION
+            + "ignores_session_prefix_messages_when_truncating_rollout_from_start",
             THREAD
             + "spawn_internal_session_preserves_parent_lineage_without_forking_history",
             THREAD

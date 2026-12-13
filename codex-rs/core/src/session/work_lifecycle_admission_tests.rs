@@ -334,6 +334,7 @@ async fn terminal_root_turn_stays_busy_until_output_is_forwarded() {
                 duration_ms: None,
                 time_to_first_token_ms: None,
                 root_turn_id: None,
+                client_turn_id: None,
             }),
         )
         .await;

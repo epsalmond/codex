@@ -44,6 +44,7 @@ impl LocalAgentControl {
         agent_polling: AgentPolling,
         notification_source: Option<&SessionSource>,
         parent_turn_id: Option<&str>,
+        thread_id: ThreadId,
     ) -> CodexResult<Option<WakeAssignmentReservation>> {
         if multi_agent_version != MultiAgentVersion::V2
             || agent_polling == AgentPolling::Enabled
@@ -71,7 +72,7 @@ impl LocalAgentControl {
                     "wake-mode delegation parent assignment is no longer active".to_string(),
                 )
             })?;
-        let thread_id = self.runtime.generate_thread_id();
+        // The child ID is generated before residency reservation; the assignment reuses it.
         let reservation = self
             .runtime
             .wake_coordinator

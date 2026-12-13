@@ -288,7 +288,7 @@ fn scan_turn_terminal_event(
                 break;
             }
             let event = match line.item {
-                RolloutItem::EventMsg(event) => event,
+                RolloutItem::EventMsg { event, .. } => event,
                 RolloutItem::SessionMeta(_) => break,
                 _ => continue,
             };

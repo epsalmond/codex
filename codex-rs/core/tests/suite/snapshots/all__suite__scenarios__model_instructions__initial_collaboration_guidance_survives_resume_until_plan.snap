@@ -1,0 +1,51 @@
+---
+source: core/tests/suite/scenarios_model_instructions.rs
+expression: "context_snapshot::format_request_history_snapshot(\"A catalog supplies initial guidance. After a restart, the client selects Default, enters Plan, and returns to Default.\",\n&mock.requests(), &ContextSnapshotOptions::default(),)"
+---
+Scenario: A catalog supplies initial guidance. After a restart, the client selects Default, enters Plan, and returns to Default.
+
+## Window 1
+-- request 1 (turn) --
+00:message/developer:
+    Help with the migration.
+01:message/developer[2]:
+    [01] <collaboration_mode>Work directly on the user's request.</collaboration_mode>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
+02:message/developer:
+    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+
+    At the start of your turn, you are the active agent.
+    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
+    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
+    Child agents can also spawn their own sub-agents.
+    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
+
+    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
+
+    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
+
+    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
+
+    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no...ve `fork_turns` unset or `"none"`.</multi_agent_role> [hash=7634be108ccad4c6]
+03:message/developer:
+    <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
+04:message/user:
+    Inspect the migration.
+-- request 2 (turn) --
+05:message/user:
+    Check the rollback path too.
+-- request 3 (turn) --
+06:message/developer:
+    <collaboration_mode>Prepare a plan before editing.</collaboration_mode>
+07:message/user:
+    Plan the migration.
+-- request 4 (turn) --
+08:message/developer:
+    <collaboration_mode>Resume implementation.</collaboration_mode>
+09:message/user:
+    Implement the plan.

@@ -104,8 +104,8 @@ async fn late_process_tree_listing_does_not_cover_other_views_or_hide_failures()
     assert!(app.chat_widget.active_view_id().is_none());
 
     // The user opened another view while the listing was in flight.
-    app.chat_widget
-        .show_selection_view(app.agent_picker_selection_view_params(/*selected*/ None));
+    let params = app.agent_picker_selection_view_params(/*selected*/ None);
+    app.chat_widget.show_selection_view(params);
     app.show_process_tree(root, entries(), Vec::new());
     assert_eq!(app.chat_widget.active_view_id(), Some(AGENT_PICKER_VIEW_ID));
 }

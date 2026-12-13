@@ -1,7 +1,4 @@
-//! Shared argument parsing and dispatch for the v2 agent messaging tools.
-//!
-//! `send_message` and `followup_task` share the same submission path and differ only in whether the
-//! resulting `InterAgentCommunication` should wake the target immediately.
+//! Shared argument parsing and dispatch for native V2 and V3 agent messages.
 
 use super::analytics::ToolCallAnalytics;
 use super::*;
@@ -69,9 +66,14 @@ pub(super) async fn handle_message_string_tool(
             input: AgentInput::Message {
                 message: agent_message_from_tool(message, &source),
                 mode,
+                source_tool_call_id: session
+                    .services
+                    .rollout_thread_trace
+                    .is_enabled()
+                    .then(|| call_id.clone()),
             },
             start_options: TurnStartOptions {
-                parent_turn_id: (mode == MessageDeliveryMode::TriggerTurn)
+                parent_turn_id: (mode != MessageDeliveryMode::QueueOnly)
                     .then(|| turn.sub_id.clone()),
                 root_turn_id: turn.turn_metadata_state.root_turn_id(),
                 turn_trigger: turn.turn_metadata_state.current_turn_trigger(),
@@ -91,7 +93,9 @@ pub(super) async fn handle_message_string_tool(
             .unwrap_or_else(AgentPath::root)
             .is_ancestor_of(&receiver_agent_path);
     let acceptance = match mode {
-        MessageDeliveryMode::QueueOnly if receiver_agent_path.is_root() => {
+        MessageDeliveryMode::QueueOnly | MessageDeliveryMode::WakeWorker
+            if receiver_agent_path.is_root() =>
+        {
             "Message accepted into the root agent's queue. This acceptance does not confirm a new turn started; the root reads queued mail while active or on its next turn."
         }
         MessageDeliveryMode::QueueOnly if !sender_can_wake => {
@@ -99,6 +103,9 @@ pub(super) async fn handle_message_string_tool(
         }
         MessageDeliveryMode::QueueOnly => {
             "Message accepted into the agent's queue. This acceptance does not confirm a new turn started; use followup_task to request work from an idle agent."
+        }
+        MessageDeliveryMode::WakeWorker => {
+            "Message accepted; an idle worker starts a new turn in its existing conversation. This acceptance does not confirm startup or completion."
         }
         MessageDeliveryMode::TriggerTurn => {
             "Follow-up accepted for turn processing; this does not confirm startup or completion."
@@ -110,7 +117,7 @@ pub(super) async fn handle_message_string_tool(
         SubAgentActivityItem {
             model: None,
             reasoning_effort: None,
-            id: call_id,
+            id: call_id.into(),
             agent_thread_id: receiver_thread_id,
             agent_path: receiver_agent_path,
             kind: SubAgentActivityKind::Interacted,

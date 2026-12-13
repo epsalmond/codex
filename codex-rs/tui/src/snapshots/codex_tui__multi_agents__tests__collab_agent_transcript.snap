@@ -15,4 +15,15 @@ expression: snapshot
     Bob [worker]: Error - tool timeout
     Sage [reviewer]: Waiting for delegated work
 
+• Finished waiting with an error
+  └ Robie [explorer]: Completed - 39916800
+
 • Closed Robie [explorer]
+
+• Waiting
+
+• Waited
+
+• Failed to wait
+
+• Interrupted

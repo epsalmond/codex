@@ -14,20 +14,24 @@ Scenario: The admitted turn receives input retained after denial and interruptio
     Steered while pending.
 03:message/user:
     Interrupted before admission.
-04:message/user:
+04:message/developer:
     <turn_aborted>
-    The user interrupted the previous turn on purpose. Any running unified exec processes may still be runni...mands were aborted, they may have partially executed. [hash=8a46c957943b77f4]
+    The previous turn was interrupted on purpose. Any running unified exec processes may still be running in...mands were aborted, they may have partially executed. [hash=cee256d92b55ad65]
     </turn_aborted>
 05:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-06:message/user:
+06:message/developer:
+    <MULTI_AGENT_ROLE>
+07:message/developer:
+    <MULTI_AGENT_MODE>
+08:message/user:
     <ENVIRONMENT_CONTEXT>
-07:message/user:
+09:message/user:
     Continue the work.
 -- request 2 (turn) --
-08:function_call/hold_turn:{}
-09:function_call_output:
+10:function_call/hold_turn:{}
+11:function_call_output:

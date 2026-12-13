@@ -12,11 +12,15 @@ Scenario: True mid-turn continuation compaction after tool output: compact reque
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     function call limit push
 
 ## Window 2 (after request 1: settings changed (parallel_tool_calls, tools))
@@ -27,18 +31,22 @@ Scenario: True mid-turn continuation compaction after tool output: compact reque
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     function call limit push
-04:function_call/test_tool:{}
-05:function_call_output:unsupported call: test_tool
-06:message/user:
+06:function_call/test_tool:{}
+07:function_call_output:unsupported call: test_tool
+08:message/user:
     <SUMMARIZATION_PROMPT>
 
-## Window 3 (after request 2: input diverged at item 04, settings changed (parallel_tool_calls, tools))
+## Window 3 (after request 2: input diverged at item 06, settings changed (parallel_tool_calls, tools))
 -- request 3 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>
@@ -46,12 +54,16 @@ Scenario: True mid-turn continuation compaction after tool output: compact reque
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    function call limit push
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    function call limit push
+06:message/user:
     <COMPACTION_SUMMARY>
     AUTO_SUMMARY

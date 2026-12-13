@@ -20,11 +20,12 @@ use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::ToolCallRuntime;
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
+use codex_code_mode::CodeModeToolResult;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
-use serde_json::Value as JsonValue;
+use codex_tool_call_id::ToolCallId;
 use std::sync::Arc;
 use std::sync::Weak;
 use tokio_util::sync::CancellationToken;
@@ -250,9 +251,10 @@ impl CoreTurnHost {
         invocation: CodeModeNestedToolCall,
         step_context: Arc<StepContext>,
         tracker: SharedTurnDiffTracker,
-        call_id: String,
+        call_id: ToolCallId,
         cancellation_token: CancellationToken,
-    ) -> impl std::future::Future<Output = Result<JsonValue, String>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<CodeModeToolResult, String>> + Send + 'static
+    {
         let submitted = self
             .session
             .upgrade()

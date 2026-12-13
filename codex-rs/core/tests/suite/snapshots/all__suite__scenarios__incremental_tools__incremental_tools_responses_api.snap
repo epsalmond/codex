@@ -15,45 +15,34 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (10; hash=64c902c0aa2a8c80):
-    - custom/exec: Run JavaScript code to orchestrate/compose tool calls - Evaluates the provided JavaScript code in...; hash=21285b6805cc0ef9
-    - function/wait: Waits on a yielded `exec` cell and returns new output or completion. - Use `wait` only after `exe...; args=[cell_id, max_tokens, terminate, yield_time_ms]; hash=6692d8f6c55be489
-    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=e8831f6dce5392db
+  tools (11; hash=853e5fc34da6443f):
+    - custom/exec: Run JavaScript code to orchestrate/compose tool calls - Evaluates the provided JavaScript code in...; hash=13979667583881a9
+    - function/exec_terminate: Stops a running `exec` cell and returns its output so far. A running cell's final result is deliv...; args=[cell_id]; hash=4ded6e8fceba1e98
+    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=9c95b4f0d13df4b5
     - function/write_stdin: Writes characters to an existing unified exec session owned by this agent and returns recent outp...; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=4bc49ce20df33a05
-    - function/request_user_input: Request user input for one to three short questions and wait for the response. This tool is only ...; args=[questions]; hash=64a729b25c424fc6
     - custom/apply_patch: The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the pat...; hash=11c5b5ed4fb972e8
     - function/view_image: View a local image file from the filesystem when visual inspection is needed. Use this for images...; args=[path]; hash=0e7abbd0a5b17fb9
-    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=630765df4da76392
+    - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
+    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
       - function/followup_task
       - function/interrupt_agent
       - function/list_agents
       - function/send_message
       - function/spawn_agent
     - function/close_agents: Close agents you spawned, and their descendants, once you no longer need them. Closing is permane...; args=[targets]; hash=e5bc72874d41d04b
+    - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
     - web_search; hash=e214d4db1bc49e89
 -- request 1 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
+01:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
-
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    Child agents can also spawn their own sub-agents.
-    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
-
-    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
-
-    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
-
-    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
-
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
 04:message/user:
@@ -67,31 +56,19 @@ Settings:
 ## Window 2 (after request 2)
 Settings: relative to window 1
   model: "updated-tools-model"
-  tools (10; hash=1f303771a2929772):
-    ~ custom/exec: Updated execution instructions.  Some deferred nested tools may be omitted from this description....; hash=7af6961848c10849
+  tools (11; hash=a9d488cca70a4861):
+    ~ custom/exec: Updated execution instructions.  When `exec` returns `Script running with cell ID ...`, the scrip...; hash=bb58cb48fc181b39
 -- request 3 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
+01:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
-
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    Child agents can also spawn their own sub-agents.
-    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
-
-    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
-
-    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
-
-    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
-
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
 04:message/user:

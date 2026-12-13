@@ -13,16 +13,21 @@ Scenario: Code Mode forwards MCP text and image blocks to the model in their ori
     [02] <tools>
         Deferred tool namespaces:
         - mcp__rmcp: Use these tools to exercise the rmcp test server.
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Show the caption and image from the MCP image tool.
 -- request 2 (turn) --
-04:custom_tool_call/exec:const result = await tools.mcp__rmcp__image_scenario({scenario: "text_then_image", caption: "sample"});
+06:custom_tool_call/exec:const result = await tools.mcp__rmcp__image_scenario({scenario: "text_then_image", caption: "sample"});
     content(result.content);
-05:custom_tool_call_output:Script completed
+07:custom_tool_call_output:Script completed
+    work_kind=cell
     Wall time <DURATION> seconds
     Output:
      | sample | <input_image>

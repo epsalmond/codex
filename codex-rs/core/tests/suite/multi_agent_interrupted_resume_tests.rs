@@ -174,7 +174,10 @@ async fn cold_resume_reports_interrupted_without_starting_queued_child(
         .await?;
     assert!(!history.items.iter().any(|item| matches!(
         item,
-        RolloutItem::EventMsg(EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_))
+        RolloutItem::EventMsg {
+            event: EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_),
+            ..
+        }
     )));
 
     if matches!(resume_case, ResumeCase::CompactedFollowup) {
@@ -212,12 +215,13 @@ async fn cold_resume_reports_interrupted_without_starting_queued_child(
             .thread_store
             .load_latest_model_context(history_params)
             .await?;
-        assert!(
-            !suffix
-                .items
-                .iter()
-                .any(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(_))))
-        );
+        assert!(!suffix.items.iter().any(|item| matches!(
+            item,
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnStarted(_),
+                ..
+            }
+        )));
     }
 
     let resumed = test_codex()
@@ -335,6 +339,11 @@ macro_rules! delegate_history_store {
 }
 
 impl ThreadStore for HistoryModeStore {
+    fn model_ids(
+        &self,
+    ) -> codex_thread_store::ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+        self.inner.model_ids()
+    }
     fn as_any(&self) -> &dyn Any {
         self.inner.as_any()
     }
@@ -542,9 +551,12 @@ async fn cold_resume_restores_terminal_child_without_starting_queued_mail(
                 .await?;
             assert!(!suffix.items.iter().any(|item| matches!(
                 item,
-                RolloutItem::EventMsg(
-                    EventMsg::TurnStarted(_) | EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)
-                )
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnStarted(_)
+                        | EventMsg::TurnComplete(_)
+                        | EventMsg::TurnAborted(_),
+                    ..
+                }
             )));
         }
     }

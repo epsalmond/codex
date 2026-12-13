@@ -16,13 +16,20 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=97553b6375920580):
-        - namespace/functions; hash=aca887ef399aebba
+00:additional_tools/developer (4; hash=381a6a52cd76ffd1):
+        - namespace/functions; hash=2fa952b0e84b878e
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
+          - function/close_agents
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
         - namespace/image_gen: Tools in the image_gen namespace.; hash=7f9a214246396279
           - function/imagegen
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
@@ -32,17 +39,21 @@ Settings:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-03:message/user:
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-04:message/user:
+06:message/user:
     Generate a two-frame GIF of a pixel alternating red and blue.
 -- request 2 (turn) --
-05:function_call/image_gen.imagegen:{"gif":{"frame_count":2,"frame_duration_ms":200},"prompt":"A pixel alternating between red and blue."}
-06:function_call_output:<input_image>
+07:function_call/image_gen.imagegen:{"gif":{"frame_count":2,"frame_duration_ms":200},"prompt":"A pixel alternating between red and blue."}
+08:function_call_output:<input_image>
 -- request 3 (turn) --
-07:message/assistant:
+09:message/assistant:
     Here is the two-frame GIF.
-08:message/user:
+10:message/user:
     How long does each frame last?

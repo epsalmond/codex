@@ -71,7 +71,7 @@ fn mcp_code_mode_result_omits_private_metadata() {
 
     assert_eq!(
         result,
-        serde_json::json!({
+        CodeModeToolResult::McpCallToolResult(serde_json::json!({
             "content": [{
                 "type": "text",
                 "text": "ignored",
@@ -81,7 +81,7 @@ fn mcp_code_mode_result_omits_private_metadata() {
                 "content": "done",
             },
             "isError": false,
-        })
+        }))
     );
     assert_eq!(output.meta, Some(serde_json::json!({ "source": "mcp" })));
 }
@@ -276,7 +276,7 @@ fn mcp_tool_output_code_mode_result_preserves_content_without_private_metadata(
 
     assert_eq!(
         result,
-        serde_json::json!({
+        CodeModeToolResult::McpCallToolResult(serde_json::json!({
             "content": [{
                 "type": "text",
                 "text": "ignored",
@@ -285,7 +285,7 @@ fn mcp_tool_output_code_mode_result_preserves_content_without_private_metadata(
                 "content": "large structured value ".repeat(1_000),
             },
             "isError": false,
-        })
+        }))
     );
     assert_eq!(
         output.result.meta,
@@ -594,7 +594,7 @@ fn unified_exec_work_kind_is_returned_in_yielded_header_and_code_mode_result() {
             arguments: "{}".into(),
         };
         assert_eq!(
-            output.code_mode_result(&payload)["work_kind"],
+            output.code_mode_result(&payload).into_json()["work_kind"],
             kind.as_str()
         );
     }

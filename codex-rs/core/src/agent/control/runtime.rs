@@ -521,7 +521,7 @@ impl LocalAgentRuntime {
         {
             let results = self
                 .mailboxes
-                .take(parent, crate::PendingAgentMessage::is_terminal_result);
+                .take(parent, crate::PendingAgentMessage::awaits_result_write);
             if results.is_empty() {
                 continue;
             }
@@ -749,8 +749,7 @@ impl LocalAgentRuntime {
                     // Startup may have published after the first lookup; its guard now ended.
                     stop_cancelled_descendant(&manager, thread_id).await;
                     let _ = manager.remove_thread(&thread_id).await;
-                    self.control(assignment.thread_id.into())
-                        .forget_v2_residency(thread_id);
+                    self.forget_v2_residency(thread_id);
                     self.registry.release_spawned_thread(thread_id);
                 }
             }))

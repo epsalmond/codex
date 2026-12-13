@@ -353,7 +353,7 @@ async fn close_idle(root: &CodexThread) -> serde_json::Value {
             turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "close-idle".to_string(),
+            call_id: "close-idle".into(),
             tool_name: codex_tools::ToolName::plain("close_agents"),
             source: ToolCallSource::Direct,
             payload: payload.clone(),
@@ -363,4 +363,5 @@ async fn close_idle(root: &CodexThread) -> serde_json::Value {
         .await
         .expect("close idle agents")
         .code_mode_result(&payload)
+        .into_json()
 }

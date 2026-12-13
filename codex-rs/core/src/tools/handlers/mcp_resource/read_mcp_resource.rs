@@ -38,10 +38,7 @@ impl ToolExecutor<ToolInvocation> for ReadMcpResourceHandler {
         true
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -92,7 +89,7 @@ impl ReadMcpResourceHandler {
             let meta = params.meta.get_or_insert_default();
             meta.insert(
                 "callId".to_owned(),
-                serde_json::Value::String(call_id.clone()),
+                serde_json::Value::String(call_id.to_string()),
             );
             if server_key.name() == CODEX_APPS_MCP_SERVER_NAME {
                 meta.insert(

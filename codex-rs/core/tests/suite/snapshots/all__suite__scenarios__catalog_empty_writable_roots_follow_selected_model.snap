@@ -1,0 +1,180 @@
+---
+source: core/tests/suite/scenarios.rs
+expression: "context_snapshot::format_context_snapshot(description, &entries,\n&ContextSnapshotOptions::default().include_request_settings(),)"
+---
+Scenario: Switching to empty root overrides appends permissions without the root sentence once, preserving automatic review, the ten-root filesystem profile, and earlier history.
+
+## Window 1
+Settings:
+  include: ["reasoning.encrypted_content"]
+  model: "catalog-writable-roots-a"
+  parallel_tool_calls: false
+  prompt_cache_key: "<PROMPT_CACHE_KEY 1>"
+  reasoning: {"context":"all_turns","summary":"auto"}
+  store: false
+  stream: true
+  stream_options: {"reasoning_summary_delivery":"sequential_cutoff"}
+  tool_choice: "auto"
+-- request 1 (request) --
+00:additional_tools/developer (3; hash=61fd431b63114c69):
+        - namespace/functions; hash=69d1027714e4628f
+          - function/exec_command
+          - function/write_stdin
+          - function/view_image
+          - function/list_agent_models
+          - function/close_agents
+        - namespace/message_user: Ask the user questions.; hash=153f54647537e468
+          - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+01:message/developer:
+    Help with the workspace.
+02:message/developer:
+    <permissions instructions>
+    Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `workspace-write`: T...ctories requires approval. Network access is enabled. [hash=4bea877c3f99797a]
+    # Escalation Requests
+
+    Commands are run outside the sandbox if they are approved by the user, or match an existing rule that al...hell control operators, including but not limited to: [hash=d24ebf5fa4e4b9bb]
+
+    - Pipes: |
+    - Logical operators: &&, ||
+    <OMITTED 48 LINES; ~819 TOKENS; hash=25364fc2ae19f565>
+    - ["npm", "run", "dev"]
+    - ["gh", "pr", "check"]
+    - ["cargo", "test"]
+
+
+    `approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for c...he risk and send a final message to ask for approval. [hash=c592d119d24cd2d6]
+    Model A roots: <BOUNDED_ROOT_LIST>.
+    </permissions instructions>
+03:message/developer:
+    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+
+    At the start of your turn, you are the active agent.
+    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
+    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
+    Child agents can also spawn their own sub-agents.
+    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
+
+    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
+
+    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
+
+    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
+
+    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no...ve `fork_turns` unset or `"none"`.</multi_agent_role> [hash=7634be108ccad4c6]
+04:message/developer:
+    <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
+05:message/user:
+    <environment_context>
+      <cwd><CWD></cwd>
+      <shell><HOST_SHELL></shell>
+      <current_date><CURRENT_DATE></current_date>
+      <timezone><HOST_TIMEZONE></timezone>
+      <filesystem><LARGE_PERMISSION_PATH_FIXTURE/></filesystem>
+    </environment_context>
+06:message/user:
+    Inspect the writable workspace.
+
+## Window 2 (after request 1)
+Settings: relative to window 1
+  model: "catalog-writable-roots-b"
+-- request 2 (request) --
+00:additional_tools/developer (3; hash=61fd431b63114c69):
+        - namespace/functions; hash=69d1027714e4628f
+          - function/exec_command
+          - function/write_stdin
+          - function/view_image
+          - function/list_agent_models
+          - function/close_agents
+        - namespace/message_user: Ask the user questions.; hash=153f54647537e468
+          - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+01:message/developer:
+    Help with the workspace.
+02:message/developer:
+    <permissions instructions>
+    Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `workspace-write`: T...ctories requires approval. Network access is enabled. [hash=4bea877c3f99797a]
+    # Escalation Requests
+
+    Commands are run outside the sandbox if they are approved by the user, or match an existing rule that al...hell control operators, including but not limited to: [hash=d24ebf5fa4e4b9bb]
+
+    - Pipes: |
+    - Logical operators: &&, ||
+    <OMITTED 48 LINES; ~819 TOKENS; hash=25364fc2ae19f565>
+    - ["npm", "run", "dev"]
+    - ["gh", "pr", "check"]
+    - ["cargo", "test"]
+
+
+    `approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for c...he risk and send a final message to ask for approval. [hash=c592d119d24cd2d6]
+    Model A roots: <BOUNDED_ROOT_LIST>.
+    </permissions instructions>
+03:message/developer:
+    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+
+    At the start of your turn, you are the active agent.
+    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
+    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
+    Child agents can also spawn their own sub-agents.
+    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
+
+    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
+
+    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
+
+    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
+
+    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no...ve `fork_turns` unset or `"none"`.</multi_agent_role> [hash=7634be108ccad4c6]
+04:message/developer:
+    <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
+05:message/user:
+    <environment_context>
+      <cwd><CWD></cwd>
+      <shell><HOST_SHELL></shell>
+      <current_date><CURRENT_DATE></current_date>
+      <timezone><HOST_TIMEZONE></timezone>
+      <filesystem><LARGE_PERMISSION_PATH_FIXTURE/></filesystem>
+    </environment_context>
+06:message/user:
+    Inspect the writable workspace.
+07:message/developer:
+    <model_instructions>
+    The current model is catalog-writable-roots-b.
+    </model_instructions>
+08:message/developer:
+    <permissions instructions>
+    Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `workspace-write`: T...ctories requires approval. Network access is enabled. [hash=4bea877c3f99797a]
+    # Escalation Requests
+
+    Commands are run outside the sandbox if they are approved by the user, or match an existing rule that al...hell control operators, including but not limited to: [hash=d24ebf5fa4e4b9bb]
+
+    - Pipes: |
+    - Logical operators: &&, ||
+    <OMITTED 47 LINES; ~812 TOKENS; hash=035ff6687b0303fa>
+    Good examples of prefixes:
+    - ["npm", "run", "dev"]
+    - ["gh", "pr", "check"]
+    - ["cargo", "test"]
+
+
+    `approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for c...he risk and send a final message to ask for approval. [hash=c592d119d24cd2d6]
+    </permissions instructions>
+09:message/user:
+    Continue with the selected model.
+-- request 3 (request) --
+10:message/user:
+    Continue without changing permissions.

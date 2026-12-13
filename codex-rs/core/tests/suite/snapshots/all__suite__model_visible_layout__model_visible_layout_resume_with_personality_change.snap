@@ -13,11 +13,15 @@ Scenario: First post-resume turn where resumed config model differs from rollout
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     seed resume history
 
 ## Window 2 (after request 1: settings changed (model))
@@ -29,19 +33,25 @@ Scenario: First post-resume turn where resumed config model differs from rollout
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     seed resume history
-04:message/assistant:
+06:message/assistant:
     recorded before resume
-05:message/developer:
+07:message/developer:
     <MODEL_SWITCH>
-06:message/developer:
+08:message/developer:
     <PERMISSIONS_INSTRUCTIONS>
-07:message/user:
+09:message/user:
     <ENVIRONMENT_CONTEXT>
-08:message/user:
+10:message/developer:
+    <model_catalog_change>The subagent model catalog changed. Earlier listings are stale. Call list_agent_mo... before selecting an override.</model_catalog_change> [hash=14160b27c0dd6da7]
+11:message/user:
     resume and change personality

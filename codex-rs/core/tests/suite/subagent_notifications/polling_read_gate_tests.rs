@@ -32,6 +32,11 @@ macro_rules! delegate_store_methods {
 }
 
 impl ThreadStore for GatedCompletionReadStore {
+    fn model_ids(
+        &self,
+    ) -> codex_thread_store::ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+        self.inner.model_ids()
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -12,16 +12,20 @@ Scenario: Pre-turn auto-compaction uses the prior context without the incoming u
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     USER_ONE
 -- request 2 (turn) --
-04:message/assistant:
+06:message/assistant:
     FIRST_REPLY
-05:message/user:
+07:message/user:
     USER_TWO
 
 ## Window 2 (after request 2: settings changed (parallel_tool_calls, tools))
@@ -32,19 +36,23 @@ Scenario: Pre-turn auto-compaction uses the prior context without the incoming u
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
-    USER_ONE
-04:message/assistant:
-    FIRST_REPLY
 05:message/user:
-    USER_TWO
+    USER_ONE
 06:message/assistant:
-    SECOND_REPLY
+    FIRST_REPLY
 07:message/user:
+    USER_TWO
+08:message/assistant:
+    SECOND_REPLY
+09:message/user:
     <SUMMARIZATION_PROMPT>
 
 ## Window 3 (after request 3: input diverged at item 01, settings changed (parallel_tool_calls, tools))
@@ -57,15 +65,19 @@ Scenario: Pre-turn auto-compaction uses the prior context without the incoming u
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
-04:message/user:
-    USER_TWO
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
 05:message/user:
+    <ENVIRONMENT_CONTEXT>
+06:message/user:
+    USER_TWO
+07:message/user:
     <COMPACTION_SUMMARY>
     PRE_TURN_SUMMARY
-06:message/user[2]:
+08:message/user[2]:
     [01] <input_image:detail,image_url>
     [02] USER_THREE

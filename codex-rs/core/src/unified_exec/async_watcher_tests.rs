@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::Buffer;
 use super::Emitter;
 use super::TRAILING_OUTPUT_GRACE;
-use super::spawn_exit_watcher;
+use super::exit_watcher;
 use super::start_streaming_output;
 use super::utf8_boundary;
 use crate::session::tests::make_session_and_context_with_rx;
@@ -111,7 +111,7 @@ async fn completed_output_preserves_bytes_before_subscription(
     start_streaming_output(&process, &context);
     #[allow(deprecated)]
     let cwd = context.step_context.turn.cwd.clone().into();
-    spawn_exit_watcher(
+    tokio::spawn(exit_watcher(
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
@@ -121,10 +121,11 @@ async fn completed_output_preserves_bytes_before_subscription(
         output_buffer,
         Instant::now(),
         /*network_denial_monitor*/ None,
+        /*publication*/ None,
         /*plugin_metrics_sidecar*/ None,
         /*completion_publisher*/ None,
         /*registration*/ None,
-    );
+    ));
     stdout_tx.send(late_output.to_vec())?;
     drop(stdout_tx);
     exit_tx.send(0).expect("send exit");
@@ -329,7 +330,7 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         mode: codex_protocol::openai_models::TruncationMode::Bytes,
         limit: 4,
     };
-    spawn_exit_watcher(
+    tokio::spawn(exit_watcher(
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
@@ -339,10 +340,11 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         output_buffer,
         Instant::now(),
         Some(network_denial_monitor),
+        /*publication*/ None,
         /*plugin_metrics_sidecar*/ None,
         /*completion_publisher*/ None,
         /*registration*/ None,
-    );
+    ));
 
     let exited_at = Instant::now();
     exit_tx.send(0).expect("send exit");
@@ -471,7 +473,7 @@ async fn native_watcher_retains_registration_through_terminal_output_and_end_eve
         start_streaming_output(&process, &context);
         #[allow(deprecated)]
         let cwd = context.step_context.turn.cwd.clone().into();
-        spawn_exit_watcher(
+        tokio::spawn(exit_watcher(
             Arc::clone(&process),
             &context,
             vec!["registered-process".into()],
@@ -481,10 +483,11 @@ async fn native_watcher_retains_registration_through_terminal_output_and_end_eve
             output_buffer,
             Instant::now(),
             Some(terminal_monitor),
+            /*publication*/ None,
             None,
             None,
             Some(registration),
-        );
+        ));
         stdout_tx.send(b"LAST-TERMINAL-OUTPUT".to_vec())?;
         drop(stdout_tx);
         exit_tx.send(0).expect("native exit");
@@ -522,7 +525,7 @@ async fn native_observers_do_not_pin_session_while_service_is_running() -> anyho
     start_streaming_output(&process, &context);
     #[allow(deprecated)]
     let cwd = context.step_context.turn.cwd.clone().into();
-    spawn_exit_watcher(
+    tokio::spawn(exit_watcher(
         Arc::clone(&process),
         &context,
         vec!["service".into()],
@@ -532,10 +535,11 @@ async fn native_observers_do_not_pin_session_while_service_is_running() -> anyho
         output_buffer,
         Instant::now(),
         None,
+        /*publication*/ None,
         None,
         None,
         None,
-    );
+    ));
     drop(context);
     assert!(session.upgrade().is_none());
     drop(stdout_tx);

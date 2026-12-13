@@ -226,7 +226,6 @@ impl SessionTask for HoldCommittedSpawn {
                 .send_event(
                     &context,
                     EventMsg::Error(ErrorEvent {
-                        rejected_audio_file_ids: Vec::new(),
                         message: "natural failure".to_owned(),
                         codex_error_info: None,
                         misalignment: None,
@@ -324,7 +323,7 @@ async fn failure_captures_grandchild_before_committed_spawn_cleanup_detaches_it(
         runtime.upgrade().unwrap(),
         child.session.thread_id,
         runtime.admit_start().expect("admit pending spawn"),
-        super::spawn_guard::SpawnOwner::Local,
+        super::spawn_guard::SpawnOwner::Local(None),
     );
     guard.operation = Some(operation);
     *held.pending.lock().await = Some(guard);
@@ -336,24 +335,28 @@ async fn failure_captures_grandchild_before_committed_spawn_cleanup_detaches_it(
     if matches!(source, FailureSource::Natural) {
         let cell_id = codex_code_mode::CellId::new("nested-spawn".to_owned());
         // Start through the handler so the live gate and registration belong to the delegate.
-        CodeModeExecuteHandler::new(create_code_mode_tool(String::new()), Vec::new())
-            .handle(ToolInvocation {
-                session: Arc::clone(&root.session),
-                turn: Arc::clone(&context),
-                step_context: StepContext::for_test(Arc::clone(&context)),
-                cancellation_token: CancellationToken::new(),
-                tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-                call_id: "cleanup-cell".to_owned(),
-                native_call: None,
-                tool_name: codex_tools::ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME),
-                source: ToolCallSource::Direct,
-                environments: Default::default(),
-                payload: ToolPayload::Custom {
-                    input: "text('hold committed spawn')".to_owned(),
-                },
-            })
-            .await
-            .expect("start cleanup cell");
+        CodeModeExecuteHandler::new(
+            create_code_mode_tool(String::new()),
+            Vec::new(),
+            codex_code_mode::ToolCatalogFormat::Legacy,
+        )
+        .handle(ToolInvocation {
+            session: Arc::clone(&root.session),
+            turn: Arc::clone(&context),
+            step_context: StepContext::for_test(Arc::clone(&context)),
+            cancellation_token: CancellationToken::new(),
+            tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+            call_id: "cleanup-cell".into(),
+            native_call: None,
+            tool_name: codex_tools::ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME),
+            source: ToolCallSource::Direct,
+            environments: Default::default(),
+            payload: ToolPayload::Custom {
+                input: "text('hold committed spawn')".to_owned(),
+            },
+        })
+        .await
+        .expect("start cleanup cell");
         assert_eq!(
             root.session.services.code_mode_service.active_cell_ids(),
             vec![cell_id.clone()]
@@ -391,7 +394,6 @@ async fn failure_captures_grandchild_before_committed_spawn_cleanup_detaches_it(
             .fail_turn_if_active(
                 &context.sub_id,
                 ErrorEvent {
-                    rejected_audio_file_ids: Vec::new(),
                     message: "root host failure".to_owned(),
                     codex_error_info: None,
                     misalignment: None,

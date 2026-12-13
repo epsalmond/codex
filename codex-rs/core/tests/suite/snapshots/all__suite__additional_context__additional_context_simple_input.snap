@@ -12,10 +12,14 @@ Scenario: additional context is inserted before the user turn input.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/developer:
     <automation_info>run one</automation_info>
-03:function_call_output/agent.browser_info:tab one
-04:message/user:
+05:function_call_output/agent.browser_info:tab one
+06:message/user:
     inspect the active tab

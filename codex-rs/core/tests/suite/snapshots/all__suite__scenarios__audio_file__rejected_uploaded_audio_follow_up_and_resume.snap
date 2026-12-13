@@ -12,16 +12,20 @@ Scenario: A rejected uploaded recording is omitted only from request projections
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    Listen to this recording.
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    Listen to this recording.
+06:message/user:
     Continue without the recording.
 -- request 2 (turn) --
-05:message/user:
+07:message/user:
     <ENVIRONMENT_CONTEXT>
-06:message/user:
+08:message/user:
     Continue after restart.

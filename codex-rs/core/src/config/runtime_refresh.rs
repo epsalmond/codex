@@ -67,6 +67,7 @@ impl Config {
         let mut layers =
             crate::agent::child_directory::keep_child_directory_layers(directory_layers, layers)?;
         if matches!(scope, RuntimeConfigRefresh::Mcp) {
+            layers.retain_guardian_threshold_inputs_from(&self.config_layer_stack);
             let session_override = |key: &str| {
                 incoming
                     .config_layer_stack

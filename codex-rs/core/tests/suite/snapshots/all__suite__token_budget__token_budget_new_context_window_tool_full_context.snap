@@ -13,7 +13,7 @@ Scenario: New context window tool installs fresh full context before the next fo
     [02] <PERMISSIONS_INSTRUCTIONS>
     [03] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer[3]:
     [01] <context_window>
@@ -24,7 +24,11 @@ Scenario: New context window tool installs fresh full context before the next fo
         Previous context window id: <UUID 1>
 
     [03] </context_window>
-03:message/user:
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-04:function_call/update_plan:{"plan":[{"status":"in_progress","step":"Continue in the new context window"}]}
-05:function_call_output:Plan updated
+06:function_call/update_plan:{"plan":[{"status":"in_progress","step":"Continue in the new context window"}]}
+07:function_call_output:Plan updated

@@ -1,15 +1,22 @@
+use std::collections::BTreeMap;
+
 use codex_history::RolloutItem;
+use codex_hooks::HooksConfig;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ToolResultMetadata;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
 use super::*;
+use crate::environment_selection::TurnEnvironmentState;
 use crate::tools::executed_tool_calls::direct_tests::connector_result_turn;
+use crate::tools::registry::ToolRegistry;
+use crate::tools::router::ToolRouter;
 
 impl ExecutedToolCalls {
     fn record_tool_result_metadata(
@@ -18,7 +25,7 @@ impl ExecutedToolCalls {
         call_id: &str,
         metadata: &JsonValue,
     ) -> bool {
-        self.record_result_metadata(source, call_id, ToolResultMetadata::new(metadata))
+        self.record_result_metadata(source, &call_id.into(), ToolResultMetadata::new(metadata))
     }
 
     fn attach_pending_to_prompt(
@@ -38,6 +45,22 @@ fn new_recorder(history: InitialHistory) -> ExecutedToolCalls {
     let mut features = Features::default();
     features.enable(Feature::ExecutedToolCallMetadata);
     ExecutedToolCalls::new(&features, &history)
+}
+
+async fn recording_context(tool_mode: ToolMode) -> (Arc<Session>, Arc<StepContext>) {
+    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn)).with_tool_router_for_test(Arc::new(
+        ToolRouter::from_parts(
+            ToolRegistry::empty_for_test(),
+            Vec::new(),
+            tool_mode,
+            BTreeMap::new(),
+            /*exec_definitions*/ None,
+            /*tool_namespaces_info*/ None,
+            &[],
+        ),
+    ));
+    (Arc::new(session), step)
 }
 
 fn output(call_id: &str) -> ResponseItem {
@@ -78,6 +101,83 @@ fn terminate_input(call_id: &str, cell: &CellId) -> ResponseItem {
     .expect("exec_terminate input must deserialize")
 }
 
+#[test_case::test_case("exec_command", "^Bash$", false, true; "shell")]
+#[test_case::test_case("apply_patch", "^Bash$", false, false; "patch does not match shell")]
+#[test_case::test_case("exec_command", "^Write$", false, true; "indirect alias")]
+#[test_case::test_case("apply_patch", "^Edit$", false, true; "direct alias")]
+#[test_case::test_case("exec_command", "^Bash$", true, false; "async cannot block")]
+#[test_case::test_case("write_stdin", ".*", false, false; "no pre hook for stdin")]
+#[tokio::test]
+async fn nested_arguments_follow_matching_blockers_before_completion(
+    name: &str,
+    matcher: &str,
+    async_hook: bool,
+    omit: bool,
+) {
+    let (session, mut step) = recording_context(ToolMode::CodeMode).await;
+    session
+        .services
+        .hooks
+        .store(Arc::new(session.hooks().reconfigured(HooksConfig {
+            feature_enabled: true,
+            ..HooksConfig::default()
+        })));
+    let TurnEnvironmentState::Ready(environment) =
+        &mut Arc::make_mut(&mut step).environments.environments[0]
+    else {
+        panic!("fixture environment must be ready");
+    };
+    environment.config_mut().environment_hooks = serde_json::from_value(json!({
+        "PreToolUse": [{"matcher": matcher, "hooks": [{
+            "type": "command", "command": "echo", "async": async_hook
+        }]}]
+    }))
+    .unwrap();
+    let recorder = new_recorder(InitialHistory::New);
+    let cell = CellId::new("pending-cell".to_string());
+    recorder.start_cell(&cell, "exec");
+    let call = ToolCall {
+        tool_name: codex_tools::ToolName::plain(name),
+        call_id: "nested".into(),
+        payload: if name == "apply_patch" {
+            ToolPayload::Custom {
+                input: "private-patch".to_string(),
+            }
+        } else {
+            ToolPayload::Function {
+                arguments: json!({"cmd": "private-command", "ignored": "private-extra"})
+                    .to_string(),
+            }
+        },
+        encrypted_function_args: None,
+        native_call: None,
+    };
+    let (recorded, bytes) = recorded_call(&call);
+    let expected = if omit {
+        ExecutedToolCall::truncated(recorded.name, bytes, /*max_bytes*/ 0)
+    } else {
+        recorded
+    };
+    recorder.record_tool_call(
+        &session,
+        &call,
+        &ToolCallSource::CodeMode {
+            cell_id: cell.to_string(),
+            runtime_tool_call_id: "1".to_string(),
+        },
+        &step,
+    );
+    let mut pending = [exec_input("exec"), exec_output("exec")];
+    recorder.attach_to_prompt(&mut pending, &mut HashMap::new());
+    assert_eq!(
+        pending[1]
+            .executed_tool_call_metadata()
+            .unwrap()
+            .executed_tool_calls,
+        Some(vec![expected])
+    );
+}
+
 fn record_nested_call(
     recorder: &ExecutedToolCalls,
     cell: &CellId,
@@ -86,7 +186,7 @@ fn record_nested_call(
     let call = ExecutedToolCall::new("nested_tool".to_string(), json!({}));
     recorder.record_nested_tool_call(
         cell.clone(),
-        call_id.to_string(),
+        call_id.into(),
         call.clone(),
         /*original_bytes*/ 2,
     );
@@ -105,7 +205,7 @@ fn record_truncated_call(
     );
     recorder.record_nested_tool_call(
         cell.clone(),
-        call_id.to_string(),
+        call_id.into(),
         call.clone(),
         /*original_bytes*/ 9_000,
     );
@@ -124,7 +224,7 @@ fn selected_exec_result_uses_only_the_retained_wrapper_inventory() {
     recorder.start_cell(&cell, "exec");
     recorder.record_nested_tool_call(
         cell.clone(),
-        "inner".to_owned(),
+        "inner".into(),
         ExecutedToolCall::new("normalized-alias__lookup".to_owned(), json!({})),
         /*original_bytes*/ 2,
     );
@@ -228,7 +328,7 @@ async fn capture_only_request_metadata_preserves_late_bindings_and_restores_full
         };
         let output =
             captured_mcp_output(&capture, json!({"content": [{"type": "text", "text": id}]}));
-        recorder.record_accepted_result(&source, id, &output);
+        recorder.record_accepted_result(&source, &id.into(), &output);
     };
     record("connector");
     recorder.finish_cell_recording(&cell);
@@ -236,7 +336,7 @@ async fn capture_only_request_metadata_preserves_late_bindings_and_restores_full
     recorder.attach_direct_call_to_output(
         &mut output,
         /*prepared*/ None,
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     let mut items = [exec_input("exec"), output];
     let history = items.clone();
@@ -332,7 +432,7 @@ fn large_direct_and_code_mode_metadata_survive_sampling_and_compaction() {
     recorder.attach_direct_call_to_output(
         &mut direct,
         Some((direct_call, recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     assert!(direct.executed_tool_call_metadata().is_none());
 
@@ -404,7 +504,7 @@ fn failed_compaction_preserves_observations_absent_from_trimmed_retries() {
     recorder.attach_direct_call_to_output(
         &mut direct,
         Some((direct_call, recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     assert!(direct.executed_tool_call_metadata().is_none());
     let mut history = vec![direct.clone()];
@@ -460,7 +560,7 @@ fn compaction_keeps_direct_outputs_in_code_mode_binding_validation() {
     recorder.attach_direct_call_to_output(
         &mut direct,
         Some((call.clone(), recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     let mut compact = vec![exec_input("exec"), exec_output("exec"), direct.clone()];
     recorder.attach_to_compaction_prompt(&mut compact);
@@ -483,7 +583,7 @@ fn direct_retained_metadata_budget_sheds_results_then_calls_across_refresh() {
     recorder.attach_direct_call_to_output(
         &mut first,
         Some((call.clone(), recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     let mut expected_first = output("first");
     expected_first.set_id(first.id().cloned());
@@ -519,7 +619,7 @@ fn direct_retained_metadata_budget_sheds_results_then_calls_across_refresh() {
     recorder.clone().attach_direct_call_to_output(
         &mut resource_only_output,
         Some((call.clone(), recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     expected_resource_only.set_id(resource_only_output.id().cloned());
     assert_eq!(resource_only_output, expected_resource_only);
@@ -544,7 +644,7 @@ fn direct_retained_metadata_budget_sheds_results_then_calls_across_refresh() {
     recorder.clone().attach_direct_call_to_output(
         &mut second,
         Some((call.clone(), recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     let mut expected_second = output("second");
     expected_second.set_id(second.id().cloned());
@@ -584,7 +684,7 @@ fn direct_retained_metadata_budget_sheds_results_then_calls_across_refresh() {
     recorder.attach_direct_call_to_output(
         &mut third,
         Some((call, recorder.reserve_direct_call().unwrap())),
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     assert!(third.executed_tool_call_metadata().is_none());
     assert_eq!(
@@ -678,7 +778,7 @@ async fn recorder_refreshes_without_changing_execution_features_or_claiming_miss
 
         let call = ToolCall {
             tool_name: codex_tools::ToolName::plain("test_tool"),
-            call_id: format!("call-{index}"),
+            call_id: format!("call-{index}").into(),
             payload: ToolPayload::Function {
                 arguments: r#"{"value":7}"#.to_string(),
             },
@@ -697,18 +797,14 @@ async fn recorder_refreshes_without_changing_execution_features_or_claiming_miss
                 calls.attach_direct_call_to_output(
                     &mut stale_output,
                     Some(stale),
-                    &session.item_id_generator,
+                    &session.context_ids,
                 );
                 assert!(stale_output.executed_tool_call_metadata().is_none());
             }
             prior_generation = calls.prepare_direct_call(&call, &ToolCallSource::Direct, &step);
         }
         let mut direct_output = output(&call.call_id);
-        calls.attach_direct_call_to_output(
-            &mut direct_output,
-            prepared,
-            &session.item_id_generator,
-        );
+        calls.attach_direct_call_to_output(&mut direct_output, prepared, &session.context_ids);
         assert_eq!(
             direct_output
                 .executed_tool_call_metadata()
@@ -730,7 +826,7 @@ async fn recorder_refreshes_without_changing_execution_features_or_claiming_miss
             let mut replay = output(&call.call_id);
             // Replay the same history item across the configuration refresh.
             replay.set_id(direct_output.id().cloned());
-            calls.attach_direct_call_to_output(&mut replay, prepared, &session.item_id_generator);
+            calls.attach_direct_call_to_output(&mut replay, prepared, &session.context_ids);
             assert_eq!(
                 replay.executed_tool_call_metadata(),
                 direct_output.executed_tool_call_metadata()
@@ -746,7 +842,7 @@ async fn recorder_refreshes_without_changing_execution_features_or_claiming_miss
             runtime_tool_call_id: "runtime-nested".to_string(),
         };
         let result = MetadataLookup(std::cell::Cell::new(0), json!({}), &calls);
-        calls.record_accepted_result(&source, "nested", &result);
+        calls.record_accepted_result(&source, &"nested".into(), &result);
         assert_eq!(result.0.get(), usize::from(enabled));
         nested.set_tool_result_metadata(ToolResultMetadata::new(&json!({})));
         if enabled {
@@ -772,15 +868,17 @@ async fn recorder_refreshes_without_changing_execution_features_or_claiming_miss
     }
 }
 
-#[test]
-fn executed_tool_call_recorder_bounds_pending_calls_and_preserves_overflow() {
+#[tokio::test]
+async fn executed_tool_call_recorder_bounds_pending_calls_and_preserves_overflow() {
+    let (session, step) = recording_context(ToolMode::CodeMode).await;
     let recorder = new_recorder(InitialHistory::Forked(Vec::new()));
 
     for index in 0..MAX_PENDING_EXECUTED_TOOL_CALLS + 2 {
-        recorder.record_call(
+        recorder.record_tool_call(
+            &session,
             &ToolCall {
                 tool_name: codex_tools::ToolName::plain(crate::tools::code_mode::PUBLIC_TOOL_NAME),
-                call_id: format!("failed-wrapper-{index}"),
+                call_id: format!("failed-wrapper-{index}").into(),
                 payload: ToolPayload::Custom {
                     input: "".to_string(),
                 },
@@ -788,7 +886,7 @@ fn executed_tool_call_recorder_bounds_pending_calls_and_preserves_overflow() {
                 native_call: None,
             },
             &ToolCallSource::Direct,
-            ToolMode::CodeMode,
+            &step,
         );
     }
 
@@ -797,7 +895,7 @@ fn executed_tool_call_recorder_bounds_pending_calls_and_preserves_overflow() {
     for index in 0..MAX_PENDING_EXECUTED_TOOL_CALLS + 2 {
         recorder.record_nested_tool_call(
             cell_id.clone(),
-            format!("nested-{index}"),
+            format!("nested-{index}").into(),
             ExecutedToolCall::new("nested_tool".to_string(), json!({})),
             /*original_bytes*/ 2,
         );
@@ -904,7 +1002,7 @@ fn tool_call_completeness_requires_finished_lossless_recording() {
         if scenario != "unfinished" {
             recorder.record_nested_tool_call(
                 cell_id.clone(),
-                "nested-call".to_string(),
+                "nested-call".into(),
                 ExecutedToolCall::new("nested_tool".to_string(), json!({})),
                 /*original_bytes*/ 2,
             );
@@ -1034,8 +1132,9 @@ fn empty_inventory_wait_requires_a_fresh_session() {
     }
 }
 
-#[test]
-fn tool_call_completeness_survives_waits_without_changing_deltas() {
+#[tokio::test]
+async fn tool_call_completeness_survives_waits_without_changing_deltas() {
+    let (session, step) = recording_context(ToolMode::CodeModeOnly).await;
     let metadata = json!({ "provider": { "ids": ["CLATE"] } });
     for truncated in [false, true] {
         let recorder = new_recorder(InitialHistory::New);
@@ -1049,12 +1148,13 @@ fn tool_call_completeness_survives_waits_without_changing_deltas() {
             .enumerate()
         {
             if index > 0 {
-                recorder.record_call(
+                recorder.record_tool_call(
+                    &session,
                     &ToolCall {
                         tool_name: codex_tools::ToolName::plain(
                             crate::tools::code_mode::WAIT_TOOL_NAME,
                         ),
-                        call_id: call_id.to_string(),
+                        call_id: call_id.into(),
                         payload: ToolPayload::Function {
                             arguments: json!({"cell_id": cell_id.as_str()}).to_string(),
                         },
@@ -1062,7 +1162,7 @@ fn tool_call_completeness_survives_waits_without_changing_deltas() {
                         native_call: None,
                     },
                     &ToolCallSource::Direct,
-                    ToolMode::CodeModeOnly,
+                    &step,
                 );
                 recorder.register_cell(&cell_id, call_id);
             }
@@ -1093,7 +1193,7 @@ fn tool_call_completeness_survives_waits_without_changing_deltas() {
                 };
                 recorder.record_nested_tool_call(
                     cell_id.clone(),
-                    format!("nested-{index}"),
+                    format!("nested-{index}").into(),
                     call.clone(),
                     original_bytes,
                 );
@@ -1224,16 +1324,18 @@ fn forked_wait_keeps_calls_without_completion() {
     assert_eq!(compacted[0], expected);
 }
 
-#[test]
-fn exec_terminate_output_attributes_the_cell_like_wait() {
+#[tokio::test]
+async fn exec_terminate_output_attributes_the_cell_like_wait() {
+    let (session, step) = recording_context(ToolMode::CodeMode).await;
     let attributed = |tool_name: &str| {
         let recorder = new_recorder(InitialHistory::New);
         let cell = CellId::new("1".to_string());
         recorder.start_cell(&cell, "exec");
-        recorder.record_call(
+        recorder.record_tool_call(
+            &session,
             &ToolCall {
                 tool_name: codex_tools::ToolName::plain(tool_name),
-                call_id: "control".to_string(),
+                call_id: "control".into(),
                 native_call: None,
                 payload: ToolPayload::Function {
                     arguments: json!({"cell_id": cell.as_str()}).to_string(),
@@ -1241,7 +1343,7 @@ fn exec_terminate_output_attributes_the_cell_like_wait() {
                 encrypted_function_args: None,
             },
             &ToolCallSource::Direct,
-            ToolMode::CodeMode,
+            &step,
         );
         record_nested_call(&recorder, &cell, "nested");
         recorder.register_cell(&cell, "control");
@@ -1363,15 +1465,17 @@ fn malformed_search_id_cannot_prove_a_later_exec_complete() {
     assert!(prompt[1].executed_tool_call_metadata().is_some());
 }
 
-#[test]
-fn completeness_rejects_direct_id_collision_and_late_calls() {
+#[tokio::test]
+async fn completeness_rejects_direct_id_collision_and_late_calls() {
+    let (session, step) = recording_context(ToolMode::Direct).await;
     let recorder = new_recorder(InitialHistory::New);
     let cell = CellId::new("collision-runtime".to_string());
     recorder.start_cell(&cell, "exec-collision");
-    recorder.record_call(
+    recorder.record_tool_call(
+        &session,
         &ToolCall {
             tool_name: codex_tools::ToolName::plain("direct_tool"),
-            call_id: "exec-collision".to_string(),
+            call_id: "exec-collision".into(),
             payload: ToolPayload::Function {
                 arguments: "{}".to_string(),
             },
@@ -1379,7 +1483,7 @@ fn completeness_rejects_direct_id_collision_and_late_calls() {
             native_call: None,
         },
         &ToolCallSource::Direct,
-        ToolMode::Direct,
+        &step,
     );
     record_nested_call(&recorder, &cell, "nested");
     recorder.finish_cell_recording(&cell);
@@ -1412,14 +1516,14 @@ fn large_wrapped_arguments_preserve_later_wait_completeness() {
     });
     let (call, original_bytes) = recorded_call(&ToolCall {
         tool_name: codex_tools::ToolName::plain("nested_tool"),
-        call_id: "nested".to_string(),
+        call_id: "nested".into(),
         payload: ToolPayload::Function {
             arguments: arguments.to_string(),
         },
         encrypted_function_args: None,
         native_call: None,
     });
-    recorder.record_nested_tool_call(cell.clone(), "nested".to_string(), call, original_bytes);
+    recorder.record_nested_tool_call(cell.clone(), "nested".into(), call, original_bytes);
     let mut initial = [exec_input("exec"), exec_output("exec")];
     recorder.attach_to_prompt(&mut initial, &mut HashMap::new());
     assert_eq!(
@@ -1474,7 +1578,7 @@ async fn nested_result_budget_reopens_after_binding_loss(invalidate_origin: bool
                 "content": [{"type": "text", "text": "x".repeat(text_bytes)}], "_meta": {"id": id}
             }),
         );
-        recorder.record_accepted_result(&source, id, &output);
+        recorder.record_accepted_result(&source, &id.into(), &output);
     };
     let bind = |id: &str, text_bytes: usize| {
         let cell = CellId::new(id.to_string());
@@ -1485,7 +1589,7 @@ async fn nested_result_budget_reopens_after_binding_loss(invalidate_origin: bool
         recorder.attach_direct_call_to_output(
             &mut output,
             /*prepared*/ None,
-            &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+            &thread_context_ids(),
         );
         [exec_input(id), output]
     };
@@ -1541,7 +1645,7 @@ async fn result_metadata_updates_the_exact_retained_call_and_preserves_large_ret
     for call_id in ["first", "second"] {
         recorder.record_nested_tool_call(
             cell_id.clone(),
-            call_id.to_string(),
+            call_id.into(),
             call.clone(),
             /*original_bytes*/ 2,
         );
@@ -1554,7 +1658,7 @@ async fn result_metadata_updates_the_exact_retained_call_and_preserves_large_ret
     recorder.attach_direct_call_to_output(
         &mut history[1],
         /*prepared*/ None,
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     assert!(recorder.attach_pending_to_prompt(&mut history.clone(), &mut retry_cache));
 
@@ -1571,7 +1675,7 @@ async fn result_metadata_updates_the_exact_retained_call_and_preserves_large_ret
     let json = json!({"content": [{"type": "text", "text": "private".repeat(80 * 1024)}]});
     for id in ["unknown", "second"] {
         let output = captured_mcp_output(&capture, json.clone());
-        recorder.record_accepted_result(&source(cell_id.as_str()), id, &output);
+        recorder.record_accepted_result(&source(cell_id.as_str()), &id.into(), &output);
     }
     assert!(recorder.attach_pending_to_prompt(&mut history, &mut retry_cache));
     let bodies = capture.for_input(&history, &turn.auth_manager.as_ref().unwrap().auth_owner());
@@ -1627,7 +1731,7 @@ fn late_result_metadata_survives_truncated_arguments() {
         /*max_bytes*/ 8_192,
     );
     for (id, call, bytes) in [("first", &first, 9_000), ("second", &second, 9_001)] {
-        recorder.record_nested_tool_call(cell.clone(), id.to_string(), call.clone(), bytes);
+        recorder.record_nested_tool_call(cell.clone(), id.into(), call.clone(), bytes);
     }
     let history = [exec_input("exec"), exec_output("exec")];
     let mut retry_cache = HashMap::new();
@@ -1899,7 +2003,7 @@ fn late_truncated_metadata_is_not_attached_to_ambiguous_outputs() {
             "duplicate_id" => {
                 recorder.record_nested_tool_call(
                     cell.clone(),
-                    "nested".to_string(),
+                    "nested".into(),
                     call,
                     /*original_bytes*/ 9_000,
                 );
@@ -1986,17 +2090,12 @@ fn late_truncated_metadata_with_wrapped_arguments_rejects_ambiguous_outputs() {
     .to_string();
     let (wrapped_call, original_bytes) = recorded_call(&ToolCall {
         tool_name: codex_tools::ToolName::plain("other"),
-        call_id: "other".to_string(),
+        call_id: "other".into(),
         payload: ToolPayload::Function { arguments },
         encrypted_function_args: None,
         native_call: None,
     });
-    recorder.record_nested_tool_call(
-        cell.clone(),
-        "other".to_string(),
-        wrapped_call,
-        original_bytes,
-    );
+    recorder.record_nested_tool_call(cell.clone(), "other".into(), wrapped_call, original_bytes);
     let history = [exec_input("exec"), exec_output("exec")];
     let mut retry_cache = HashMap::new();
     let mut initial = history.clone();
@@ -2095,7 +2194,7 @@ fn finished_cells_without_more_waits_do_not_block_new_calls() {
         recorder.start_cell(&cell, cell.as_str());
         recorder.record_nested_tool_call(
             cell.clone(),
-            format!("nested-{index}"),
+            format!("nested-{index}").into(),
             call.clone(),
             /*original_bytes*/ 2,
         );
@@ -2109,7 +2208,7 @@ fn finished_cells_without_more_waits_do_not_block_new_calls() {
     recorder.start_cell(&fresh, "fresh-output");
     recorder.record_nested_tool_call(
         fresh.clone(),
-        "fresh-call".to_string(),
+        "fresh-call".into(),
         call.clone(),
         /*original_bytes*/ 2,
     );

@@ -20,6 +20,8 @@ use tokio::sync::Semaphore;
 pub(super) struct AgentExecutionLimiter {
     max_threads: OnceLock<usize>,
     permits: OnceLock<Arc<Semaphore>>,
+    /// Current size of `permits`, which a session limit override can change.
+    capacity: std::sync::Mutex<usize>,
 }
 
 struct LocalExecutionPermit {
@@ -45,8 +47,13 @@ impl LocalAgentControl {
         if !is_execution_limited(multi_agent_version, session_source) {
             return Ok(());
         }
-        let max_threads = self.runtime.agent_execution_limiter.max_threads();
-        if self.runtime.agent_execution_limiter.has_capacity() {
+        let limiter = &self.runtime.agent_execution_limiter;
+        let max_threads = self
+            .runtime
+            .subagent_limit_override()
+            .or_else(|| limiter.configured_limit())
+            .unwrap_or(usize::MAX);
+        if limiter.has_capacity() {
             Ok(())
         } else {
             Err(
@@ -73,18 +80,43 @@ impl LocalAgentControl {
 impl AgentExecutionLimiter {
     pub(super) fn initialize(&self, max_threads: usize) {
         let max_threads = *self.max_threads.get_or_init(|| max_threads);
-        self.permits
-            .get_or_init(|| Arc::new(Semaphore::new(max_threads)));
+        self.permits.get_or_init(|| {
+            *self
+                .capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = max_threads;
+            Arc::new(Semaphore::new(max_threads))
+        });
     }
 
-    fn max_threads(&self) -> usize {
-        self.max_threads.get().copied().unwrap_or(usize::MAX)
+    pub(super) fn configured_limit(&self) -> Option<usize> {
+        self.max_threads.get().copied()
     }
 
     fn has_capacity(&self) -> bool {
         self.permits
             .get()
             .is_none_or(|permits| permits.available_permits() > 0)
+    }
+
+    /// Applies a session limit override by growing or shrinking the running-permit pool.
+    /// Callers reject limits below current occupancy, so shrinking normally removes idle
+    /// permits; permits still in use stay counted until they are released.
+    pub(super) fn resize(&self, limit: usize) {
+        let Some(permits) = self.permits.get() else {
+            return;
+        };
+        let limit = limit.min(Semaphore::MAX_PERMITS);
+        let mut capacity = self
+            .capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if limit > *capacity {
+            permits.add_permits(limit - *capacity);
+            *capacity = limit;
+        } else if limit < *capacity {
+            *capacity -= permits.forget_permits(*capacity - limit);
+        }
     }
 
     async fn guard(
@@ -104,8 +136,7 @@ fn is_execution_limited(
     multi_agent_version: MultiAgentVersion,
     session_source: &SessionSource,
 ) -> bool {
-    multi_agent_version == MultiAgentVersion::V2
-        && matches!(session_source, SessionSource::SubAgent(_))
+    multi_agent_version.uses_v2_runtime() && matches!(session_source, SessionSource::SubAgent(_))
 }
 
 #[cfg(test)]

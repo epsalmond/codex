@@ -24,7 +24,7 @@ impl CodeModeSessionDelegate for Delegate {
         _call: CodeModeNestedToolCall,
         _cancel: CancellationToken,
     ) -> ToolInvocationFuture<'a> {
-        Box::pin(async { Ok(json!(null)) })
+        Box::pin(async { Ok(json!(null).into()) })
     }
 
     fn notify<'a>(

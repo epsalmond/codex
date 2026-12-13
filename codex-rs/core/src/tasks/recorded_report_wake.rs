@@ -86,7 +86,7 @@ impl Session {
         {
             Some(Ok(())) => {}
             Some(Err(error)) => {
-                self.clear_reserved_idle_turn(&turn_state).await;
+                self.clear_taskless_turn(&turn_state).await;
                 warn!("failed to bind recorded-report wake turn: {error}");
                 return RecordedReportWakeResult::NoLongerNeeded;
             }

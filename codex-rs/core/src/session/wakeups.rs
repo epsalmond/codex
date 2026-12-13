@@ -14,7 +14,7 @@ use uuid::Uuid;
 impl Session {
     /// Returns this thread's child report mode, or `None` outside MultiAgentV2.
     pub(crate) async fn child_report_mode(&self) -> Option<ChildReportMode> {
-        if self.multi_agent_version() != Some(MultiAgentVersion::V2) {
+        if self.runtime_multi_agent_version() != MultiAgentVersion::V2 {
             return None;
         }
         let config = self.get_config().await;
@@ -53,12 +53,11 @@ impl Session {
         &self,
         communication: &mut crate::PendingAgentMessage,
     ) {
-        let reads_on_next_turn = match self.multi_agent_version() {
-            None => true,
-            Some(MultiAgentVersion::V2) => {
+        let reads_on_next_turn = match self.runtime_multi_agent_version() {
+            MultiAgentVersion::V2 | MultiAgentVersion::V3 => {
                 self.child_report_mode().await != Some(ChildReportMode::WakeOnReport)
             }
-            Some(MultiAgentVersion::V1 | MultiAgentVersion::Disabled) => false,
+            MultiAgentVersion::V1 | MultiAgentVersion::Disabled => false,
         };
         if reads_on_next_turn
             && communication.trigger_turn

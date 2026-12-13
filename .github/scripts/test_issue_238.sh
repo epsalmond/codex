@@ -52,10 +52,10 @@ run_selection residency -p codex-core --test all \
   -E 'test(/^suite::agent_execution::v2_residency_reload_preserves_inherited_environment_and_tools::/)'
 
 # The completion prefix includes all three root-parent wake parameter cases.
-# Select the four confirmed thread-manager regressions, not the whole module.
+# Select the four confirmed fork-history regressions, not the whole modules.
 core_unit_filter='test(=agent::control::tests::cancelled_v2_send_finishes_reload_registration) |
   test(/^agent::control::tests::multi_agent_v2_completion_marks_only_root_parent_wake::/) |
-  test(=thread_manager::tests::ignores_session_prefix_messages_when_truncating) |
+  test(=thread_rollout_truncation::tests::ignores_session_prefix_messages_when_truncating_rollout_from_start) |
   test(=thread_manager::tests::spawn_internal_session_preserves_parent_lineage_without_forking_history) |
   test(=thread_manager::tests::interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_history) |
   test(=thread_manager::tests::interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_source)'

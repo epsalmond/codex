@@ -59,7 +59,7 @@ async fn native_admission_rejects_before_side_effects(rejection: Rejection) {
             tracker: Arc::new(tokio::sync::Mutex::new(
                 crate::turn_diff_tracker::TurnDiffTracker::new(),
             )),
-            call_id,
+            call_id: call_id.into(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: ToolCallSource::Direct,
             native_call: None,

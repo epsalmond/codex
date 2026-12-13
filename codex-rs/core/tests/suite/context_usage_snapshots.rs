@@ -170,16 +170,17 @@ async fn failed_initial_reduction_emits_metadata_before_terminal_without_usage()
             include_archived: true,
         })
         .await?;
-    let metadata = history.items.iter().position(|item| matches!(item, codex_rollout::RolloutItem::EventMsg(EventMsg::TokenCount(event)) if event.info.is_none() && event.context_usage.as_ref().and_then(|usage| usage.last_reduction.as_ref()).is_some_and(|record| record.outcome == ContextReductionOutcome::Failed))).context("metadata event")?;
+    let metadata = history.items.iter().position(|item| matches!(item, codex_rollout::RolloutItem::EventMsg { event: EventMsg::TokenCount(event), .. } if event.info.is_none() && event.context_usage.as_ref().and_then(|usage| usage.last_reduction.as_ref()).is_some_and(|record| record.outcome == ContextReductionOutcome::Failed))).context("metadata event")?;
     let terminal = history
         .items
         .iter()
         .position(|item| {
             matches!(
                 item,
-                codex_rollout::RolloutItem::EventMsg(
-                    EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)
-                )
+                codex_rollout::RolloutItem::EventMsg {
+                    event: EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_),
+                    ..
+                }
             )
         })
         .context("terminal event")?;
@@ -225,7 +226,10 @@ async fn resume_preserves_captured_observation_and_provider_times(
         })
         .await?;
     for item in &mut history.items {
-        if let codex_rollout::RolloutItem::EventMsg(EventMsg::TokenCount(event)) = item
+        if let codex_rollout::RolloutItem::EventMsg {
+            event: EventMsg::TokenCount(event),
+            ..
+        } = item
             && event.context_usage.is_some()
         {
             event.context_usage = Some(expected.clone());

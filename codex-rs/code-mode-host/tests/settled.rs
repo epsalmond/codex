@@ -9,6 +9,7 @@ use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSessionDelegate;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeToolKind;
+use codex_code_mode::CodeModeToolResult;
 use codex_code_mode::ExecuteRequest;
 use codex_code_mode::FunctionCallOutputContentItem;
 use codex_code_mode::GrpcCodeModeSessionProvider;
@@ -41,7 +42,7 @@ impl CodeModeSessionDelegate for SlowDelegate {
     ) -> ToolInvocationFuture<'a> {
         Box::pin(async move {
             tokio::select! {
-                _ = self.release.notified() => Ok(json!("slow")),
+                _ = self.release.notified() => Ok(CodeModeToolResult::from(json!("slow"))),
                 _ = cancellation.cancelled() => Err("cancelled".to_string()),
             }
         })
@@ -79,6 +80,7 @@ async fn assert_partial_results(provider: &dyn CodeModeSessionProvider) {
                     description: String::new(),
                     kind: CodeModeToolKind::Function,
                     input_schema: None,
+                    signature: None,
                     input_schema_max_bytes: None,
                     output_schema: None,
                 }],

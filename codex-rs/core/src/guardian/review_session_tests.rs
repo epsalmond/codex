@@ -46,6 +46,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
         params.parent_context.reasoning_summary,
         params.parent_context.personality,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .unwrap();
@@ -233,6 +234,7 @@ fn turn_complete_event(
         msg: EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: turn_id.to_string(),
+            client_turn_id: None,
             started_at: None,
             last_agent_message: last_agent_message.map(str::to_string),
             error: None,
@@ -249,6 +251,7 @@ fn turn_aborted_event(turn_id: &str) -> Event {
         msg: EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: Some(turn_id.to_string()),
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -275,6 +278,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         reasoning_summary,
         personality,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -299,7 +303,7 @@ async fn test_review_params() -> GuardianReviewSessionParams {
             tty: false,
         },
         reasons: ApprovalRequestReasons::default(),
-        schema: super::super::guardian_output_schema(),
+        deny_threshold_basis_points: None,
         review_model: ReviewModel {
             model,
             reasoning_effort,
@@ -391,6 +395,7 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ReasoningSummaryConfig::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("cached guardian config");
@@ -413,6 +418,7 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ReasoningSummaryConfig::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("next guardian config");
@@ -567,6 +573,7 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ReasoningSummaryConfig::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("cached guardian config");
@@ -589,6 +596,7 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ReasoningSummaryConfig::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("next guardian config");
@@ -653,8 +661,9 @@ async fn guardian_review_session_config_resolves_policy_and_template(
     let mut model = model_info_from_slug("active-model");
     model.model_messages = Some(ModelMessages {
         auto_review: Some(AutoReviewMessages {
-            policy: Some(catalog_policy.to_string()),
-            policy_template: catalog_template.map(str::to_owned),
+            deny_threshold_basis_points: None,
+            policy: Some(catalog_policy.into()),
+            policy_template: catalog_template.map(Into::into),
             node_repl_policy: None,
             rejection_instructions: None,
             timeout_instructions: None,
@@ -670,6 +679,7 @@ async fn guardian_review_session_config_resolves_policy_and_template(
         ReasoningSummaryConfig::default(),
         /*personality*/ None,
         ResolvedModelMessages::from_model(&model),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -682,7 +692,7 @@ async fn guardian_review_session_config_resolves_policy_and_template(
                 expected_policy,
                 "",
                 expected_template,
-                guardian_output_contract_prompt(),
+                &guardian_output_contract_prompt(/*deny_threshold_basis_points*/ None),
             )
             .render()
             .expect_text()
@@ -817,7 +827,6 @@ async fn wait_for_guardian_review_ignores_prior_turn_errors() {
                 misalignment: None,
                 message: "stale guardian error".to_string(),
                 codex_error_info: None,
-                rejected_audio_file_ids: Vec::new(),
             }),
         })
         .await
@@ -844,6 +853,7 @@ async fn wait_for_guardian_review_ignores_prior_turn_errors() {
         ),
         /*external_cancel*/ None,
         &mut analytics_result,
+        /*deny_threshold_basis_points*/ None,
     )
     .await;
 
@@ -866,7 +876,6 @@ async fn wait_for_guardian_review_preserves_structured_session_error() {
                 misalignment: None,
                 message: "temporary failure".to_string(),
                 codex_error_info: Some(CodexErrorInfo::ServerOverloaded),
-                rejected_audio_file_ids: Vec::new(),
             }),
         })
         .await
@@ -893,6 +902,7 @@ async fn wait_for_guardian_review_preserves_structured_session_error() {
         ),
         /*external_cancel*/ None,
         &mut analytics_result,
+        /*deny_threshold_basis_points*/ None,
     )
     .await;
 
@@ -976,6 +986,7 @@ async fn wait_for_guardian_review_ignores_prior_turn_aborts() {
         ),
         /*external_cancel*/ None,
         &mut analytics_result,
+        /*deny_threshold_basis_points*/ None,
     )
     .await;
 
@@ -1021,6 +1032,7 @@ async fn wait_for_guardian_review_timeout_drains_expected_turn_after_stale_termi
         ),
         /*external_cancel*/ None,
         &mut analytics_result,
+        /*deny_threshold_basis_points*/ None,
     )
     .await;
 
@@ -1064,6 +1076,7 @@ async fn wait_for_guardian_review_cancel_drains_expected_turn_after_stale_termin
         ),
         Some(&external_cancel),
         &mut analytics_result,
+        /*deny_threshold_basis_points*/ None,
     )
     .await;
 
@@ -1095,6 +1108,7 @@ async fn interrupt_and_drain_turn_ignores_prior_turn_completion() {
         codex_guardian_reviewer::ReviewDeadline::At(tokio::time::Instant::now()),
         Some(&cancellation),
         &mut GuardianReviewAnalyticsResult::without_session(),
+        /*deny_threshold_basis_points*/ None,
     )
     .await;
     assert_eq!(result.disposition, SessionDisposition::Rollback);

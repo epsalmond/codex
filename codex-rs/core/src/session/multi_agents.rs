@@ -5,6 +5,7 @@ use crate::context::MultiAgentRoleInstructions;
 use crate::session::context_window::auto_compact_scope_limit;
 use crate::session::step_context::StepContext;
 use codex_features::AgentPolling;
+use codex_features::Feature;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_prompts::ResolvedMessage;
 use codex_prompts::ResolvedModelMessages;
@@ -12,7 +13,6 @@ use codex_prompts::ResolvedMultiAgentMessages;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 
@@ -109,14 +109,19 @@ pub(crate) async fn resolve_subagent_context_token_cap(
 }
 const HOSTED_MULTI_AGENT_SKILL_GUIDANCE: &str = "Before calling any multi-agent tool, read the full multi-agent skill using its listed package locator. Skip the read only if the full skill text is already in your current context. If the read fails, make note of the blocker.";
 
-pub(super) fn usage_hint_text(step_context: &StepContext) -> Option<MultiAgentRoleInstructions> {
+pub(super) fn usage_hint_text(
+    step_context: &StepContext,
+    subagent_limit: Option<usize>,
+) -> Option<MultiAgentRoleInstructions> {
     let turn_context = step_context.turn.as_ref();
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+    if !turn_context.multi_agent_version.uses_v2_runtime() {
         return None;
     }
 
-    let multi_agent_messages =
-        ResolvedModelMessages::from_model(&step_context.settings.model_info).multi_agent();
+    let multi_agent_messages = ResolvedMultiAgentMessages::for_roles(
+        turn_context.multi_agent_version,
+        Some(&step_context.settings.model_info),
+    );
     let root_polling_enabled = ChildReportMode::for_thread(
         &turn_context.config.multi_agent_v2,
         &turn_context.session_source,
@@ -133,6 +138,8 @@ pub(super) fn usage_hint_text(step_context: &StepContext) -> Option<MultiAgentRo
         root_polling_enabled,
         subagent_polling_enabled,
         subagent_context_token_cap(&turn_context.config, &step_context.settings.model_info),
+        subagent_limit,
+        turn_context.config.features.enabled(Feature::ConfigTools),
     );
     match &turn_context.session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => snapshot.subagent,
@@ -152,6 +159,8 @@ pub(crate) fn resolve_usage_hints(
     multi_agent_messages: ResolvedMultiAgentMessages<'_>,
     omit_update_plan_instructions: bool,
     subagent_context_token_cap: Option<u64>,
+    subagent_limit: Option<usize>,
+    config_tools_enabled: bool,
 ) -> ResolvedMultiAgentV2UsageHints {
     resolve_usage_hints_with_root_polling(
         config,
@@ -159,6 +168,8 @@ pub(crate) fn resolve_usage_hints(
         omit_update_plan_instructions,
         config.agent_polling == AgentPolling::Enabled,
         subagent_context_token_cap,
+        subagent_limit,
+        config_tools_enabled,
     )
 }
 
@@ -168,6 +179,8 @@ pub(crate) fn resolve_usage_hints_with_root_polling(
     omit_update_plan_instructions: bool,
     root_polling_enabled: bool,
     subagent_context_token_cap: Option<u64>,
+    subagent_limit: Option<usize>,
+    config_tools_enabled: bool,
 ) -> ResolvedMultiAgentV2UsageHints {
     resolve_usage_hints_with_polling_modes(
         config,
@@ -176,9 +189,12 @@ pub(crate) fn resolve_usage_hints_with_root_polling(
         root_polling_enabled,
         /*subagent_polling_enabled*/ true,
         subagent_context_token_cap,
+        subagent_limit,
+        config_tools_enabled,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn resolve_usage_hints_with_polling_modes(
     config: &MultiAgentV2Config,
     multi_agent_messages: ResolvedMultiAgentMessages<'_>,
@@ -186,7 +202,14 @@ pub(crate) fn resolve_usage_hints_with_polling_modes(
     root_polling_enabled: bool,
     subagent_polling_enabled: bool,
     subagent_context_token_cap: Option<u64>,
+    subagent_limit: Option<usize>,
+    config_tools_enabled: bool,
 ) -> ResolvedMultiAgentV2UsageHints {
+    // The role describes all slots, including the root.
+    let max_concurrency = subagent_limit
+        .map_or(config.max_concurrent_threads_per_session, |limit| {
+            limit.saturating_add(1)
+        });
     let resolve_role = |configured: Option<&str>,
                         message: ResolvedMessage<'_>,
                         agent_polling_enabled: bool,
@@ -213,7 +236,10 @@ pub(crate) fn resolve_usage_hints_with_polling_modes(
             return None;
         }
         if config.disable_native_tools {
-            return None;
+            return Some(MultiAgentRoleInstructions::concurrency_only(
+                max_concurrency,
+                config_tools_enabled,
+            ));
         }
         // `sibling_wake` lifts the ancestor-only wake rule the bundled subagent text states.
         let base = if config.sibling_wake && !is_root {
@@ -225,11 +251,12 @@ pub(crate) fn resolve_usage_hints_with_polling_modes(
             base.to_owned()
         };
         Some(MultiAgentRoleInstructions::Composed {
+            version: multi_agent_messages.role_version,
             base,
-            marked: message.catalog_override().is_some(),
             omit_update_plan_instructions,
-            max_concurrency: config.max_concurrent_threads_per_session,
+            max_concurrency,
             agent_polling_enabled,
+            config_tools_enabled,
             wait_agent_enabled: config.wait_agent_enabled,
             expose_model_overrides: config.expose_spawn_agent_model_overrides,
             is_root,
@@ -258,7 +285,7 @@ pub(crate) fn resolve_usage_hints_with_polling_modes(
 pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<MultiAgentMode> {
     let turn_context = step_context.turn.as_ref();
     let settings = &step_context.settings;
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+    if !turn_context.multi_agent_version.uses_v2_runtime() {
         return None;
     }
 
@@ -273,7 +300,7 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
         .multi_agent_mode_hint_text
         .as_deref()
         .or(multi_agent_messages.hint);
-    let multi_agent_mode = match hint {
+    let mut multi_agent_mode = match hint {
         Some(text) => MultiAgentMode::Custom(text.to_owned()),
         None => {
             let (message, builtin) =
@@ -289,9 +316,7 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
                 let policy = message
                     .text()
                     .replace("collaboration tools", "multi-agent tools");
-                MultiAgentMode::Custom(format!(
-                    "\n{policy}\n\n{HOSTED_MULTI_AGENT_SKILL_GUIDANCE}\n"
-                ))
+                MultiAgentMode::Custom(format!("\n{policy}"))
             } else {
                 match message {
                     ResolvedMessage::Catalog(text) => MultiAgentMode::Custom(text.to_owned()),
@@ -300,6 +325,15 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
             }
         }
     };
+
+    if config.disable_native_tools
+        && let MultiAgentMode::Custom(text) = &mut multi_agent_mode
+        && !text.contains(HOSTED_MULTI_AGENT_SKILL_GUIDANCE)
+    {
+        text.push_str(if text.is_empty() { "\n" } else { "\n\n" });
+        text.push_str(HOSTED_MULTI_AGENT_SKILL_GUIDANCE);
+        text.push('\n');
+    }
 
     match &turn_context.session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })

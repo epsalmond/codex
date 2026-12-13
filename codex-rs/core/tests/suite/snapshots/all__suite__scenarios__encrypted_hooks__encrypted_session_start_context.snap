@@ -1,0 +1,50 @@
+---
+source: core/tests/suite/scenarios_encrypted_hooks.rs
+expression: "context_snapshot::format_request_history_snapshot(\"A synchronous MCP SessionStart hook returns a public status and marked memory. The status appears in the hook preview, and the named encrypted tool output reaches sampling before the user message and survives a cold resume.\",\n&requests, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
+---
+Scenario: A synchronous MCP SessionStart hook returns a public status and marked memory. The status appears in the hook preview, and the named encrypted tool output reaches sampling before the user message and survives a cold resume.
+
+## Window 1
+-- request 1 (turn) --
+00:additional_tools/developer (2; hash=076484e16a7f399e):
+        - namespace/functions; hash=8d0425055657aa97
+          - custom/exec
+          - function/exec_terminate
+          - function/request_user_input_async
+          - function/list_agent_models
+          - function/close_agents
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+01:message/developer:
+    <MODEL_INSTRUCTIONS>
+02:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - mcp__memory: Use these tools to exercise the rmcp test server.
+        - message_user: Ask the user questions.
+        </tools>
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
+    <ENVIRONMENT_CONTEXT>
+06:message/developer:
+    Lookup completed
+07:function_call_output/mcp__memory.encrypted_output:<encrypted_content>
+08:message/user:
+    Load the context.
+09:configuration_update:reasoning={"effort":"low"}
+-- request 2 (turn) --
+10:message/assistant:
+    Context loaded.
+11:message/user:
+    <ENVIRONMENT_CONTEXT>
+12:message/user:
+    Use the context again.
+13:configuration_update:reasoning={"effort":"low"}

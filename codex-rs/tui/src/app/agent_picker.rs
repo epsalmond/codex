@@ -13,6 +13,7 @@ use crate::bottom_pane::SelectionDescriptionLayout;
 use crate::bottom_pane::SelectionRowDisplay;
 use crate::bottom_pane::SelectionSearchActivation;
 use crate::bottom_pane::SelectionSecondaryAction;
+use crate::multi_agents::CollabHistoryCell;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadListParams;
@@ -32,16 +33,90 @@ pub(super) const AGENT_PICKER_VIEW_ID: &str = "agent-picker";
 const AGENT_PICKER_PAGE_SIZE: u32 = 100;
 const AGENT_PICKER_MAX_THREADS: usize = 1_000;
 
+impl ThreadView {
+    fn refresh_collab_rows(&mut self, mut overlay: Option<&mut Overlay>) -> bool {
+        let cells = &mut self.transcript_cells;
+        let mut changed = false;
+        for index in 0..cells.len() {
+            let Some(updated) = cells[index]
+                .as_any()
+                .downcast_ref::<CollabHistoryCell>()
+                .and_then(|cell| cell.refreshed(|id| self.chat_widget.collab_agent_metadata(id)))
+            else {
+                continue;
+            };
+            let replacement: Arc<dyn HistoryCell> = Arc::new(updated);
+            let range = index..index + 1;
+            self.transcript_view
+                .replace_range(cells, range.clone(), &replacement);
+            self.native_history
+                .consolidate(&cells[range.clone()], &replacement);
+            if let Some(Overlay::Transcript(overlay)) = overlay.as_deref_mut() {
+                overlay.consolidate_cells(range, Arc::clone(&replacement));
+            }
+            cells[index] = replacement;
+            changed = true;
+        }
+        changed
+    }
+}
+
 impl App {
+    pub(super) fn prepare_collab_history(
+        &mut self,
+        app_server: &AppServerSession,
+        cell: &mut dyn HistoryCell,
+    ) {
+        let Some(cell) = cell.as_any_mut().downcast_mut::<CollabHistoryCell>() else {
+            return;
+        };
+        // A refresh can finish between queuing and inserting a history cell.
+        if let Some(updated) = cell.refreshed(|id| self.chat_widget.collab_agent_metadata(id)) {
+            *cell = updated;
+        }
+        if !self.reconnect.offline
+            && let Some(root) = self.primary_thread_id
+            && cell.needs_names()
+            && (self.initial_history_replay_buffer.is_some()
+                || !self.threads.agent_navigation.queue_picker_refresh(root))
+        {
+            self.refresh_agent_picker_threads(app_server, root);
+        }
+    }
+
+    pub(super) fn refresh_collab_history(&mut self) {
+        let mut changed = false;
+        let selected = self.thread_views.current_key();
+        let metadata = Arc::clone(&self.chat_widget.collab_agent_metadata);
+        for (key, view) in self
+            .thread_views
+            .iter_including_voice_mut(&mut self.background_voice)
+        {
+            if view.parked.is_some() && key != selected {
+                continue;
+            }
+            if let (Some(selected), Some(key)) = (selected, key)
+                && key.backend_id != selected.backend_id
+            {
+                continue;
+            }
+            view.chat_widget.collab_agent_metadata = Arc::clone(&metadata);
+            changed |= view.refresh_collab_rows(self.overlay.as_mut().filter(|_| key == selected));
+        }
+        if changed {
+            self.chat_widget.request_redraw();
+        }
+    }
+
     pub(super) fn refresh_agent_picker_threads(
         &mut self,
         app_server: &AppServerSession,
         root: ThreadId,
     ) {
-        let Some(request_id) = self.agent_navigation.begin_picker_refresh(root) else {
+        let Some(request_id) = self.threads.agent_navigation.begin_picker_refresh(root) else {
             return;
         };
-        let status_revisions = self.agent_navigation.status_revision_snapshot();
+        let status_revisions = self.threads.agent_navigation.status_revision_snapshot();
         let request_handle = app_server.request_handle();
         let app_event_tx = self.app_event_tx.clone();
         tokio::spawn(async move {
@@ -94,11 +169,17 @@ impl App {
                             .collect();
                         listed += page_threads.len();
                         if archived {
-                            refresh.archived_thread_ids.extend(
-                                page_threads
-                                    .into_iter()
-                                    .filter_map(|thread| ThreadId::from_string(&thread.id).ok()),
-                            );
+                            for thread in page_threads {
+                                if let Ok(id) = ThreadId::from_string(&thread.id) {
+                                    refresh.archived_threads.insert(
+                                        id,
+                                        crate::multi_agents::AgentMetadata {
+                                            agent_nickname: thread.agent_nickname,
+                                            agent_role: thread.agent_role,
+                                        },
+                                    );
+                                }
+                            }
                         } else {
                             refresh.threads.extend(page_threads);
                         }
@@ -127,6 +208,7 @@ impl App {
     /// Listed ones whose status changed mid-request wait for the next refresh.
     fn close_unconfirmed_unloads(&mut self, returned: &HashSet<ThreadId>) {
         let unconfirmed = self
+            .threads
             .agent_navigation
             .unload_checks
             .iter()
@@ -134,7 +216,10 @@ impl App {
             .filter(|thread_id| !returned.contains(thread_id))
             .collect::<Vec<_>>();
         for thread_id in unconfirmed {
-            self.agent_navigation.unload_checks.remove(&thread_id);
+            self.threads
+                .agent_navigation
+                .unload_checks
+                .remove(&thread_id);
             self.mark_agent_picker_thread_closed(thread_id);
         }
     }
@@ -148,18 +233,25 @@ impl App {
         if self.primary_thread_id != Some(root) {
             return;
         }
-        let generation = self.agent_navigation.begin_picker_preview_generation(root);
+        let generation = self
+            .threads
+            .agent_navigation
+            .begin_picker_preview_generation(root);
         let mut candidate_count = 0;
         let mut requests = Vec::new();
         for thread_id in thread_ids {
-            if thread_id == root || self.agent_navigation.get(&thread_id).is_none() {
+            if thread_id == root || self.threads.agent_navigation.get(&thread_id).is_none() {
                 continue;
             }
             if candidate_count >= AGENT_PICKER_MAX_THREADS {
                 break;
             }
             candidate_count += 1;
-            if let Some(revision) = self.agent_navigation.begin_preview_backfill(thread_id) {
+            if let Some(revision) = self
+                .threads
+                .agent_navigation
+                .begin_preview_backfill(thread_id)
+            {
                 requests.push((thread_id, revision));
             }
         }
@@ -171,6 +263,7 @@ impl App {
         let app_event_tx = self.app_event_tx.clone();
         let semaphore = Arc::clone(
             &self
+                .threads
                 .agent_navigation
                 .picker_state
                 .preview_backfill_semaphore,
@@ -197,8 +290,13 @@ impl App {
                                 )
                                 .await
                                 .map(|response| {
+                                    let turns = response
+                                        .data
+                                        .into_iter()
+                                        .map(|turn| turn.turn)
+                                        .collect::<Vec<_>>();
                                     super::agent_picker_status::latest_completed_response_preview(
-                                        &response.data,
+                                        &turns,
                                     )
                                 })
                                 .map_err(|error| error.to_string()),
@@ -227,9 +325,11 @@ impl App {
         result: Result<AgentPickerThreadRefresh, String>,
     ) -> Option<PendingLink> {
         let completion = self
+            .threads
             .agent_navigation
             .finish_picker_refresh(root, request_id)?;
         let pending_link = self
+            .threads
             .sidebars
             .get_mut(&Some(root))
             .and_then(|pane| pane.agents.pending_link.take());
@@ -241,7 +341,9 @@ impl App {
             Err(err) => {
                 tracing::warn!(%err, "failed to refresh agent picker descendants");
                 self.close_unconfirmed_unloads(/*returned*/ &HashSet::new());
-                self.agent_navigation.prune_untracked_picker_exclusions();
+                self.threads
+                    .agent_navigation
+                    .prune_untracked_picker_exclusions();
                 if completion.follow_up_requested {
                     self.refresh_agent_picker_threads(app_server, root);
                 }
@@ -266,12 +368,14 @@ impl App {
                 );
             }
             let live = self
+                .threads
                 .thread_event_channels
                 .get(&thread_id)
                 .is_some_and(|channel| channel.attachment() == ThreadEventAttachment::Live);
-            let previous = self.agent_navigation.get(&thread_id);
+            let previous = self.threads.agent_navigation.get(&thread_id);
             let is_running = matches!(thread.status, ThreadStatus::Active { .. });
             let status_unchanged = self
+                .threads
                 .agent_navigation
                 .status_revision_matches(thread_id, &status_revisions);
             let update_liveness = status_unchanged && (previous.is_none() || !is_running);
@@ -296,11 +400,24 @@ impl App {
             if status_unchanged {
                 confirmed_unloads.push(thread_id);
             }
-            if edge_status.is_none() && !is_closed && previous.is_some_and(|entry| entry.is_closed)
+            if edge_status.is_none()
+                && !is_closed
+                && let Some(closed) = previous.filter(|entry| entry.is_closed)
             {
+                // The child may have closed while discovery was in flight. Its name is
+                // still useful, even though the list cannot reopen it.
+                if closed.agent_nickname.is_none() && thread.agent_nickname.is_some() {
+                    let role = closed.agent_role.clone().or(thread.agent_role);
+                    self.upsert_agent_picker_thread(
+                        thread_id,
+                        thread.agent_nickname,
+                        role,
+                        /*is_closed*/ true,
+                    );
+                }
                 // An idle-evicted child reloads under the same id when it gets a follow-up.
                 if status_unchanged && is_running {
-                    self.agent_navigation.mark_running(thread_id);
+                    self.threads.agent_navigation.mark_running(thread_id);
                 }
                 continue;
             }
@@ -312,34 +429,54 @@ impl App {
                 .agent_role
                 .or_else(|| previous.and_then(|entry| entry.agent_role.clone()));
             if thread.can_accept_direct_input == Some(false) {
-                self.agent_navigation.mark_parent_owned(thread_id);
+                self.threads.agent_navigation.mark_parent_owned(thread_id);
             }
-            self.agent_navigation.mark_subagent(thread_id);
+            self.threads.agent_navigation.mark_subagent(thread_id);
             self.upsert_agent_picker_thread(thread_id, agent_nickname, agent_role, is_closed);
-            self.agent_navigation.set_agent_path(thread_id, agent_path);
+            self.threads
+                .agent_navigation
+                .set_agent_path(thread_id, agent_path);
             if status_unchanged {
                 if matches!(thread.status, ThreadStatus::SystemError) {
-                    self.agent_navigation
+                    self.threads
+                        .agent_navigation
                         .set_error_from_discovery(thread_id, /*is_error*/ true);
                 } else if is_running {
-                    self.agent_navigation
+                    self.threads
+                        .agent_navigation
                         .set_error_from_discovery(thread_id, /*is_error*/ false);
                 }
             }
             if !live && update_liveness {
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .set_running_from_discovery(thread_id, is_running);
             } else if status_unchanged && is_running {
                 // Liveness stays with live events, but a running child is never hidden.
-                self.agent_navigation.restore_dismissed_thread(thread_id);
+                self.threads
+                    .agent_navigation
+                    .restore_dismissed_thread(thread_id);
             }
-            if sidebar_agent && !live && (is_running || thread.status == ThreadStatus::SystemError)
-            {
+            if sidebar_agent && !live {
                 self.seed_discovered_sidebar_agent(root, thread_id, &thread.status);
             }
         }
 
-        for thread_id in refresh.archived_thread_ids {
+        for (thread_id, metadata) in refresh.archived_threads {
+            // Archived children can label old rows without joining the picker.
+            if metadata.agent_nickname.is_some()
+                && self
+                    .chat_widget
+                    .collab_agent_metadata(thread_id)
+                    .agent_nickname
+                    .is_none()
+            {
+                self.chat_widget.set_collab_agent_metadata(
+                    thread_id,
+                    metadata.agent_nickname,
+                    metadata.agent_role,
+                );
+            }
             if !completion.visibility_changed_threads.contains(&thread_id) {
                 self.update_agent_picker_thread_visibility(
                     thread_id,
@@ -348,17 +485,32 @@ impl App {
             }
         }
         for thread_id in confirmed_unloads {
-            self.agent_navigation.unload_checks.remove(&thread_id);
+            self.threads
+                .agent_navigation
+                .unload_checks
+                .remove(&thread_id);
         }
         self.close_unconfirmed_unloads(&returned);
-        self.agent_navigation.prune_untracked_picker_exclusions();
+        self.threads
+            .agent_navigation
+            .prune_untracked_picker_exclusions();
+
+        self.refresh_collab_history();
+        let mut pending_link = pending_link.filter(|link| link.backend == app_server.backend_id());
         if completion.follow_up_requested {
+            if pending_link
+                .as_ref()
+                .is_some_and(|link| !self.is_confirmed_sidebar_agent(root, link.agent))
+                && let Some(pane) = self.threads.sidebars.get_mut(&Some(root))
+            {
+                pane.agents.pending_link = pending_link.take();
+            }
             self.refresh_agent_picker_threads(app_server, root);
         }
         self.refresh_agent_picker_pending_jobs(
             app_server,
             root,
-            self.agent_navigation.tracked_thread_ids(),
+            self.threads.agent_navigation.tracked_thread_ids(),
         );
 
         // Also syncs the active agent label and pending approvals before updating rows.
@@ -368,10 +520,11 @@ impl App {
             self.refresh_agent_picker_previews(
                 app_server,
                 root,
-                self.agent_navigation.tracked_thread_ids(),
+                self.threads.agent_navigation.tracked_thread_ids(),
             );
         }
-        pending_link.filter(|link| link.backend == app_server.backend_id())
+        self.chat_widget.request_redraw();
+        pending_link.filter(|link| self.is_confirmed_sidebar_agent(root, link.agent))
     }
 
     pub(super) fn apply_agent_picker_previews(
@@ -382,6 +535,7 @@ impl App {
     ) {
         if self.primary_thread_id != Some(root)
             || !self
+                .threads
                 .agent_navigation
                 .picker_state
                 .preview_generation_matches(root, generation)
@@ -400,7 +554,8 @@ impl App {
                     tracing::warn!(%error, %thread_id, "failed to load subagent response preview");
                 }
             }
-            self.agent_navigation
+            self.threads
+                .agent_navigation
                 .finish_preview_backfill(root, generation, thread_id, revision, result);
         }
         self.update_agent_picker_rows_if_present();
@@ -411,10 +566,14 @@ impl App {
         selected: Option<usize>,
     ) -> SelectionViewParams {
         let mut initial_selected_idx = selected;
-        let pending_thread = self.agent_navigation.pending_approval_threads().next();
+        let pending_thread = self
+            .threads
+            .agent_navigation
+            .pending_approval_threads()
+            .next();
         let items = self.agent_picker_selection_items(|idx, thread_id| {
             if initial_selected_idx.is_none()
-                && pending_thread.or(self.active_thread_id) == Some(thread_id)
+                && pending_thread.or(self.active_thread_id()) == Some(thread_id)
             {
                 initial_selected_idx = Some(idx);
             }
@@ -450,7 +609,7 @@ impl App {
         &self,
         mut on_row: impl FnMut(usize, ThreadId),
     ) -> Vec<SelectionItem> {
-        let mut threads = self.agent_navigation.visible_threads();
+        let mut threads = self.threads.agent_navigation.visible_threads();
         if let Some(primary_idx) = threads
             .iter()
             .position(|(id, _)| self.primary_thread_id == Some(*id))
@@ -461,7 +620,7 @@ impl App {
         threads.sort_by_key(|(id, _)| {
             (
                 self.primary_thread_id != Some(*id),
-                !self.agent_navigation.pending_approvals.contains(id),
+                !self.threads.agent_navigation.pending_approvals.contains(id),
             )
         });
         threads
@@ -472,15 +631,20 @@ impl App {
                 let id = thread_id;
                 let is_primary = self.primary_thread_id == Some(thread_id);
                 let name = agent_picker_row_name(thread_id, entry, is_primary);
-                let name = if self.agent_navigation.pending_approvals.contains(&thread_id) {
+                let name = if self
+                    .threads
+                    .agent_navigation
+                    .pending_approvals
+                    .contains(&thread_id)
+                {
                     format!("{name} (needs approval)")
                 } else {
                     name
                 };
-                let details = self.agent_navigation.picker_details(&thread_id);
+                let details = self.threads.agent_navigation.picker_details(&thread_id);
                 let is_error = details.is_some_and(|details| details.is_error);
                 let status = picker_status_label(entry.is_closed, entry.is_running, is_error);
-                let pending_jobs = self.agent_navigation.pending_jobs(&thread_id);
+                let pending_jobs = self.threads.agent_navigation.pending_jobs(&thread_id);
                 let status_label = if !entry.is_closed
                     && !entry.is_running
                     && (status == "idle" || pending_jobs.is_some_and(|jobs| !jobs.is_empty()))
@@ -517,7 +681,7 @@ impl App {
                         || Box::<dyn crate::render::renderable::Renderable>::from(row_details),
                     ),
                     category_tag: Some(status_label),
-                    is_current: self.active_thread_id == Some(thread_id),
+                    is_current: self.active_thread_id() == Some(thread_id),
                     actions: vec![Box::new(move |tx| {
                         tx.send(AppEvent::SelectAgentThread(id));
                     })],
@@ -549,28 +713,33 @@ impl App {
         thread_id: ThreadId,
         notification: &ServerNotification,
     ) {
-        if self.agent_navigation.get(&thread_id).is_none() {
+        if self.threads.agent_navigation.get(&thread_id).is_none() {
             return;
         };
         match notification {
             ServerNotification::ThreadPendingCompletionsChanged(_) => {
-                self.agent_navigation.set_pending_jobs(thread_id, None);
+                self.threads
+                    .agent_navigation
+                    .set_pending_jobs(thread_id, None);
                 self.app_event_tx
                     .send(AppEvent::AgentPickerPendingJobsNeeded(thread_id));
             }
             ServerNotification::TurnStarted(_) => {
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .set_error(thread_id, /*is_error*/ false);
                 // A turn consumes delivered results; relist once it ends.
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .set_pending_jobs(thread_id, /*jobs*/ None);
             }
             ServerNotification::TurnCompleted(completed) => {
                 if let Some(snapshot) = &completed.context_usage {
-                    self.agent_navigation
+                    self.threads
+                        .agent_navigation
                         .set_context_snapshot(thread_id, snapshot.clone());
                 }
-                self.agent_navigation.set_error(
+                self.threads.agent_navigation.set_error(
                     thread_id,
                     matches!(completed.turn.status, TurnStatus::Failed),
                 );
@@ -578,7 +747,7 @@ impl App {
                     self.app_event_tx
                         .send(AppEvent::AgentPickerPendingJobsNeeded(thread_id));
                 }
-                let should_backfill = self.agent_navigation.note_completed_preview_turn(
+                let should_backfill = self.threads.agent_navigation.note_completed_preview_turn(
                     thread_id,
                     &completed.turn.id,
                     super::agent_picker_status::response_preview_for_turn(&completed.turn),
@@ -592,23 +761,29 @@ impl App {
                 }
             }
             ServerNotification::Error(error) if !error.will_retry => {
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .set_error(thread_id, /*is_error*/ true);
             }
             ServerNotification::ThreadClosed(_) => {
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .set_error(thread_id, /*is_error*/ false);
             }
             ServerNotification::ThreadStatusChanged(status) => match &status.status {
-                ThreadStatus::Active { .. } => self.agent_navigation.mark_running(thread_id),
-                ThreadStatus::Idle => self.agent_navigation.mark_stopped(thread_id),
+                ThreadStatus::Active { .. } => {
+                    self.threads.agent_navigation.mark_running(thread_id)
+                }
+                ThreadStatus::Idle => self.threads.agent_navigation.mark_stopped(thread_id),
                 ThreadStatus::SystemError => {
-                    self.agent_navigation.mark_stopped(thread_id);
-                    self.agent_navigation
+                    self.threads.agent_navigation.mark_stopped(thread_id);
+                    self.threads
+                        .agent_navigation
                         .set_error(thread_id, /*is_error*/ true);
                 }
                 ThreadStatus::NotLoaded
                     if !self
+                        .threads
                         .thread_event_channels
                         .get(&thread_id)
                         .is_some_and(|channel| {
@@ -617,14 +792,15 @@ impl App {
                 {
                     // Idle children are unloaded but stay open; a close also unloads them.
                     // Only the backend's spawn edges tell the two apart, so re-read them.
-                    self.agent_navigation.note_unloaded(thread_id);
+                    self.threads.agent_navigation.note_unloaded(thread_id);
                     self.app_event_tx.send(AppEvent::RefreshAgentPickerThreads);
                 }
                 ThreadStatus::NotLoaded => {}
             },
             ServerNotification::ThreadTokenUsageUpdated(usage) => {
                 if let Some(snapshot) = &usage.context_usage {
-                    self.agent_navigation
+                    self.threads
+                        .agent_navigation
                         .set_context_snapshot(thread_id, snapshot.clone());
                 }
                 let context_usage = (usage.token_usage.last.total_tokens >= 0).then_some(
@@ -636,12 +812,16 @@ impl App {
                             .filter(|window| *window > 0),
                     },
                 );
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .set_context_usage(thread_id, context_usage);
             }
             ServerNotification::ThreadReverted(_) => {
-                self.agent_navigation.clear_picker_details(thread_id);
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
+                    .clear_picker_details(thread_id);
+                self.threads
+                    .agent_navigation
                     .set_error(thread_id, /*is_error*/ false);
             }
             _ => {}
@@ -651,6 +831,7 @@ impl App {
     pub(super) fn refresh_agent_picker(&mut self) -> bool {
         self.sync_active_agent_label();
         let pending = self
+            .threads
             .agent_navigation
             .pending_approval_threads()
             .map(|id| self.thread_label(id))

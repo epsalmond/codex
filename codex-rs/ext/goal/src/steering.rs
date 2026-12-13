@@ -66,11 +66,10 @@ pub(crate) fn continuation_request(
         update_plan_enabled,
     )));
     TurnInputRequest::new(TurnInput::ResponseItem(steering)).with_additional_context(
-        [(
+        std::collections::BTreeMap::from([(
             GOAL_OBJECTIVE_CONTEXT.to_owned(),
             AdditionalContextEntry::new(goal.objective.clone(), AdditionalContextKind::Untrusted),
-        )]
-        .into(),
+        )]),
     )
 }
 

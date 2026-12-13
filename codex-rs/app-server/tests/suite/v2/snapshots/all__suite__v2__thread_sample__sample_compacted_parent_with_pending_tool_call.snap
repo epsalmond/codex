@@ -11,9 +11,13 @@ Scenario: A child samples a compacted parent while a tool call is pending. The p
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Initial turn
 
 ## Window 2 (after request 1: settings changed (parallel_tool_calls, tools))
@@ -23,52 +27,64 @@ Scenario: A child samples a compacted parent while a tool call is pending. The p
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Initial turn
-04:function_call/unknown_tool:{}
-05:function_call_output:unsupported call: unknown_tool
-06:message/user:
+06:function_call/unknown_tool:{}
+07:function_call_output:unsupported call: unknown_tool
+08:message/user:
     <SUMMARIZATION_PROMPT>
 
-## Window 3 (after request 2: input diverged at item 04, settings changed (parallel_tool_calls, tools))
+## Window 3 (after request 2: input diverged at item 06, settings changed (parallel_tool_calls, tools))
 -- request 3 (request; Parent requests a tool) --
 00:message/developer:
     Help the user with their task.
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    Initial turn
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    Initial turn
+06:message/user:
     <COMPACTION_SUMMARY>
     Mid-turn compaction summary
 -- request 4 (request; Child samples the open turn) --
-05:function_call/parent_tool:{}
-06:function_call_output:aborted
-07:message/developer:
+07:function_call/parent_tool:{}
+08:function_call_output:aborted
+09:message/developer:
     <thread_snapshot>
     This snapshot is a copy of the source thread’s history taken while its turn was still running. Making th...ding at capture may appear as "aborted" in this copy. [hash=2c3f1d1da57b6493]
     </thread_snapshot>
-08:message/user:
+10:message/user:
     Predict
 
-## Window 4 (after request 4: input diverged at item 06)
+## Window 4 (after request 4: input diverged at item 08)
 -- request 5 (request; Parent receives the tool result) --
 00:message/developer:
     Help the user with their task.
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    Initial turn
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    Initial turn
+06:message/user:
     <COMPACTION_SUMMARY>
     Mid-turn compaction summary
-05:function_call/parent_tool:{}
-06:function_call_output:parent tool result
+07:function_call/parent_tool:{}
+08:function_call_output:parent tool result

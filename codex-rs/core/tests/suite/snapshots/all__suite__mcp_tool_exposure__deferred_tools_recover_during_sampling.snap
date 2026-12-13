@@ -12,16 +12,20 @@ Scenario: Deferred namespaces appear after Apps recovers between sampling reques
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     use an app after it recovers
 -- request 2 (turn; Apps recovered) --
-04:function_call/request_user_input:{"questions":[{"header":"Continue","id":"continue","options":[{"description":"Continue the test.","label...:"No"}],"question":"Continue after Apps recovers?"}]} [hash=31004ebd8cd711b2]
-05:function_call_output:{"answers":{"continue":{"answers":["Yes (Recommended)"]}}}
-06:message/developer[2]:
+06:function_call/request_user_input:{"questions":[{"header":"Continue","id":"continue","options":[{"description":"Continue the test.","label...:"No"}],"question":"Continue after Apps recovers?"}]} [hash=31004ebd8cd711b2]
+07:function_call_output:{"answers":{"continue":{"answers":["Yes (Recommended)"]}}}
+08:message/developer[2]:
     [01] <APPS_INSTRUCTIONS>
     [02] <tools>
         Added deferred tool namespaces:

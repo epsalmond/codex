@@ -40,7 +40,8 @@ impl App {
         let thread_ids: Vec<_> = thread_ids
             .into_iter()
             .filter(|thread_id| {
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .get(thread_id)
                     .is_some_and(|entry| !entry.is_closed)
             })
@@ -51,7 +52,10 @@ impl App {
         let thread_ids: Vec<_> = thread_ids
             .into_iter()
             .map(|thread_id| {
-                let request = self.agent_navigation.begin_pending_jobs_request(thread_id);
+                let request = self
+                    .threads
+                    .agent_navigation
+                    .begin_pending_jobs_request(thread_id);
                 (thread_id, request)
             })
             .collect();
@@ -106,6 +110,7 @@ impl App {
         }
         for (thread_id, request, result) in results {
             if !self
+                .threads
                 .agent_navigation
                 .pending_jobs_request_matches(thread_id, request)
             {
@@ -116,7 +121,9 @@ impl App {
                     tracing::debug!(%error, %thread_id, "failed to list subagent pending jobs");
                 })
                 .ok();
-            self.agent_navigation.set_pending_jobs(thread_id, jobs);
+            self.threads
+                .agent_navigation
+                .set_pending_jobs(thread_id, jobs);
         }
         self.update_agent_picker_rows_if_present();
     }

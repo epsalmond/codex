@@ -62,6 +62,7 @@ async fn resumed_child_keeps_saved_compaction_limit(
                 description: "Wait for a context settings update.".into(),
                 input_schema: serde_json::json!({"type": "object", "properties": {}}),
                 defer_loading: false,
+                output_schema: None,
             })],
             ..StartThreadOptions::new(initial.config.clone())
         })

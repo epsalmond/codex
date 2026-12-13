@@ -2,32 +2,20 @@
 source: core/tests/suite/scenarios_guardian_direct_review.rs
 expression: snapshot
 ---
-Scenario: Live and direct Guardian review of a patch; direct approval leaves the file unchanged.
+Scenario: Live and direct Guardian review of a hook-rewritten patch; direct approval leaves the file unchanged.
 
 ## Window 1
 -- request 1 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
+01:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
-
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    Child agents can also spawn their own sub-agents.
-    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
-
-    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
-
-    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
-
-    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
-
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
 04:message/user:
@@ -37,8 +25,8 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
 
 ## Window 2 (after request 1: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 2 (turn) --
-00:additional_tools/developer (1; hash=026ce04e46e08f33):
-        - namespace/functions; hash=5adf265713935e0d
+00:additional_tools/developer (1; hash=<EXEC_SCHEMA_HASH>):
+        - namespace/functions; hash=<EXEC_SCHEMA_HASH>
           - custom/exec
           - function/wait
 01:message/developer:
@@ -65,6 +53,7 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
 
     [06]
         [2] tool apply_patch call: *** Begin Patch
+        *** Environment ID: <ENVIRONMENT>
         *** Update File: guardian-direct.txt
         @@
         -before
@@ -96,7 +85,7 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
           "files": [
             "<CWD>/guardian-direct.txt"
           ],
-          "patch": "*** Begin Patch\\n*** Update File: guardian-direct.txt\\n@@\\n-before\\n+after\\n*** End Patch",
+          "patch": "*** Begin Patch\\n*** Update File: guardian-direct.txt\\n@@\\n-before\\n+hook-rewritten\\n*** End Patch",
           "tool": "apply_patch"
         }
 
@@ -107,26 +96,14 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
 -- request 3 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
+01:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 02:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
-
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    Child agents can also spawn their own sub-agents.
-    <OMITTED 18 LINES; ~281 TOKENS; hash=1a48f6339074b3b5>
-
-    Child results arrive as new turns; when you're waiting only on children, end your turn with a short status.
-
-    Agents you spawn report to you only through `report_to_parent`: `FINAL_ANSWER` when done, `BLOCKED` when...one, if any, only when an agent genuinely needs that. [hash=1abc2bf4a9f489af]
-
-    There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
-
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
 04:message/user:
@@ -134,6 +111,7 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
 05:message/user:
     Change guardian-direct.txt from before to after.
 06:custom_tool_call/apply_patch:*** Begin Patch
+    *** Environment ID: <ENVIRONMENT>
     *** Update File: guardian-direct.txt
     @@
     -before
@@ -145,8 +123,8 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
 
 ## Window 4 (after request 3: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 4 (turn) --
-00:additional_tools/developer (1; hash=026ce04e46e08f33):
-        - namespace/functions; hash=5adf265713935e0d
+00:additional_tools/developer (1; hash=<EXEC_SCHEMA_HASH>):
+        - namespace/functions; hash=<EXEC_SCHEMA_HASH>
           - custom/exec
           - function/wait
 01:message/developer:
@@ -173,6 +151,7 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
 
     [06]
         [2] tool apply_patch call: *** Begin Patch
+        *** Environment ID: <ENVIRONMENT>
         *** Update File: guardian-direct.txt
         @@
         -before
@@ -204,7 +183,7 @@ Scenario: Live and direct Guardian review of a patch; direct approval leaves the
           "files": [
             "<CWD>/guardian-direct.txt"
           ],
-          "patch": "*** Begin Patch\\n*** Update File: guardian-direct.txt\\n@@\\n-before\\n+after\\n*** End Patch",
+          "patch": "*** Begin Patch\\n*** Update File: guardian-direct.txt\\n@@\\n-before\\n+hook-rewritten\\n*** End Patch",
           "tool": "apply_patch"
         }
 

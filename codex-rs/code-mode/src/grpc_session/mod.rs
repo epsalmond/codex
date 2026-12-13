@@ -75,8 +75,15 @@ where
     }
 }
 
-#[derive(Clone)]
-struct SessionAdmission;
+/// Request extension for calls with special host lifecycle requirements.
+/// Untagged calls need a running host and keep it active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcCallKind {
+    /// Opens a session and may start or replace the host.
+    Admission,
+    /// Samples a running host without extending its lifetime.
+    Observation,
+}
 
 const SHUTDOWN_ERROR: &str = "code mode session is shutting down";
 const ROUTE_HEADER: &str = "x-code-mode-route";
@@ -207,7 +214,7 @@ impl GrpcCodeModeSessionProvider {
                         }
                     },
                 });
-                request.extensions_mut().insert(SessionAdmission);
+                request.extensions_mut().insert(GrpcCallKind::Admission);
                 inject_span_traceparent(&mut request, &open_session_span);
                 let result = async {
                     let response = client.as_ref().clone().open_session(request).await?;
@@ -287,6 +294,7 @@ impl GrpcCodeModeSessionProvider {
 
         let inner = Arc::new(SessionInner {
             catalog: opened.supports_catalog_revision.then(Default::default),
+            supports_tool_catalog_signature: opened.supports_tool_catalog_signature,
             id: opened.session_id,
             terminal_ready_supported: opened.terminal_ready_supported,
             output_truncation,
@@ -436,6 +444,7 @@ impl Drop for GrpcCodeModeSession {
 
 pub(super) struct SessionInner {
     catalog: Option<Arc<tokio::sync::Mutex<crate::tool_catalog::Catalog>>>,
+    supports_tool_catalog_signature: bool,
     pub(super) id: String,
     terminal_ready_supported: bool,
     output_truncation: CodeModeOutputTruncation,

@@ -9,7 +9,9 @@ use super::*;
 impl App {
     pub(super) fn dismiss_inactive_subagents(&mut self) {
         if let Some(root) = self.primary_thread_id {
-            self.agent_navigation.dismiss_inactive_subagents(root);
+            self.threads
+                .agent_navigation
+                .dismiss_inactive_subagents(root);
             self.update_agent_picker_rows_if_present();
         }
     }
@@ -23,7 +25,7 @@ impl App {
         let Some(root) = self.primary_thread_id else {
             return Ok(());
         };
-        if thread_id == root || self.agent_navigation.get(&thread_id).is_none() {
+        if thread_id == root || self.threads.agent_navigation.get(&thread_id).is_none() {
             return Ok(());
         }
         let selected_idx = self
@@ -40,7 +42,8 @@ impl App {
         // transcript outside the subtree before the backend stops it.
         self.select_agent_thread_and_discard_side(tui, app_server, root)
             .await?;
-        if self.active_thread_id != Some(root) || self.current_displayed_thread_id() != Some(root) {
+        if self.active_thread_id() != Some(root) || self.current_displayed_thread_id() != Some(root)
+        {
             return Ok(());
         }
         if let Err(error) = app_server.thread_archive(thread_id).await {
@@ -51,7 +54,7 @@ impl App {
         // The backend closed the agent subtree; descendants follow their archive notifications.
         self.mark_agent_picker_thread_closed(thread_id);
         self.set_agent_picker_thread_visibility(thread_id, AgentPickerThreadVisibility::Hidden);
-        if !self.agent_navigation.queue_picker_refresh(root) {
+        if !self.threads.agent_navigation.queue_picker_refresh(root) {
             self.refresh_agent_picker_threads(app_server, root);
         }
         let mut params = self.agent_picker_selection_view_params(selected_idx);
@@ -74,7 +77,7 @@ impl App {
         let Some(root) = self.primary_thread_id else {
             return Ok(());
         };
-        let targets = self.agent_navigation.idle_close_targets(root);
+        let targets = self.threads.agent_navigation.idle_close_targets(root);
         if targets.is_empty() {
             self.chat_widget.add_info_message(
                 "No idle subagents to close.".to_string(),
@@ -83,10 +86,11 @@ impl App {
             return Ok(());
         }
         let closing = self
+            .threads
             .agent_navigation
             .session_subtree_threads(root, &targets);
         if self
-            .active_thread_id
+            .active_thread_id()
             .is_some_and(|thread_id| closing.contains(&thread_id))
             || self
                 .current_displayed_thread_id()
@@ -95,7 +99,7 @@ impl App {
             // As with the per-row close, leave the subtree before the backend stops it.
             self.select_agent_thread_and_discard_side(tui, app_server, root)
                 .await?;
-            if self.active_thread_id != Some(root)
+            if self.active_thread_id() != Some(root)
                 || self.current_displayed_thread_id() != Some(root)
             {
                 return Ok(());
@@ -116,7 +120,7 @@ impl App {
                 Err(error) => failures.push(format!("{error:#}")),
             }
         }
-        if !self.agent_navigation.queue_picker_refresh(root) {
+        if !self.threads.agent_navigation.queue_picker_refresh(root) {
             self.refresh_agent_picker_threads(app_server, root);
         }
         let subagents = |count: usize| if count == 1 { "subagent" } else { "subagents" };
@@ -158,13 +162,14 @@ impl App {
         thread_id: ThreadId,
         visibility: AgentPickerThreadVisibility,
     ) {
-        if matches!(visibility, AgentPickerThreadVisibility::Hidden) {
-            self.agent_navigation.mark_stopped(thread_id);
-            if let Some(channel) = self.thread_event_channels.get_mut(&thread_id) {
-                channel.mark_replay_only();
-            }
+        // Hiding a thread also stops it in the navigation state.
+        if matches!(visibility, AgentPickerThreadVisibility::Hidden)
+            && let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id)
+        {
+            channel.mark_replay_only();
         }
-        self.agent_navigation
+        self.threads
+            .agent_navigation
             .set_picker_thread_visibility(thread_id, visibility);
     }
 
@@ -173,10 +178,8 @@ impl App {
         app_server: &AppServerSession,
         notification: &ServerNotification,
     ) {
-        let visibility = match notification {
-            ServerNotification::ThreadArchived(_) => AgentPickerThreadVisibility::Hidden,
-            ServerNotification::ThreadUnarchived(_) => AgentPickerThreadVisibility::Visible,
-            _ => return,
+        let Some(visibility) = AgentPickerThreadVisibility::for_notification(notification) else {
+            return;
         };
         let ServerNotificationThreadTarget::Thread(thread_id) =
             server_notification_thread_target(notification)
@@ -184,10 +187,11 @@ impl App {
             return;
         };
         let refresh_uncached_thread = matches!(visibility, AgentPickerThreadVisibility::Visible)
-            && self.agent_navigation.get(&thread_id).is_none();
+            && self.threads.agent_navigation.get(&thread_id).is_none();
         if matches!(notification, ServerNotification::ThreadArchived(_))
-            && (self.side_threads.contains_key(&thread_id)
+            && (self.threads.side_threads.contains_key(&thread_id)
                 || self
+                    .threads
                     .sidebars
                     .values()
                     .any(|pane| pane.chat_tabs().choice_index(thread_id).is_some()))
@@ -200,7 +204,7 @@ impl App {
         // Archiving closes subagents in the backend, so they leave the session counts for good.
         if matches!(notification, ServerNotification::ThreadArchived(_))
             && self.primary_thread_id != Some(thread_id)
-            && self.agent_navigation.get(&thread_id).is_some()
+            && self.threads.agent_navigation.get(&thread_id).is_some()
         {
             self.mark_agent_picker_thread_closed(thread_id);
         }
@@ -208,6 +212,7 @@ impl App {
         if refresh_uncached_thread
             && let Some(primary_thread_id) = self.primary_thread_id
             && !self
+                .threads
                 .agent_navigation
                 .queue_picker_refresh(primary_thread_id)
         {

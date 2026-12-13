@@ -13,16 +13,19 @@ Settings:
   reasoning: {"context":"all_turns","summary":"auto"}
   store: false
   stream: true
+  stream_options: {"reasoning_summary_delivery":"sequential_cutoff"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=fc1bca171bffb161):
-        - namespace/functions; hash=efbfadd4bf34c0be
+00:additional_tools/developer (3; hash=61fd431b63114c69):
+        - namespace/functions; hash=69d1027714e4628f
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - function/view_image
+          - function/list_agent_models
           - function/close_agents
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=cca2961f50eb6eae
+        - namespace/message_user: Ask the user questions.; hash=153f54647537e468
+          - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -33,10 +36,10 @@ Settings:
 02:message/developer:
     <permissions instructions>
     Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`...ll commands are permitted. Network access is enabled. [hash=c134061cebb94a1b]
-    Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
+    Approval policy is currently never.
     </permissions instructions>
 03:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
     At the start of your turn, you are the active agent.
     You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
@@ -52,7 +55,7 @@ Settings:
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no...ve `fork_turns` unset or `"none"`.</multi_agent_role> [hash=7634be108ccad4c6]
 04:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 05:message/user:
@@ -83,14 +86,16 @@ Settings:
 ## Window 2 (after request 4: input diverged at item 01)
 Settings: same as window 1
 -- request 5 (turn) --
-00:additional_tools/developer (2; hash=fc1bca171bffb161):
-        - namespace/functions; hash=efbfadd4bf34c0be
+00:additional_tools/developer (3; hash=61fd431b63114c69):
+        - namespace/functions; hash=69d1027714e4628f
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - function/view_image
+          - function/list_agent_models
           - function/close_agents
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=cca2961f50eb6eae
+        - namespace/message_user: Ask the user questions.; hash=153f54647537e468
+          - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -105,10 +110,10 @@ Settings: same as window 1
 04:message/developer:
     <permissions instructions>
     Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`...ll commands are permitted. Network access is enabled. [hash=c134061cebb94a1b]
-    Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
+    Approval policy is currently never.
     </permissions instructions>
 05:message/developer:
-    You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
     At the start of your turn, you are the active agent.
     You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
@@ -124,7 +129,7 @@ Settings: same as window 1
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no... when doing so, leave `fork_turns` unset or `"none"`. [hash=e91c89a6be8f1b87]
+    Full-history forks (`fork_turns` set to `"all"`) inherit the parent model and reasoning effort and do no...ve `fork_turns` unset or `"none"`.</multi_agent_role> [hash=7634be108ccad4c6]
 06:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 07:message/user:

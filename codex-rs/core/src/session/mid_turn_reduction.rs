@@ -58,6 +58,8 @@ pub(super) fn subagent_context_limit_message(
     );
     let ask = match multi_agent_version {
         MultiAgentVersion::V2 => "Use `followup_task` to ask it",
+        // V3 has no `followup_task`; `send_message` starts a turn in an idle worker.
+        MultiAgentVersion::V3 => "Use `send_message` to ask it",
         MultiAgentVersion::V1 => "Use `send_input` to ask it",
         MultiAgentVersion::Disabled => "Ask it",
     };

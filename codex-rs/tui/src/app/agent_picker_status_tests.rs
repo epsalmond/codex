@@ -26,6 +26,7 @@ fn turn(id: &str, status: TurnStatus, items: Vec<ThreadItem>) -> Turn {
         completed_at: None,
         duration_ms: None,
         root_turn_id: None,
+        client_turn_id: None,
     }
 }
 

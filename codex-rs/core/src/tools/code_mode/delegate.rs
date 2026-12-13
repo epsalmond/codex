@@ -8,11 +8,12 @@ use crate::tools::context::ToolCallOrigin;
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSessionDelegate;
+use codex_code_mode::CodeModeToolResult;
 use codex_code_mode::NotificationFuture;
 use codex_code_mode::ToolInvocationFuture;
 use codex_protocol::ThreadId;
+use codex_tool_call_id::ToolCallId;
 use codex_utils_output_truncation::with_serialization_allowance;
-use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -314,7 +315,7 @@ impl CodeModeSessionDelegate for CodeModeCellDelegate {
         cancellation_token: CancellationToken,
     ) -> ToolInvocationFuture<'a> {
         Box::pin(async move {
-            let call_id = format!("{PUBLIC_TOOL_NAME}-{}", uuid::Uuid::new_v4());
+            let call_id = ToolCallId::from(format!("{PUBLIC_TOOL_NAME}-{}", uuid::Uuid::new_v4()));
             call_trace::received(
                 self.broker.thread_id,
                 &invocation.tool_name,
@@ -429,7 +430,7 @@ enum DispatchMessage {
         tracker: SharedTurnDiffTracker,
         dispatch_trace: Box<NestedToolDispatchTrace>,
         cancellation_token: CancellationToken,
-        response_tx: oneshot::Sender<Result<JsonValue, String>>,
+        response_tx: oneshot::Sender<Result<CodeModeToolResult, String>>,
     },
     Notify {
         call_id: String,

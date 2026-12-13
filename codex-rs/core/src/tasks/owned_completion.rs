@@ -8,6 +8,8 @@ use codex_protocol::error::Result as CodexResult;
 
 pub(super) enum PendingWorkCause {
     Mailbox,
+    /// Durable injected agent mail is already in history; the turn samples it from there.
+    RecordedMail,
     OwnedCompletion(Option<AgentAssignmentId>),
 }
 

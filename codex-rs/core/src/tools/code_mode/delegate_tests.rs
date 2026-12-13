@@ -8,6 +8,7 @@ use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSessionDelegate;
 use codex_code_mode::CodeModeToolKind;
+use codex_code_mode::CodeModeToolResult;
 use codex_tools::ToolName;
 use pretty_assertions::assert_eq;
 use tokio_util::sync::CancellationToken;
@@ -107,10 +108,7 @@ impl ToolExecutor<ToolInvocation> for TestHandler {
         })
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             Ok(Box::new(FunctionToolOutput::from_text(
                 probe_marker(&invocation.turn.sub_id, &invocation.tracker),
@@ -186,7 +184,7 @@ async fn detached_code_mode_callback_keeps_thread_id_on_dispatch_span() -> anyho
     .map_err(anyhow::Error::msg)?;
     assert_eq!(
         result,
-        serde_json::json!(probe_marker(&turn.sub_id, &tracker))
+        CodeModeToolResult::from(serde_json::json!(probe_marker(&turn.sub_id, &tracker)))
     );
     let records = records.lock().unwrap();
     let [(fields, has_turn_ancestor)] = records.as_slice() else {
@@ -316,7 +314,7 @@ async fn worker_lease_outlives_turn_and_releases_on_cell_close() -> anyhow::Resu
     .map_err(anyhow::Error::msg)?;
     assert_eq!(
         result,
-        serde_json::json!(probe_marker(&turn.sub_id, &tracker))
+        CodeModeToolResult::from(serde_json::json!(probe_marker(&turn.sub_id, &tracker)))
     );
 
     broker.close_cell(&cell_id);

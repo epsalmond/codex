@@ -6,22 +6,22 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=2c5684dede3a1a9c):
-        - namespace/functions; hash=c0e72eb3b93fb0da
+00:additional_tools/developer (2; hash=f1b5c6ecf4402e14):
+        - namespace/functions; hash=21dc5f09bcf2649d
           - custom/exec
-          - function/wait
-          - function/request_user_input
+          - function/exec_terminate
           - function/new_context
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
+          - function/list_agent_models
+          - function/close_agents
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
           - function/send_message
           - function/spawn_agent
-          - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[3]:
+02:message/developer[4]:
     [01] Coordinate the investigation.
     [02] <context_window_guidance>
         For tasks that may span context windows, use `notes` to maintain a concise checkpoint of the goal, decis... notes, but writes are limited to the current thread. [hash=3eea124e6983e23d]
@@ -34,11 +34,15 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
         </context_window_guidance>
     [03] <PERMISSIONS_INSTRUCTIONS>
+    [04] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:function_call_output/agent.thread_hint:Agent name: /root
     First context window id: <UUID 1>
     Current context window id: <UUID 1>
 04:message/developer:
-    You are /root. Coordinate the investigation.
+    <MULTI_AGENT_ROLE>
 05:message/developer:
     <MULTI_AGENT_MODE>
 06:message/user:
@@ -60,22 +64,22 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 2 (after request 3: input diverged at item 13)
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=2c5684dede3a1a9c):
-        - namespace/functions; hash=c0e72eb3b93fb0da
+00:additional_tools/developer (2; hash=f1b5c6ecf4402e14):
+        - namespace/functions; hash=21dc5f09bcf2649d
           - custom/exec
-          - function/wait
-          - function/request_user_input
+          - function/exec_terminate
           - function/new_context
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
+          - function/list_agent_models
+          - function/close_agents
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
           - function/send_message
           - function/spawn_agent
-          - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[3]:
+02:message/developer[4]:
     [01] Coordinate the investigation.
     [02] <context_window_guidance>
         For tasks that may span context windows, use `notes` to maintain a concise checkpoint of the goal, decis... notes, but writes are limited to the current thread. [hash=3eea124e6983e23d]
@@ -88,11 +92,15 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
         </context_window_guidance>
     [03] <PERMISSIONS_INSTRUCTIONS>
+    [04] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:function_call_output/agent.thread_hint:Agent name: /root
     First context window id: <UUID 1>
     Current context window id: <UUID 1>
 04:message/developer:
-    You are /root. Coordinate the investigation.
+    <MULTI_AGENT_ROLE>
 05:message/developer:
     <MULTI_AGENT_MODE>
 06:message/user:
@@ -114,10 +122,15 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 15:message/developer:
     Check both results independently.
 16:message/developer:
-    You are a worker. Report to your parent.
-17:function_call_output/agent.thread_hint:Agent name: /root/worker
+    This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
+17:additional_tools/developer (1; hash=191b855e3c47c2a4):
+        - namespace/functions; hash=05a4ca9ab0c445fe
+          - function/report_to_parent
+18:function_call_output/agent.thread_hint:Agent name: /root/worker
     First context window id: <UUID 2>
     Current context window id: <UUID 2>
-18:message/developer:
+19:message/developer:
+    <MULTI_AGENT_ROLE>
+20:message/developer:
     <MULTI_AGENT_MODE>
-19:agent_message
+21:agent_message

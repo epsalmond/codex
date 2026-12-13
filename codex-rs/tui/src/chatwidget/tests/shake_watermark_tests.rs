@@ -8,7 +8,7 @@ use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn status_watermark_follows_captured_events_and_clears_with_context() {
-    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let tokens = TokenUsageBreakdown {
         total_tokens: 42,
         input_tokens: 42,
@@ -44,14 +44,16 @@ async fn status_watermark_follows_captured_events_and_clears_with_context() {
             /*replay_kind*/ None,
         );
         assert!(op_rx.try_recv().is_err());
-        chat.add_status_output(
-            /*refreshing_rate_limits*/ false, /*request_id*/ None,
-        );
-        let rendered = drain_insert_history(&mut rx)
-            .into_iter()
-            .flatten()
-            .map(|line| line.to_string())
+        chat.show_status(/*quota_request*/ None);
+        let rendered = chat
+            .active_status
+            .upgrade()
+            .expect("status")
+            .copy_text()
+            .lines()
+            .map(ToString::to_string)
             .collect::<Vec<_>>();
+        chat.handle_key_event(crossterm::event::KeyCode::Esc.into());
         let context = rendered
             .iter()
             .position(|line| line.contains("Context window:"))

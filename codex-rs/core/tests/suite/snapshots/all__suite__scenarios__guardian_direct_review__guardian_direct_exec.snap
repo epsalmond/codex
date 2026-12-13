@@ -6,8 +6,8 @@ Scenario: Sequential direct Guardian reviews of recorded exec calls on the same 
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (1; hash=026ce04e46e08f33):
-        - namespace/functions; hash=5adf265713935e0d
+00:additional_tools/developer (1; hash=e3828b7cbc1acb6e):
+        - namespace/functions; hash=30fb2cb9e52c6d2c
           - custom/exec
           - function/wait
 01:message/developer:

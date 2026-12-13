@@ -31,7 +31,8 @@ impl App {
         );
         let mut owners = vec![(root, root_name)];
         owners.extend(
-            self.agent_navigation
+            self.threads
+                .agent_navigation
                 .ordered_threads()
                 .into_iter()
                 .filter(|(thread_id, entry)| *thread_id != root && !entry.is_closed)

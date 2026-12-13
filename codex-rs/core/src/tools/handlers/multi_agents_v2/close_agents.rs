@@ -14,6 +14,7 @@ use crate::tools::handlers::multi_agents_spec::create_close_agents_tool;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_tools::ToolSpec;
+use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 
 pub(crate) struct Handler;
@@ -27,10 +28,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
         create_close_agents_tool()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let analytics = ToolCallAnalytics::new(&invocation, CollabAgentTool::CloseAgent);
             let result = handle_close_agents(invocation).await;
@@ -287,7 +285,7 @@ impl ToolOutput for CloseAgentsResult {
         tool_output_response_item(call_id, payload, self, Some(true), CLOSE_AGENTS_TOOL_NAME)
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
         tool_output_code_mode_result(self, CLOSE_AGENTS_TOOL_NAME)
     }
 }

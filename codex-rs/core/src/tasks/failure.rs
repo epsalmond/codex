@@ -62,7 +62,7 @@ impl Session {
         {
             self.emit_agent_wakeups_updated().await;
         }
-        self.cancel_running_task(&mut task, &TaskCancellation::Failed)
+        self.cancel_running_task(&mut task, &TaskCancellation::Failed, std::future::ready(()))
             .await;
         self.reject_realtime_handoffs_for_turn(&context.sub_id)
             .await;
@@ -71,10 +71,13 @@ impl Session {
             .await;
         // Accepted agent mail survives a host failure, held like a failed turn's until an explicit
         // follow-up or user turn. Other pending input is dropped.
-        let mut pending = self
+        let mut pending: Vec<TurnInput> = self
             .input_queue
             .take_pending_input_for_turn_state(&active_turn.turn_state)
-            .await;
+            .await
+            .into_iter()
+            .map(|entry| entry.input)
+            .collect();
         if pending
             .iter()
             .any(|item| matches!(item, TurnInput::InterAgentCommunication(_)))
@@ -107,6 +110,7 @@ impl Session {
             completed_at,
             duration_ms,
             time_to_first_token_ms: context.turn_timing_state.time_to_first_token_ms().await,
+            client_turn_id: context.client_turn_id.clone(),
         });
         if let Some((assignment, classification)) = failure_work {
             self.services

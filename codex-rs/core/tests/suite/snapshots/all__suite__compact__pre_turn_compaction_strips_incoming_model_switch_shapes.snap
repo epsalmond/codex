@@ -12,11 +12,15 @@ Scenario: Pre-turn compaction during model switch (without pre-sampling model-sw
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     BEFORE_SWITCH_USER
 
 ## Window 2 (after request 1: settings changed (model, parallel_tool_calls, reasoning, text, tools))
@@ -27,15 +31,19 @@ Scenario: Pre-turn compaction during model switch (without pre-sampling model-sw
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
-    BEFORE_SWITCH_USER
-04:message/assistant:
-    BEFORE_SWITCH_REPLY
 05:message/user:
+    BEFORE_SWITCH_USER
+06:message/assistant:
+    BEFORE_SWITCH_REPLY
+07:message/user:
     <SUMMARIZATION_PROMPT>
 
 ## Window 3 (after request 2: input diverged at item 01, settings changed (parallel_tool_calls, tools))
@@ -45,12 +53,16 @@ Scenario: Pre-turn compaction during model switch (without pre-sampling model-sw
 01:message/developer[2]:
     [01] <MODEL_SWITCH>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    BEFORE_SWITCH_USER
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    BEFORE_SWITCH_USER
+06:message/user:
     <COMPACTION_SUMMARY>
     PRETURN_SWITCH_SUMMARY
-05:message/user:
+07:message/user:
     AFTER_SWITCH_USER

@@ -37,9 +37,9 @@ The issue #238 selections remain separate (18 test cases):
   parameter cases.
 - `codex-core --lib`: `cancelled_v2_send_finishes_reload_registration`, all three
   `multi_agent_v2_completion_marks_only_root_parent_wake::` parameter cases, and
-  these four `thread_manager::tests::` cases:
+  `thread_rollout_truncation::tests::ignores_session_prefix_messages_when_truncating_rollout_from_start`,
+  and these three `thread_manager::tests::` cases:
 
-  - `ignores_session_prefix_messages_when_truncating`
   - `spawn_internal_session_preserves_parent_lineage_without_forking_history`
   - `interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_history`
   - `interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_source`

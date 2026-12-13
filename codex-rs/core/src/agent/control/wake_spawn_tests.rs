@@ -57,6 +57,7 @@ fn assignment_limit_rejects_spawn_before_any_child_thread_is_created() {
         codex_features::AgentPolling::Disabled,
         Some(&child_source),
         Some("root-active-turn"),
+        ThreadId::new(),
     ) {
         Ok(_) => panic!("assignment limit should reject the child before session creation"),
         Err(error) => error,
@@ -105,6 +106,7 @@ fn explicit_polling_skips_wake_assignment_reservation() {
                 codex_features::AgentPolling::Enabled,
                 Some(&child_source),
                 None,
+                ThreadId::new(),
             )
             .expect("polling mode does not need wake assignment")
             .is_none()

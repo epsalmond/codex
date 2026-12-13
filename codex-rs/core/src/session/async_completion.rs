@@ -21,6 +21,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::SessionSource;
+use codex_thread_context_ids::ThreadContextIds;
 use codex_user_input::ResolvedUserInput;
 
 const MAX_RESERVATIONS: usize = 64;
@@ -498,8 +499,8 @@ impl AsyncCompletions {
                 );
             }
             let id = self.owner.get().and_then(Weak::upgrade).map_or_else(
-                || (Session::new_item_id_generator())("msg"),
-                |owner| (owner.item_id_generator)("msg"),
+                || ThreadContextIds::for_thread().next_item("msg"),
+                |owner| owner.context_ids.next_item("msg"),
             );
             let mut record = Record {
                 lifecycle: None,

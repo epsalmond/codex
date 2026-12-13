@@ -34,7 +34,7 @@ impl Session {
         let status = context_window_token_status_for_model(
             self,
             &turn.config,
-            turn,
+            Some(turn.as_ref()),
             &step.settings.model_info,
         )
         .await;
@@ -260,9 +260,10 @@ impl crate::state::SessionState {
 
     pub(crate) fn restore_context_snapshot(&mut self, items: &[codex_rollout::RolloutItem]) {
         let snapshot = items.iter().rev().find_map(|item| match item {
-            codex_rollout::RolloutItem::EventMsg(EventMsg::TokenCount(event)) => {
-                event.context_usage.clone()
-            }
+            codex_rollout::RolloutItem::EventMsg {
+                event: EventMsg::TokenCount(event),
+                ..
+            } => event.context_usage.clone(),
             _ => None,
         });
         if let Some(mut snapshot) = snapshot {

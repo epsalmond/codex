@@ -88,8 +88,10 @@ async fn terminal_event_survives_compaction_and_compression() {
     let home = TempDir::new().expect("temp dir");
     let uuid = Uuid::from_u128(9001);
     let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread id");
-    let RolloutItem::EventMsg(EventMsg::TurnComplete(mut complete)) =
-        turn_complete("reported-turn")
+    let RolloutItem::EventMsg {
+        event: EventMsg::TurnComplete(mut complete),
+        ..
+    } = turn_complete("reported-turn")
     else {
         unreachable!()
     };
@@ -431,6 +433,7 @@ async fn fork_version_stops_before_older_segments_once_resolved() {
         compacted.resume_metadata = Some(codex_rollout::CompactionResumeMetadata {
             next_item_ordinal: None,
             rejected_audio_file_ids: Default::default(),
+            spawn_environment_grant: None,
             dynamic_tools: None,
             observation_clock_floor_ms: None,
             multi_agent_version: Some(MultiAgentVersion::V2),
@@ -835,6 +838,7 @@ fn turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: None,
@@ -847,6 +851,7 @@ fn turn_complete(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         last_agent_message: None,
         error: None,
         started_at: None,

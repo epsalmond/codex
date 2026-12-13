@@ -129,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "serialized_bytes": content.len(),
             "elapsed_ms": elapsed_ms,
             "effective_response_budget": effective_response_budget,
-            "output": output.code_mode_result(&payload),
+            "output": output.code_mode_result(&payload).into_json(),
         })
     );
     Ok(())

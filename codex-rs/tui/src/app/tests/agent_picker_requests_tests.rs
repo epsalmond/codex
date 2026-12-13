@@ -55,10 +55,11 @@ async fn visible_picker_retries_an_empty_preview_after_a_new_completion() -> Res
         Some("worker".to_string()),
         /*is_closed*/ false,
     );
-    app.agent_navigation
+    app.threads
+        .agent_navigation
         .start_picker_preview_generation(root_thread_id);
-    app.chat_widget
-        .show_selection_view(app.agent_picker_selection_view_params(/*selected*/ None));
+    let params = app.agent_picker_selection_view_params(/*selected*/ None);
+    app.chat_widget.show_selection_view(params);
 
     app.refresh_agent_picker_previews(&app_server, root_thread_id, vec![child_thread_id]);
     let first_preview_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
@@ -73,7 +74,8 @@ async fn visible_picker_retries_an_empty_preview_after_a_new_completion() -> Res
     .await??;
     Box::pin(app.handle_event(&mut tui, &mut app_server, first_preview_event)).await?;
     assert!(
-        app.agent_navigation
+        app.threads
+            .agent_navigation
             .picker_details(&child_thread_id)
             .is_none_or(|details| details.response_preview.is_none())
     );
@@ -157,7 +159,9 @@ async fn overlapping_preview_backfills_share_the_sixteen_request_limit() -> Resu
             /*is_closed*/ false,
         );
     }
-    app.agent_navigation.start_picker_preview_generation(root);
+    app.threads
+        .agent_navigation
+        .start_picker_preview_generation(root);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let websocket_url = format!("ws://{}", listener.local_addr()?);
@@ -342,7 +346,7 @@ async fn close_idle_archives_only_idle_subtrees() -> Result<()> {
                 &app.local_settings,
                 app.config.clone(),
                 child,
-                app.resume_model_settings(),
+                app.resume_model_settings(&app.config),
             )
             .await?;
         app.upsert_agent_picker_thread(
@@ -351,15 +355,17 @@ async fn close_idle_archives_only_idle_subtrees() -> Result<()> {
             /*agent_role*/ None,
             /*is_closed*/ false,
         );
-        app.agent_navigation
+        app.threads
+            .agent_navigation
             .set_agent_path(child, Some(format!("/root/{name}")));
         children.push(child);
     }
     let (idle, busy) = (children[0], children[1]);
     app.primary_thread_id = Some(root);
-    app.agent_navigation
+    app.threads
+        .agent_navigation
         .set_pending_jobs(idle, Some(Vec::new()));
-    app.agent_navigation.mark_running(busy);
+    app.threads.agent_navigation.mark_running(busy);
     while rx.try_recv().is_ok() {}
 
     app.close_idle_agent_picker_threads(&mut tui, &mut app_server)
@@ -369,8 +375,8 @@ async fn close_idle_archives_only_idle_subtrees() -> Result<()> {
         recorded_params(&requests, "thread/archive"),
         vec![serde_json::json!({ "threadId": idle.to_string() })]
     );
-    assert!(app.agent_navigation.get(&idle).unwrap().is_closed);
-    assert!(!app.agent_navigation.get(&busy).unwrap().is_closed);
+    assert!(app.threads.agent_navigation.get(&idle).unwrap().is_closed);
+    assert!(!app.threads.agent_navigation.get(&busy).unwrap().is_closed);
     assert!(next_history_message(&mut rx).contains("Closed 1 idle subagent."));
     app_server.shutdown().await?;
     proxy.await??;
@@ -411,7 +417,8 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     app.close_agent_picker_thread(&mut tui, &mut app_server, missing)
         .await?;
     assert!(
-        app.agent_navigation
+        app.threads
+            .agent_navigation
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == missing)
@@ -495,7 +502,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
                 &app.local_settings,
                 app.config.clone(),
                 id,
-                app.resume_model_settings(),
+                app.resume_model_settings(&app.config),
             )
             .await?;
     }
@@ -503,7 +510,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
         .await?;
     app.select_agent_thread(&mut tui, &mut app_server, grandchild)
         .await?;
-    assert_eq!(app.active_thread_id, Some(grandchild));
+    assert_eq!(app.active_thread_id(), Some(grandchild));
     app.upsert_agent_picker_thread(
         sibling,
         Some("sibling".into()),
@@ -513,7 +520,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     let stale_child = app_server
         .thread_read(child, /*include_turns*/ false)
         .await?;
-    app.pending_server_profiles.insert(
+    app.threads.pending_server_profiles.insert(
         grandchild,
         PermissionProfileSelection {
             profile_id: "server-only".into(),
@@ -525,20 +532,21 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     app.close_agent_picker_thread(&mut tui, &mut app_server, child)
         .await?;
     assert_eq!(recorded_params(&requests, "thread/archive").len(), 1);
-    assert_eq!(app.active_thread_id, Some(grandchild));
-    app.pending_server_profiles.clear();
+    assert_eq!(app.active_thread_id(), Some(grandchild));
+    app.threads.pending_server_profiles.clear();
     app.close_agent_picker_thread(&mut tui, &mut app_server, root)
         .await?;
     assert_eq!(recorded_params(&requests, "thread/archive").len(), 1);
     // Highlight the middle row while another child is displayed.
-    app.chat_widget
-        .show_selection_view(app.agent_picker_selection_view_params(Some(/*value*/ 2)));
+    let params = app.agent_picker_selection_view_params(Some(/*value*/ 2));
+    app.chat_widget.show_selection_view(params);
     app.close_agent_picker_thread(&mut tui, &mut app_server, child)
         .await?;
     assert_eq!(recorded_params(&requests, "thread/archive").len(), 2);
-    assert_eq!(app.active_thread_id, Some(root));
+    assert_eq!(app.active_thread_id(), Some(root));
     assert!(
-        !app.agent_navigation
+        !app.threads
+            .agent_navigation
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == child)
@@ -560,7 +568,8 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     .await?;
     Box::pin(app.handle_event(&mut tui, &mut app_server, completion)).await?;
     assert!(
-        !app.agent_navigation
+        !app.threads
+            .agent_navigation
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == grandchild)
@@ -576,7 +585,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
         crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 80)
     );
     assert_eq!(
-        app.thread_event_channels[&grandchild].attachment(),
+        app.threads.thread_event_channels[&grandchild].attachment(),
         ThreadEventAttachment::ReplayOnly
     );
     assert!(
@@ -586,8 +595,12 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
             .turns
             .is_empty()
     );
-    let stale_request = app.agent_navigation.begin_picker_refresh(root).unwrap();
-    let revisions = app.agent_navigation.status_revision_snapshot();
+    let stale_request = app
+        .threads
+        .agent_navigation
+        .begin_picker_refresh(root)
+        .unwrap();
+    let revisions = app.threads.agent_navigation.status_revision_snapshot();
     app.handle_agent_picker_visibility_notification(
         &app_server,
         &ServerNotification::ThreadArchived(
@@ -603,18 +616,19 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
         revisions,
         Ok(crate::app_event::AgentPickerThreadRefresh {
             threads: vec![stale_child],
-            archived_thread_ids: HashSet::new(),
+            archived_threads: std::collections::HashMap::new(),
         }),
     );
     assert!(
-        !app.agent_navigation
+        !app.threads
+            .agent_navigation
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == child)
     );
 
-    app.chat_widget
-        .show_selection_view(app.agent_picker_selection_view_params(Some(/*value*/ 2)));
+    let params = app.agent_picker_selection_view_params(Some(/*value*/ 2));
+    app.chat_widget.show_selection_view(params);
     app.close_agent_picker_thread(&mut tui, &mut app_server, sibling)
         .await?;
     assert_eq!(

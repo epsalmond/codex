@@ -2,6 +2,7 @@ use super::*;
 use crate::shake::ShakeFailure;
 use crate::shake::ShakeOutcome;
 use crate::shake::ShakeSkipReason;
+use codex_analytics::CompactionTrigger;
 use codex_protocol::protocol::ShakeMode;
 use pretty_assertions::assert_eq;
 use std::future::Future;

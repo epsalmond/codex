@@ -60,9 +60,12 @@ fn spawn_agent_tool_v2_requires_task_name_and_lists_visible_models() {
             expose_spawn_agent_model_overrides: true,
             multi_agent_version: MultiAgentVersion::V2,
             model_catalog_in_context: false,
+            expose_service_tier: true,
             usage_hint_text: None,
             child_report_mode: ChildReportMode::WaitAgent,
             typed_reports: false,
+            expose_environment_ids: false,
+            hide_model_catalog_in_context: false,
         },
         /*description_override*/ None,
     );
@@ -123,7 +126,7 @@ fn spawn_agent_tool_v2_requires_task_name_and_lists_visible_models() {
             .and_then(|schema| schema.description.as_deref()),
         Some("Reasoning effort override for the new agent. Omit to inherit the parent effort.")
     );
-    assert!(!properties.contains_key("service_tier"));
+    assert!(properties.contains_key("service_tier"));
     assert_eq!(
         parameters.required.as_deref(),
         Some(["task_name".to_string(), "message".to_string()].as_slice())
@@ -208,9 +211,12 @@ fn spawn_agent_tool_v1_keeps_legacy_fork_context_field() {
         expose_spawn_agent_model_overrides: true,
         multi_agent_version: MultiAgentVersion::V1,
         model_catalog_in_context: false,
+        expose_service_tier: true,
         usage_hint_text: None,
         child_report_mode: ChildReportMode::WaitAgent,
         typed_reports: false,
+        expose_environment_ids: false,
+        hide_model_catalog_in_context: false,
     });
 
     let ToolSpec::Namespace(namespace) = tool else {
@@ -251,7 +257,7 @@ fn spawn_agent_tool_v1_keeps_legacy_fork_context_field() {
             .and_then(|schema| schema.description.as_deref()),
         Some(SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION)
     );
-    assert!(!properties.contains_key("service_tier"));
+    assert!(properties.contains_key("service_tier"));
 }
 
 #[test]
@@ -271,10 +277,13 @@ fn spawn_agent_tool_caps_visible_model_summaries() {
             hide_agent_type_model_reasoning: false,
             expose_spawn_agent_model_overrides: true,
             multi_agent_version: MultiAgentVersion::V2,
+            expose_service_tier: true,
             model_catalog_in_context: false,
             usage_hint_text: None,
             child_report_mode: ChildReportMode::WaitAgent,
             typed_reports: false,
+            expose_environment_ids: false,
+            hide_model_catalog_in_context: false,
         },
         /*description_override*/ None,
     );
@@ -323,10 +332,13 @@ fn spawn_agent_tool_keeps_model_controls_when_spawn_metadata_is_hidden() {
             hide_agent_type_model_reasoning: true,
             expose_spawn_agent_model_overrides: true,
             multi_agent_version: MultiAgentVersion::V2,
+            expose_service_tier: true,
             model_catalog_in_context: false,
             usage_hint_text: None,
             child_report_mode: ChildReportMode::WaitAgent,
             typed_reports: false,
+            expose_environment_ids: false,
+            hide_model_catalog_in_context: false,
         },
         /*description_override*/ None,
     );
@@ -347,7 +359,7 @@ fn spawn_agent_tool_keeps_model_controls_when_spawn_metadata_is_hidden() {
     assert!(!properties.contains_key("agent_type"));
     assert!(properties.contains_key("model"));
     assert!(properties.contains_key("reasoning_effort"));
-    assert!(!properties.contains_key("service_tier"));
+    assert!(properties.contains_key("service_tier"));
     assert!(!description.contains(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE));
     assert!(description.contains("Available model overrides"));
 }
@@ -363,9 +375,12 @@ fn spawn_agent_tool_hides_model_controls_without_override_exposure() {
             expose_spawn_agent_model_overrides: false,
             multi_agent_version: MultiAgentVersion::V2,
             model_catalog_in_context: false,
+            expose_service_tier: true,
             usage_hint_text: None,
             child_report_mode: ChildReportMode::WaitAgent,
             typed_reports: false,
+            expose_environment_ids: false,
+            hide_model_catalog_in_context: false,
         },
         Some(""),
     );

@@ -214,7 +214,7 @@ fn complete_serialization_and_count_fit_for_direct_and_code_mode() {
         assert!(bytes.len() <= budget);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&bytes).unwrap(),
-            output.code_mode_result(&call.payload)
+            output.code_mode_result(&call.payload).into_json()
         );
         let value: NavigationResponse = serde_json::from_str(&bytes).unwrap();
         assert!(value.truncated);

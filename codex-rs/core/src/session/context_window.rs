@@ -38,22 +38,25 @@ pub(crate) async fn context_window_token_status(
 pub(crate) async fn context_window_token_status_for_model(
     sess: &Session,
     config: &Config,
-    turn_context: &TurnContext,
+    actor_turn: Option<&TurnContext>,
     model_info: &ModelInfo,
 ) -> ContextWindowTokenStatus {
+    let Some(actor_turn) = actor_turn else {
+        return context_window_token_status_with_config(sess, config, model_info).await;
+    };
     let mut config = config.clone();
     if let Some(selection) = &config.context_settings {
         let (_, view) = super::context_settings::resolve_model(
             &config,
             selection,
             model_info,
-            super::context_settings::ContextSettingsTarget::from(&turn_context.session_source),
+            super::context_settings::ContextSettingsTarget::from(&actor_turn.session_source),
         );
         super::context_settings::project_compaction(&mut config, &view);
     }
     config.token_budget = super::token_budget::resolve_token_budget(
-        turn_context.configured_token_budget.as_ref(),
-        turn_context.use_model_token_budget_defaults,
+        actor_turn.configured_token_budget.as_ref(),
+        actor_turn.use_model_token_budget_defaults,
         model_info,
     );
     context_window_token_status_with_config(sess, &config, model_info).await

@@ -93,7 +93,7 @@ async fn status_line_subagents_follows_restart_failure_and_close() -> Result<()>
     let root = ThreadId::new();
     let child = ThreadId::new();
     app.primary_thread_id = Some(root);
-    app.active_thread_id = Some(root);
+    app.bind_thread_view(Some(root));
     app.chat_widget.setup_status_line(
         vec![StatusLineItem::ActiveSubagents],
         /*use_theme_colors*/ false,
@@ -167,7 +167,7 @@ async fn status_line_subagents_keeps_root_counts_when_viewing_child() -> Result<
     let grandchild = ThreadId::new();
     let sibling = ThreadId::new();
     app.primary_thread_id = Some(root);
-    app.active_thread_id = Some(root);
+    app.bind_thread_view(Some(root));
     app.chat_widget.setup_status_line(
         vec![StatusLineItem::ActiveSubagents],
         /*use_theme_colors*/ false,
@@ -184,7 +184,7 @@ async fn status_line_subagents_keeps_root_counts_when_viewing_child() -> Result<
         .await?;
     }
     assert_eq!(rendered_count(&app), "SubAgents: 3/3");
-    app.active_thread_id = Some(child);
+    app.bind_thread_view(Some(child));
     app.sync_active_agent_label();
     assert_eq!(rendered_count(&app), "SubAgents: 3/3");
     app.enqueue_thread_notification(
@@ -199,9 +199,9 @@ async fn status_line_subagents_keeps_root_counts_when_viewing_child() -> Result<
     .await?;
     assert_eq!(rendered_count(&app), "SubAgents: 2/3");
 
-    app.agent_navigation.clear();
+    app.threads.agent_navigation.clear();
     app.primary_thread_id = Some(ThreadId::new());
-    app.active_thread_id = app.primary_thread_id;
+    app.bind_thread_view(app.primary_thread_id);
     app.sync_active_agent_label();
     assert_eq!(rendered_count(&app), "SubAgents: 0/0");
     Ok(())
@@ -214,7 +214,7 @@ async fn status_line_subagents_counts_waiting_owner_through_ready_error_and_rest
     let server = crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     let [root, child] = [900, 901].map(ThreadId::from_u128);
     app.primary_thread_id = Some(root);
-    app.active_thread_id = Some(root);
+    app.bind_thread_view(Some(root));
     app.upsert_agent_picker_thread(root, None, None, false);
     app.chat_widget.setup_status_line(
         vec![StatusLineItem::ActiveSubagents],
@@ -233,7 +233,10 @@ async fn status_line_subagents_counts_waiting_owner_through_ready_error_and_rest
         .await;
     }
     let list = |app: &mut App, jobs: Result<Vec<crate::multi_agents::AgentPendingJob>, String>| {
-        let request = app.agent_navigation.begin_pending_jobs_request(child);
+        let request = app
+            .threads
+            .agent_navigation
+            .begin_pending_jobs_request(child);
         app.apply_agent_picker_pending_jobs(root, vec![(child, request, jobs)]);
     };
     let job = crate::multi_agents::AgentPendingJob {

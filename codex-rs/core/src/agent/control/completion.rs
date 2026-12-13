@@ -1,4 +1,4 @@
-//! Delivers terminal child results and completion activity to the agent tree.
+//! Delivers completion activity and errors. V2 also forwards successful results.
 //!
 //! Sessions capture terminal state; the controller owns routing and queue-only delivery.
 //! Unconsumed results remain available to the source writer through graceful suspension.
@@ -21,6 +21,7 @@ use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentActivityKind;
 use codex_protocol::protocol::SubAgentSource;
@@ -124,6 +125,7 @@ impl LocalAgentControl {
     pub(crate) async fn notify_parent_of_terminal_turn(
         &self,
         outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
         trace: &ThreadTraceContext,
     ) -> bool {
         let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -187,6 +189,8 @@ impl LocalAgentControl {
         }
 
         let message = match (&status, outcome.error_info) {
+            // V3 workers report successful results themselves.
+            (AgentStatus::Completed(_), _) if version == MultiAgentVersion::V3 => return false,
             (AgentStatus::Errored(error), Some(CodexErrorInfo::TooManyDenials)) => {
                 Some(format_guardian_interruption_message(
                     parent_agent_path.clone(),

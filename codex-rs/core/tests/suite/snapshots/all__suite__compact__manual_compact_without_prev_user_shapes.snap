@@ -19,12 +19,16 @@ Scenario: Manual /compact with no prior user turn currently still issues a compa
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     <COMPACTION_SUMMARY>
     MANUAL_EMPTY_SUMMARY
-04:message/user:
+06:message/user:
     AFTER_MANUAL_EMPTY_COMPACT

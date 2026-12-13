@@ -1,6 +1,7 @@
 //! Request-history coverage for incremental tools on Responses and Responses Lite.
 
 use anyhow::Result;
+use codex_config::types::McpServerConfig;
 use codex_core::ForkSnapshot;
 use codex_core::McpServersDisabled;
 use codex_core::compact::AutoCompactionDisabled;
@@ -14,6 +15,7 @@ use codex_otel::MetricsConfig;
 use codex_otel::TOOL_INCREMENTAL_UPDATES_METRIC;
 use codex_otel::TOOL_REGISTRATIONS_METRIC;
 use codex_otel::TOOL_SPEC_DESCRIPTION_BYTES_METRIC;
+use codex_protocol::config_types::ToolExposureSurface;
 use codex_protocol::openai_models::CodeModeToolMessages;
 use codex_protocol::openai_models::IncrementalToolMessages;
 use codex_protocol::openai_models::ToolMessage;
@@ -49,16 +51,20 @@ async fn prediction_fork_keeps_inherited_tools() -> Result<()> {
     );
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
-    let mcp = serde_json::from_value(json!({
-        "command": remote_aware_stdio_server_bin()?,
+    let command = remote_aware_stdio_server_bin()?;
+    let deferred: McpServerConfig = serde_json::from_value(json!({
+        "command": command,
+        "cwd": std::path::Path::new(&command).parent(),
         "environment_id": remote_aware_environment_id(),
         "enabled_tools": ["echo"],
         "required": true,
     }))?;
+    let mut inline = deferred.clone();
+    inline.omit_tools_from = Some(vec![ToolExposureSurface::Deferred]);
     let mut test = test_codex()
         .with_model_info_override("gpt-5.4", |model| {
             model.use_responses_lite = true;
-            model.supports_search_tool = false;
+            model.supports_search_tool = true;
             model.tool_mode = Some(ToolMode::CodeModeOnly);
         })
         .with_config(move |config| {
@@ -70,15 +76,15 @@ async fn prediction_fork_keeps_inherited_tools() -> Result<()> {
                 .expect("enable incremental tools");
             config
                 .mcp_servers
-                .set(std::collections::HashMap::from([(
-                    "echo_service".into(),
-                    mcp,
-                )]))
-                .expect("set MCP server");
+                .set(std::collections::HashMap::from([
+                    ("echo_service".into(), inline),
+                    ("deferred_echo".into(), deferred),
+                ]))
+                .expect("set MCP servers");
         })
         .build_with_auto_env(&server)
         .await?;
-    wait_for_mcp_server(&test.codex, "echo_service").await?;
+    wait_for_mcp_server(&test.codex, "deferred_echo").await?;
     let mock = responses::mount_sse_sequence(
         &server,
         ["parent", "prediction", "continued-parent"]
@@ -139,6 +145,20 @@ async fn prediction_fork_keeps_inherited_tools() -> Result<()> {
         &child["input"].as_array().expect("child input")[..prefix.len()],
         prefix
     );
+    let tool_lists = |request: &responses::ResponsesRequest| {
+        request
+            .message_input_texts("developer")
+            .into_iter()
+            .filter(|text| text.starts_with("<tools>"))
+            .collect::<Vec<_>>()
+    };
+    let parent_lists = tool_lists(&requests[0]);
+    assert!(
+        parent_lists
+            .iter()
+            .any(|text| text.contains("mcp__deferred_echo"))
+    );
+    assert_eq!(tool_lists(&requests[1]), parent_lists);
     insta::assert_snapshot!(
         "prediction_fork_inherited_tools",
         context_snapshot::format_request_history_snapshot(
@@ -260,12 +280,12 @@ async fn prediction_fork_appends_mcp_removal_without_rewriting_history() -> Resu
 #[test_case(true, None, true, OPENAI_PROVIDER_ID, &[]; "responses_lite")]
 #[test_case(true, Some(true), true, OPENAI_PROVIDER_ID, &[]; "announcements_suppressed")]
 #[test_case(false, None, false, OPENAI_PROVIDER_ID, &[]; "responses_api")]
-#[test_case(false, None, false, AMAZON_BEDROCK_PROVIDER_ID, &[]; "mantle_default")]
-#[test_case(false, None, true, AMAZON_BEDROCK_PROVIDER_ID,
-    &[(Feature::IncrementalToolsLegacy, true), (Feature::IncrementalToolsLegacyGcp, false)]; "mantle_enabled")]
-#[test_case(false, None, false, AMAZON_BEDROCK_RUNTIME_PROVIDER_ID, &[]; "runtime_default")]
-#[test_case(false, None, true, AMAZON_BEDROCK_RUNTIME_PROVIDER_ID,
-    &[(Feature::IncrementalToolsLegacy, true), (Feature::IncrementalToolsLegacyGcp, false)]; "runtime_enabled")]
+#[test_case(false, None, true, AMAZON_BEDROCK_PROVIDER_ID, &[]; "mantle_default")]
+#[test_case(false, None, false, AMAZON_BEDROCK_PROVIDER_ID,
+    &[(Feature::IncrementalToolsLegacy, false)]; "mantle_opt_out")]
+#[test_case(false, None, true, AMAZON_BEDROCK_RUNTIME_PROVIDER_ID, &[]; "runtime_default")]
+#[test_case(false, None, false, AMAZON_BEDROCK_RUNTIME_PROVIDER_ID,
+    &[(Feature::IncrementalToolsLegacy, false)]; "runtime_opt_out")]
 #[test_case(false, None, true, GCP_PROVIDER_ID, &[]; "gcp_default")]
 #[test_case(false, None, false, GCP_PROVIDER_ID,
     &[(Feature::IncrementalToolsLegacyGcp, false), (Feature::IncrementalToolsLegacy, true)]; "gcp_opt_out")]
@@ -318,7 +338,7 @@ async fn incremental_tools_append_changed_catalog_without_rewriting_history(
                     .as_mut()
                     .expect("model messages")
                     .instructions_template =
-                    Some("Use the available tools to help the user.".to_string());
+                    Some("Use the available tools to help the user.".into());
             }
         })
         .with_config(move |config| {
@@ -353,7 +373,7 @@ async fn incremental_tools_append_changed_catalog_without_rewriting_history(
                     .model_messages
                     .as_mut()
                     .expect("model messages")
-                    .instructions_template = Some("Review results before responding.".to_string());
+                    .instructions_template = Some("Review results before responding.".into());
             }
             updated
                 .model_messages
@@ -362,7 +382,7 @@ async fn incremental_tools_append_changed_catalog_without_rewriting_history(
                 .get_or_insert_default()
                 .code_mode = Some(CodeModeToolMessages {
                 exec: Some(ToolMessage {
-                    description: Some("Updated execution instructions.".to_string()),
+                    description: Some("Updated execution instructions.".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -587,6 +607,7 @@ async fn tool_removal_appends_a_standalone_notice_without_rewriting_history(
     let server_config = |enabled_tools: &[&str], instructions: &str| {
         serde_json::from_value(json!({
             "command": command,
+            "cwd": std::path::Path::new(&command).parent(),
             "environment_id": environment_id,
             "env": {"MCP_TEST_SERVER_INSTRUCTIONS": instructions},
             "enabled_tools": enabled_tools,
@@ -609,13 +630,12 @@ async fn tool_removal_appends_a_standalone_notice_without_rewriting_history(
                     .get_or_insert_default()
                     .incremental_tools = Some(IncrementalToolMessages {
                     tool_update_hint: Some(
-                        "Catalog update: retain earlier tools unless explicitly removed."
-                            .to_string(),
+                        "Catalog update: retain earlier tools unless explicitly removed.".into(),
                     ),
-                    removed_tools_header: Some("Unavailable tools:".to_string()),
-                    removed_namespaces_header: Some("Unavailable namespaces:".to_string()),
-                    namespace_instructions_prefix: Some("Catalog {name}: ".to_string()),
-                    namespace_instructions_cleared: Some("Cleared {name}.".to_string()),
+                    removed_tools_header: Some("Unavailable tools:".into()),
+                    removed_namespaces_header: Some("Unavailable namespaces:".into()),
+                    namespace_instructions_prefix: Some("Catalog {name}: ".into()),
+                    namespace_instructions_cleared: Some("Cleared {name}.".into()),
                     ..Default::default()
                 });
             }

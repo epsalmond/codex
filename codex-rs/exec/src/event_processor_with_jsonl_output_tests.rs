@@ -40,6 +40,7 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
             thread_id: "thread-1".to_string(),
             turn: codex_app_server_protocol::Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -71,8 +72,13 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
 
 #[tokio::test]
 async fn failed_final_output_does_not_skip_cleanup() {
-    struct FailingOutput;
+    #[derive(Default)]
+    struct FailingOutput(crate::event_processor::ExecOutput);
     impl EventProcessor for FailingOutput {
+        fn output(&mut self) -> &mut crate::event_processor::ExecOutput {
+            &mut self.0
+        }
+
         fn print_config_summary(
             &mut self,
             _config: &codex_core::config::Config,
@@ -99,7 +105,7 @@ async fn failed_final_output_does_not_skip_cleanup() {
             Err(std::io::Error::other("output failed").into())
         }
     }
-    let mut processor = FailingOutput;
+    let mut processor = FailingOutput::default();
     let cleanup_ran = AtomicBool::new(false);
 
     let (output_result, ()) =
@@ -261,6 +267,7 @@ fn root_turn_completed(
             completed_at: Some(0),
             duration_ms: None,
             root_turn_id: None,
+            client_turn_id: None,
         },
     })
 }

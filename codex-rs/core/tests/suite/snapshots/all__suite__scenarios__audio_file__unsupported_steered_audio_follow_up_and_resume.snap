@@ -12,21 +12,25 @@ Scenario: Unsupported audio queued during an active turn is never forwarded or p
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - message_user: Ask the user questions.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Start working.
 -- request 2 (request) --
-04:message/assistant:
+06:message/assistant:
     I am working on your request.
-05:message/user:
+07:message/user:
     Keep this queued text.
-06:message/user:
+08:message/user:
     Continue without audio.
 -- request 3 (request) --
-07:message/user:
+09:message/user:
     <ENVIRONMENT_CONTEXT>
-08:message/user:
+10:message/user:
     Continue after restart.

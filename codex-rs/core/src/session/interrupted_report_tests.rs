@@ -74,6 +74,7 @@ async fn interrupted_wake_attempt_reports_to_its_parent_once() {
         completed_at: None,
         duration_ms: None,
         root_turn_id: None,
+        client_turn_id: None,
     });
     session
         .maybe_notify_parent_of_terminal_turn(&turn_context, &interrupted)
@@ -260,6 +261,7 @@ async fn publish_successful_report(
                 duration_ms: None,
                 time_to_first_token_ms: None,
                 root_turn_id: None,
+                client_turn_id: None,
             }),
         )
         .await;

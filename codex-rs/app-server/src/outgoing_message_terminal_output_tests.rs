@@ -222,6 +222,7 @@ fn turn_completed_notification() -> ServerNotification {
             completed_at: Some(123),
             duration_ms: Some(456),
             root_turn_id: None,
+            client_turn_id: None,
         },
         context_usage: None,
     })

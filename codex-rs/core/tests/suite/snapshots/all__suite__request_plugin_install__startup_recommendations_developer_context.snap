@@ -16,7 +16,11 @@ Scenario: Startup recommendations share the developer message with other context
 
         - GitHub (github@openai-curated-remote)
         </recommended_plugins>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     suggest a plugin

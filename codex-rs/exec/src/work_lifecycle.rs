@@ -3,6 +3,7 @@
 use crate::RequestIdSequencer;
 use crate::event_processor::EventProcessor;
 use crate::event_processor::print_final_output_before_cleanup;
+use crate::event_processor::report_final_output_error;
 use crate::request_shutdown;
 use crate::send_request_with_response;
 use codex_app_server_client::AppServerClient;
@@ -123,11 +124,7 @@ impl WorkLifecycle {
                 .await;
                 let mut error = false;
                 if let Err(err) = output_result {
-                    // The default exec log filter hides `warn!`, so report this directly.
-                    #[allow(clippy::print_stderr)]
-                    {
-                        eprintln!("Failed to write final output: {err}");
-                    }
+                    report_final_output_error(event_processor, &err);
                     error = true;
                 }
                 if let Err(err) = unsubscribe_result {

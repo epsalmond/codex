@@ -102,7 +102,7 @@ impl ToolContributor for NavigationContributor {
         &self,
         _session: &ExtensionData,
         thread: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         let available = thread
             .get::<TrialDisposition>()
             .map_or(self.ordinary_tool_available, |disposition| {
@@ -127,7 +127,7 @@ struct Arguments {
     column: u32,
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for NavigationTool {
+impl ToolExecutor for NavigationTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain(TOOL_NAME)
     }
@@ -162,10 +162,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for NavigationTool {
         })
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             if let Some(activity) = &self.trial_activity {
                 activity.navigation_call(&call.turn_id, &call.source);

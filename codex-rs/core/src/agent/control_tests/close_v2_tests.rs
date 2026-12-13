@@ -11,6 +11,7 @@ fn followup(caller: ThreadId, target: AgentTarget, config: &Config) -> SendReque
         input: AgentInput::Message {
             message: AgentMessage::Plaintext("more work".to_string()),
             mode: MessageDeliveryMode::TriggerTurn,
+            source_tool_call_id: None,
         },
         start_options: Default::default(),
     }

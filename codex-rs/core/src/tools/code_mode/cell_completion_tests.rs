@@ -1554,7 +1554,7 @@ async fn model_wait_or_terminate(
             tracker: Arc::new(tokio::sync::Mutex::new(
                 crate::turn_diff_tracker::TurnDiffTracker::new(),
             )),
-            call_id: "late-wait".to_owned(),
+            call_id: "late-wait".into(),
             native_call: None,
             tool_name: codex_tools::ToolName::plain(if terminate_only {
                 super::super::TERMINATE_TOOL_NAME
