@@ -651,6 +651,19 @@ class ShakeInstallTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("activation failed", result.stderr)
 
+    def test_activation_fails_when_version_check_exits_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            result, _, bin_dir, _ = run_installer(
+                root,
+                target_version="codex-cli 0.163.0\n",
+                target_version_exit=1,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("activation failed", result.stderr)
+            self.assertFalse((bin_dir / "codex-shake").exists())
+
 
 class ShakeLocalInstallTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -928,6 +941,37 @@ class ShakeLocalInstallTest(unittest.TestCase):
         self.assertIn("activation failed", result.stderr + result.stdout)
         self.assertFalse((self.install_root / "last-local-deploy.json").exists())
 
+    def test_refuses_regular_file_current(self) -> None:
+        self.install_root.mkdir(parents=True)
+        current = self.install_root / "current"
+        current.write_text("user file\n", encoding="utf-8")
+
+        result, cargo_log = self._run_local_install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a symlink", result.stderr)
+        self.assertTrue(current.is_file())
+        self.assertFalse(current.is_symlink())
+        self.assertEqual(current.read_text(encoding="utf-8"), "user file\n")
+        self.assertFalse(cargo_log.exists())
+        self.assertFalse(self.counter.exists())
+
+    def test_replaces_existing_directory_symlink_without_nesting(self) -> None:
+        previous_dir = self.install_root / "previous-tag"
+        previous_dir.mkdir(parents=True)
+        (previous_dir / "keep-me").write_text("previous build\n", encoding="utf-8")
+        (self.install_root / "current").symlink_to("previous-tag")
+
+        result, _ = self._run_local_install()
+
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        current = self.install_root / "current"
+        self.assertTrue(current.is_symlink())
+        activated_tag = os.readlink(current)
+        self.assertNotEqual(activated_tag, "previous-tag")
+        self.assertEqual([p.name for p in previous_dir.iterdir()], ["keep-me"])
+        self.assertFalse((previous_dir / activated_tag).exists())
+
 
 def run_installer(
     root: Path,
@@ -946,6 +990,7 @@ def run_installer(
     without_jq: bool = False,
     previous_version: str = f"codex-cli 0.163.0\nSource commit: {PREVIOUS_SOURCE}\n",
     target_version: str = f"codex-cli 0.163.0\nSource commit: {TARGET_SOURCE}\n",
+    target_version_exit: int = 0,
     commit_sources: dict | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path, Path]:
     fake_bin = root / "fake-bin"
@@ -1047,6 +1092,7 @@ def run_installer(
             #!/bin/sh
             if [ "$1" = "--version" ]; then
               printf '%s\\n' "$CODEX_TEST_TARGET_VERSION"
+              exit "$CODEX_TEST_TARGET_VERSION_EXIT"
             elif [ "$1" = "update" ]; then
               printf '%s\\n' "$CODEX_SHAKE_REPO" "$CODEX_SHAKE_HOME" "$CODEX_SHAKE_BIN_DIR" > "$CODEX_TEST_HELPER_ENV"
             fi
@@ -1122,6 +1168,7 @@ def run_installer(
             "CODEX_TEST_REQUEST_LOG": str(root / "requests.log"),
             "CODEX_TEST_PREVIOUS_VERSION": previous_version,
             "CODEX_TEST_TARGET_VERSION": target_version,
+            "CODEX_TEST_TARGET_VERSION_EXIT": str(target_version_exit),
             "CODEX_TEST_COMMIT_SOURCES": json.dumps(commit_sources or {}),
             "CODEX_TEST_COMPARISON": json.dumps(comparison or {}),
             "CODEX_TEST_COMPARISON_FAILURE": "1" if comparison_failure else "0",

@@ -73,9 +73,10 @@ verify_activated_current() {
     die "activation failed: $current_path points to '${activated_target:-<none>}', expected '$tag'"
   [ -x "$current_path/codex" ] ||
     die "activation failed: $current_path/codex is not executable"
-  activated_version=$("$current_path/codex" --version 2>/dev/null || true)
-  [ -n "$activated_version" ] ||
+  if ! activated_version=$("$current_path/codex" --version 2>/dev/null) ||
+    [ -z "$activated_version" ]; then
     die "activation failed: $current_path/codex --version failed"
+  fi
   if [ -n "$version" ] && [ "$activated_version" != "$version" ]; then
     die "activation failed: $current_path/codex reported '$activated_version', expected '$version'"
   fi
