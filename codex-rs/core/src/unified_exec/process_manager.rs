@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 use tokio::time::Duration;
@@ -277,8 +278,38 @@ struct PreparedProcessHandles {
     tty: bool,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupPublicationPhase {
+    BeforePublish = 0,
+    Publishing = 1,
+    Published = 2,
+}
+
+pub(super) struct StartupPublicationState(AtomicU8);
+
+impl StartupPublicationState {
+    fn new() -> Self {
+        Self(AtomicU8::new(StartupPublicationPhase::BeforePublish as u8))
+    }
+
+    fn set(&self, phase: StartupPublicationPhase) {
+        self.0.store(phase as u8, Ordering::Relaxed);
+    }
+
+    fn phase(&self) -> StartupPublicationPhase {
+        match self.0.load(Ordering::Relaxed) {
+            1 => StartupPublicationPhase::Publishing,
+            2 => StartupPublicationPhase::Published,
+            _ => StartupPublicationPhase::BeforePublish,
+        }
+    }
+}
+
 pub(super) enum ExecMode<'a, 'b> {
-    Resumable { publishing: &'a AtomicBool },
+    Resumable {
+        publication_state: &'a StartupPublicationState,
+    },
     OneShot(&'a mut Completion<'b>),
 }
 
@@ -675,10 +706,10 @@ impl UnifiedExecProcessManager {
                 manager.release_process_id(request.process_id).await;
                 Err(UnifiedExecError::Cancelled)
             } else {
-                // Both branches run on this task. The flag never crosses tasks.
-                let publishing = AtomicBool::new(false);
+                // Both branches run on this task. The state never crosses tasks.
+                let publication_state = StartupPublicationState::new();
                 let mode = ExecMode::Resumable {
-                    publishing: &publishing,
+                    publication_state: &publication_state,
                 };
                 let process_id = request.process_id;
                 let mut command = Box::pin(manager.exec_command_inner(
@@ -692,13 +723,20 @@ impl UnifiedExecProcessManager {
                 tokio::select! {
                     biased;
                     _ = dropped.cancelled() => {
-                        if publishing.load(Ordering::Relaxed) {
-                            child.cancellation_token.cancel();
-                            command.await
-                        } else {
-                            drop(command);
-                            manager.release_process_id(process_id).await;
-                            Err(UnifiedExecError::Cancelled)
+                        match publication_state.phase() {
+                            StartupPublicationPhase::Publishing => {
+                                child.cancellation_token.cancel();
+                                command.await
+                            }
+                            StartupPublicationPhase::BeforePublish => {
+                                drop(command);
+                                manager.release_process_id(process_id).await;
+                                Err(UnifiedExecError::Cancelled)
+                            }
+                            StartupPublicationPhase::Published => {
+                                drop(command);
+                                Err(UnifiedExecError::Cancelled)
+                            }
                         }
                     }
                     result = &mut command => result,
@@ -742,8 +780,8 @@ impl UnifiedExecProcessManager {
         residency: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let automatic = reservation.is_some();
-        let (mut completion, publishing) = match mode {
-            ExecMode::Resumable { publishing } => (None, Some(publishing)),
+        let (mut completion, publication_state) = match mode {
+            ExecMode::Resumable { publication_state } => (None, Some(publication_state)),
             ExecMode::OneShot(completion) => (Some(completion), None),
         };
         let prepared = &request.prepared;
@@ -856,8 +894,8 @@ impl UnifiedExecProcessManager {
             Some(request.process_id.to_string()),
             plugin_attribution.clone(),
         );
-        if let Some(publishing) = publishing {
-            publishing.store(true, Ordering::Relaxed);
+        if let Some(publication_state) = publication_state {
+            publication_state.set(StartupPublicationPhase::Publishing);
         }
         let (started_at_ms, publication) = command_approval.handoff().unzip();
         let mut publication = publication.filter(|_| attribution_interrupted);
@@ -899,6 +937,7 @@ impl UnifiedExecProcessManager {
         // Persist live sessions and remote output that remains pollable after an early exit.
         let process_stored = (!process.has_exited() && process.exit_code().is_none())
             || (process.output_handles().drain_policy == OutputDrainPolicy::WaitForOutputClosure
+                && !process.termination_requested()
                 && !process.output_handles().output_closed.is_cancelled());
         let mut initial_exec_command_guard = InitialExecCommandGuard {
             active: None,
@@ -950,8 +989,8 @@ impl UnifiedExecProcessManager {
                         .await;
                 return Err(UnifiedExecError::Cancelled);
             }
-            if let Some(publishing) = publishing {
-                publishing.store(false, Ordering::Relaxed);
+            if let Some(publication_state) = publication_state {
+                publication_state.set(StartupPublicationPhase::Published);
             }
         }
 
