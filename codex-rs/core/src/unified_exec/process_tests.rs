@@ -32,6 +32,7 @@ struct MockExecProcess {
     write_response: WriteResponse,
     read_responses: Mutex<VecDeque<ReadResponse>>,
     terminate_error: Option<String>,
+    #[cfg(unix)]
     termination_gate: Option<Arc<TerminationGate>>,
     wake_tx: watch::Sender<u64>,
     cleanup: mpsc::UnboundedSender<Cleanup>,
@@ -56,6 +57,7 @@ impl MockExecProcess {
     }
 
     async fn terminate(&self) -> Result<(), ExecServerError> {
+        #[cfg(unix)]
         if let Some(gate) = &self.termination_gate {
             gate.called.notify_one();
             gate.acknowledged
@@ -126,6 +128,7 @@ fn remote_start(
             },
             read_responses: Mutex::new(VecDeque::new()),
             terminate_error,
+            #[cfg(unix)]
             termination_gate: None,
             wake_tx,
             cleanup,
@@ -282,6 +285,7 @@ async fn remote_lifecycle_updates_preserve_recovered_exit_state(write_status: Wr
                     sandbox_denied: true,
                 }])),
                 terminate_error: None,
+                #[cfg(unix)]
                 termination_gate: None,
                 wake_tx,
                 cleanup: mpsc::unbounded_channel().0,
@@ -380,11 +384,13 @@ async fn remote_process_preserves_executor_sandbox_type() {
 
 /// Explicit remote acknowledgement gate: these tests never infer completion
 /// from a local PID disappearing or a timer elapsing.
+#[cfg(unix)]
 pub(super) struct TerminationGate {
     pub(super) called: tokio::sync::Notify,
     pub(super) acknowledged: tokio::sync::Semaphore,
 }
 
+#[cfg(unix)]
 pub(super) async fn gated_remote_process(
     terminate_error: Option<String>,
 ) -> (Arc<UnifiedExecProcess>, Arc<TerminationGate>) {
