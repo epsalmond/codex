@@ -5,7 +5,7 @@ expression: "render_bottom_popup(&app.chat_widget, 80)"
       Replace goal?
 › As  New objective: New goal
 
-  GP
+  so
     › 1. Replace current goal  Set the new objective and start it now
       2. Cancel                Keep the current goal
 

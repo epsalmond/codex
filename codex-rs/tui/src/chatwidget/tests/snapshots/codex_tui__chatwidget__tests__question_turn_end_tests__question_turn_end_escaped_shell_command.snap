@@ -1,6 +1,6 @@
 ---
 source: tui/src/chatwidget/tests/question_turn_end_tests.rs
-expression: "normalize_snapshot_paths(render_bottom_popup(&chat, 80))"
+expression: "normalize_response_clock(normalize_snapshot_paths(render_bottom_popup(&chat,\n80)))"
 ---
 › \!echo partial
 
@@ -8,4 +8,4 @@ expression: "normalize_snapshot_paths(render_bottom_popup(&chat, 80))"
 
   answer
 
-  sol · /tmp/project · ⏱ 2:24 AM
+  sol · /tmp/project · ⏱ hh:mm XM

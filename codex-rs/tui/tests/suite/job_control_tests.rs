@@ -7,7 +7,7 @@ use super::write_test_config_with_bundled_models;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
-use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -81,8 +81,10 @@ finally:
     write_test_config_with_bundled_models(home.path(), &repo_root)?;
     let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
         .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
-    let mut terminal = PtyCodex::start_binary(
-        Path::new("python3"),
+    let mut command = Command::new("python3");
+    command.env("TERM_PROGRAM", "kitty");
+    let mut terminal = PtyCodex::start_command(
+        command,
         &repo_root,
         home,
         &[

@@ -14,9 +14,10 @@ Overview
   Token usage:  0 total  (0
               input + 0
               output)
+  Shake watermark:
+              unavailable
   Limits:     data not
               available yet
-
 
   ←→ ↑/↓/j/k c all u usage esc
 
@@ -35,6 +36,7 @@ Session
               without starting
               duplicate jobs
   Collaboration mode:  Default
+
 
   ←→ ↑/↓/j/k c all u usage esc
 

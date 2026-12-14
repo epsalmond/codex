@@ -1,7 +1,7 @@
 ---
 source: tui/src/chatwidget/tests/startup_submission_tests.rs
-expression: "super::helpers::normalize_snapshot_paths(render_bottom_popup(&chat, 80))"
+expression: "super::helpers::normalize_response_clock(super::helpers::normalize_snapshot_paths(render_bottom_popup(&chat,\n80)))"
 ---
 › CURRENT_A
 
-  sol · /tmp/project · ⏱ 2:24 AM
+  sol · /tmp/project · ⏱ hh:mm XM

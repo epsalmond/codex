@@ -5,7 +5,7 @@ expression: confirmation
                 Plugins
 › Ask Codex to  Remove Repo Marketplace marketplace?
                 This removes the configured marketplace from Codex.
-  GPT-5.6-Sol
+  sol · /tmp/p
 
               › 1. Remove marketplace  Remove this marketplace from the available
                                        plugin list

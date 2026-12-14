@@ -5,7 +5,7 @@ expression: "render_bottom_popup(&chat, 80)"
       Delete this worktree?
 › As  /repo/worktree
 
-  GP
+  so
     › 1. Cancel
       2. Delete worktree  Keeps thread history; may disrupt other sessions
 

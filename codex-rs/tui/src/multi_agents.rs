@@ -899,7 +899,14 @@ mod tests {
             .flat_map(|row| row.hyperlinks)
             .map(|link| (link.agent_id(), link.terminal_destination()))
             .collect();
-        assert_eq!(targets, vec![(Some(robie_id), None), (Some(bob_id), None)]);
+        assert_eq!(
+            targets,
+            vec![
+                (Some(robie_id), None),
+                (Some(bob_id), None),
+                (Some(waiting_id), None),
+            ]
+        );
 
         let finished_with_error = tool_call_history_cell(
             &ThreadItemPayload::CollabAgentToolCall {

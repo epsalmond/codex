@@ -24,5 +24,5 @@ expression: normalize_snapshot_paths(buffer_text(buffer))
 
 › Ask Codex to do anything
 
-  gpt-test default · /tmp/project
+  gpt-test · /tmp/project
   ? / esc close

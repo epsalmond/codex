@@ -238,7 +238,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                             Some(json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}}))
                         }
                         "thread/loaded/list" => Some(json!({"result": {"data": [selected, added], "nextCursor": null}})),
-                        "thread/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
+                        "thread/list" | "thread/pendingCompletions/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
                         "thread/turns/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
                         "thread/goal/get" => Some(json!({"result": {"goal": null}})),
                         "thread/read" if request.params.as_ref().unwrap()["threadId"] == child.to_string() => Some(json!({"result": {"thread": child_thread}})),

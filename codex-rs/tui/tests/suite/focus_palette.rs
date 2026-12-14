@@ -119,7 +119,7 @@ fn idle_focus_loss_does_not_write_to_the_terminal() -> Result<()> {
         }
         let mut terminal = PtyCodex::start(workspace.path(), codex_home, &args)?;
         terminal.wait_for_startup()?;
-        terminal.wait_for_screen("GPT-5.6-Terra")?;
+        terminal.wait_for_screen("terra")?;
         assert_eq!(terminal.parser.screen().alternate_screen(), fullscreen);
 
         let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -274,7 +274,7 @@ fn default_owned_screen_entry_paints_before_sync_ends_and_exit_clears_inline_dra
         terminal.parser.screen().alternate_screen(),
         "owned screen did not open"
     );
-    terminal.wait_for_screen("GPT-5.6-Terra")?;
+    terminal.wait_for_screen("terra")?;
     ensure!(
         terminal.parser.screen().alternate_screen(),
         "fullscreen did not survive application startup"
@@ -336,7 +336,7 @@ fn quit_drains_mouse_reports_when_startup_da1_is_late() -> Result<()> {
     let mut terminal = PtyCodex::start(&repo_root, codex_home, &[])?;
     // Withhold the startup DA1 until the TUI has entered the alternate screen.
     terminal.keyboard_answered = true;
-    terminal.wait_for_screen("GPT-5.6-Terra")?;
+    terminal.wait_for_screen("terra")?;
     terminal.write_input(b"\x1b[?1;2c/quit")?;
     terminal.wait_for_screen("exit Codex")?;
     terminal.write_input(b"\r")?;
@@ -400,7 +400,7 @@ fn fullscreen_transcript_can_opt_out_to_terminal_scrollback() -> Result<()> {
         &["-c", "tui.fullscreen_transcript=false"],
     )?;
     terminal.wait_for_startup()?;
-    terminal.wait_for_screen("GPT-5.6-Terra")?;
+    terminal.wait_for_screen("terra")?;
     ensure!(
         !terminal
             .output
@@ -461,8 +461,21 @@ impl PtyCodex {
         extra_args: &[&str],
         editor: Option<&Path>,
     ) -> Result<Self> {
+        use std::os::unix::process::CommandExt;
+
         let mut command = Command::new(codex);
         command.env("TERM_PROGRAM", "kitty");
+        // Detach from any inherited controlling `/dev/tty` while leaving the test PTY
+        // non-controlling (matching headless CI, as `directory_trust` tests expect).
+        // SAFETY: `setsid` is async-signal-safe in the pre-exec child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         Self::start_command(command, repo_root, codex_home, extra_args, editor)
     }
 

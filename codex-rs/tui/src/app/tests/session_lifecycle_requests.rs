@@ -9982,8 +9982,8 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                   Select an agent to watch. ⌥← previous, ⌥→ next.
 
 
-                › 1. • Main [default] (current)  idle context ?
-                  2. • /root/worker              idle context ?
+                › 1. • Main [default] (current)  checking pending work context ?
+                  2. • /root/worker              checking pending work context ?
 
                   enter select · / search · c close idle · q hide inactive locally · esc back
                 "
