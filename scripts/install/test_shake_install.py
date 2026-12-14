@@ -12,6 +12,10 @@ import unittest
 
 
 INSTALL_SCRIPT = Path(__file__).parents[2] / "install.sh"
+LOCAL_INSTALL_SCRIPT = Path(__file__).parents[2] / "scripts" / "shake-local-install.sh"
+IDENTITY_HELPER = (
+    Path(__file__).parents[2] / ".github" / "scripts" / "fork-build-identity.py"
+)
 TAG = "local-features-v0.154.0-r202609131200.abcdef1"
 ASSET = "codex-aarch64-apple-darwin.tar.gz"
 PREVIOUS_SOURCE = "9eaf6d018de977d1e67475204e900ca79564a5d3"
@@ -577,6 +581,352 @@ class ShakeInstallTest(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((bin_dir / "codex-shake-estimate").is_file())
+
+    def test_refuses_real_directory_current_without_nesting(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            home_dir = root / "shake-home"
+            current = home_dir / "current"
+            current.mkdir(parents=True)
+            (current / "keep-me").write_text("do not delete\n", encoding="utf-8")
+            write_executable(
+                current / "codex",
+                '#!/bin/sh\nprintf "codex-cli 0.150.0\\n"\n',
+            )
+
+            result, _, _, _ = run_installer(root, home_dir=home_dir)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not a symlink", result.stderr)
+            self.assertTrue(current.is_dir())
+            self.assertFalse(current.is_symlink())
+            self.assertEqual(
+                (current / "keep-me").read_text(encoding="utf-8"),
+                "do not delete\n",
+            )
+            self.assertFalse((current / TAG).exists())
+            self.assertFalse((root / "requests.log").exists())
+
+    def test_refuses_regular_file_current(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            home_dir = root / "shake-home"
+            home_dir.mkdir(parents=True)
+            current = home_dir / "current"
+            current.write_text("user file\n", encoding="utf-8")
+
+            result, _, _, _ = run_installer(root, home_dir=home_dir)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not a symlink", result.stderr)
+            self.assertTrue(current.is_file())
+            self.assertFalse(current.is_symlink())
+            self.assertEqual(current.read_text(encoding="utf-8"), "user file\n")
+
+    def test_replaces_dangling_current_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            home_dir = root / "shake-home"
+            home_dir.mkdir(parents=True)
+            (home_dir / "current").symlink_to("deleted-old-tag")
+
+            result, _, _, _ = run_installer(root, home_dir=home_dir)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((home_dir / "current").is_symlink())
+            self.assertEqual(os.readlink(home_dir / "current"), TAG)
+
+    def test_activation_fails_when_reported_release_tag_mismatches(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            result, _, _, _ = run_installer(
+                root,
+                target_version=(
+                    "codex-cli 0.163.0\n"
+                    f"Source commit: {TARGET_SOURCE}\n"
+                    "Release tag: local-features-v0.154.0-r202609101200.0000000\n"
+                ),
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("activation failed", result.stderr)
+
+
+class ShakeLocalInstallTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.sha = self._create_fixture_repo(self.repo)
+        self.install_root = self.root / "installed"
+        self.bin_dir = self.root / "bin"
+        self.counter = self.root / "counter"
+        self.artifact = self.root / "v8-artifact"
+        self.artifact.write_text("verified fixture\n", encoding="utf-8")
+
+    def _create_fixture_repo(self, repo: Path) -> str:
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.name", "Local Install Test"],
+            check=True,
+        )
+        (repo / ".gitignore").write_text("codex-rs/target/\n", encoding="utf-8")
+        codex_rs = repo / "codex-rs"
+        (codex_rs / "tui" / "src").mkdir(parents=True)
+        (codex_rs / "Cargo.toml").write_text(
+            '[workspace.package]\nversion = "0.0.0"\n', encoding="utf-8"
+        )
+        (codex_rs / "tui" / "src" / "fork_update.rs").write_text(
+            'pub(crate) const SHAKE_FEATURE_VERSION: &str = "0.4.0";\n',
+            encoding="utf-8",
+        )
+        bench_dir = codex_rs / "docs" / "shake-bench"
+        (bench_dir / "scripts").mkdir(parents=True)
+        write_executable(
+            bench_dir / "scripts" / "codex-shake-estimate",
+            "#!/bin/sh\nexit 0\n",
+        )
+        (bench_dir / "scripts" / "shake-savings-estimate.py").write_text(
+            "# stub\n", encoding="utf-8"
+        )
+        (bench_dir / "scripts" / "pricing_lib.py").write_text(
+            "# stub\n", encoding="utf-8"
+        )
+        (bench_dir / "pricing.json").write_text("{}\n", encoding="utf-8")
+
+        gh_scripts = repo / ".github" / "scripts"
+        gh_scripts.mkdir(parents=True)
+        write_executable(
+            gh_scripts / "archive-release-symbols-and-strip-binaries.sh",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                target="" archive_dir=""
+                while (($# > 0)); do
+                  case "$1" in
+                    --target) target=$2; shift 2 ;;
+                    --archive-dir) archive_dir=$2; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                printf 'symbols\\n' > "$archive_dir/codex-symbols-$target.tar.gz"
+                """
+            ),
+        )
+
+        scripts_dir = repo / "scripts"
+        scripts_dir.mkdir(parents=True)
+        write_executable(
+            scripts_dir / "build_codex_package.py",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import argparse
+                from pathlib import Path
+                import shutil
+
+                parser = argparse.ArgumentParser()
+                parser.add_argument("--entrypoint-bin", required=True)
+                parser.add_argument("--code-mode-host-bin", required=True)
+                parser.add_argument("--package-dir", required=True)
+                args, _ = parser.parse_known_args()
+
+                stage = Path(args.package_dir)
+                (stage / "bin").mkdir(parents=True, exist_ok=True)
+                (stage / "codex-path").mkdir(parents=True, exist_ok=True)
+                (stage / "codex-resources").mkdir(parents=True, exist_ok=True)
+                (stage / "codex-package.json").write_text("{}", encoding="utf-8")
+                shutil.copy2(args.entrypoint_bin, stage / "bin" / "codex")
+                shutil.copy2(
+                    args.code_mode_host_bin, stage / "bin" / "codex-code-mode-host"
+                )
+                rg = stage / "codex-path" / "rg"
+                rg.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+                rg.chmod(0o755)
+                """
+            ),
+        )
+
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-qm", "local install fixture"],
+            check=True,
+            env={**os.environ, "GIT_COMMITTER_DATE": "2026-10-21T12:00:00Z"},
+        )
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+    def _run_local_install(
+        self,
+        *extra_args: str,
+        cargo_hook: str = "",
+        wrong_activated_version: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        cargo_log = self.root / "cargo.log"
+        write_executable(
+            tools / "rustc",
+            "#!/bin/sh\nprintf 'host: aarch64-apple-darwin\\n'\n",
+        )
+        wrong_clause = (
+            textwrap.dedent(
+                """\
+                case "\\$0" in
+                  */current/codex)
+                    printf 'codex-cli 0.163.0\\nShake feature version: 0.4.0\\nCLI build: local 0\\nSource commit: 0000000000000000000000000000000000000000\\nRelease tag: wrong-tag\\n'
+                    exit 0
+                    ;;
+                esac
+                """
+            )
+            if wrong_activated_version
+            else ""
+        )
+        cargo_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf \'%s\\n\' "$CODEX_FORK_RELEASE_TAG" >> "$LOCAL_TEST_CARGO_LOG"\n'
+            "mkdir -p target/release\n"
+            'build_rev=$(python3 "$LOCAL_TEST_IDENTITY_HELPER" describe "$CODEX_FORK_RELEASE_TAG")\n'
+            "cat > target/release/codex <<EOF\n"
+            "#!/bin/sh\n"
+            'if [ "\\$1" = "-V" ]; then\n'
+            "  printf 'codex-cli 0.163.0\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            f"{wrong_clause}"
+            "printf 'codex-cli 0.163.0\\nShake feature version: 0.4.0\\nCLI build: %s\\nSource commit: %s\\nRelease tag: %s\\n' \\\n"
+            '  "$build_rev" "$CODEX_FORK_SOURCE_SHA" "$CODEX_FORK_RELEASE_TAG"\n'
+            "EOF\n"
+            "cat > target/release/codex-code-mode-host <<'HOST'\n"
+            "#!/bin/sh\n"
+            "exit 0\n"
+            "HOST\n"
+            "chmod 755 target/release/codex target/release/codex-code-mode-host\n"
+            f"{cargo_hook}"
+        )
+        write_executable(tools / "cargo", cargo_script)
+        env = {
+            **os.environ,
+            "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+            "XDG_CACHE_HOME": str(self.root / "cache"),
+            "CODEX_SHAKE_HOME": str(self.install_root),
+            "CODEX_SHAKE_BIN_DIR": str(self.bin_dir),
+            "CODEX_SHAKE_BUILD_COUNTER": str(self.counter),
+            "RUSTY_V8_ARCHIVE": str(self.artifact),
+            "RUSTY_V8_SRC_BINDING_PATH": str(self.artifact),
+            "LOCAL_TEST_CARGO_LOG": str(cargo_log),
+            "LOCAL_TEST_IDENTITY_HELPER": str(IDENTITY_HELPER),
+        }
+        result = subprocess.run(
+            [
+                "bash",
+                str(LOCAL_INSTALL_SCRIPT),
+                "--repo",
+                str(self.repo),
+                "--version",
+                "0.163.0",
+                *extra_args,
+                "HEAD",
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+            text=True,
+        )
+        return result, cargo_log
+
+    def test_refuses_real_directory_current_before_build_and_dry_run(self) -> None:
+        current = self.install_root / "current"
+        current.mkdir(parents=True)
+        (current / "keep-me").write_text("old build\n", encoding="utf-8")
+
+        for extra_args in (("--dry-run",), ()):
+            with self.subTest(extra_args=extra_args):
+                result, cargo_log = self._run_local_install(*extra_args)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not a symlink", result.stderr)
+                self.assertTrue(current.is_dir())
+                self.assertFalse(current.is_symlink())
+                self.assertEqual(
+                    [p.name for p in current.iterdir()],
+                    ["keep-me"],
+                )
+                self.assertFalse(cargo_log.exists())
+                self.assertFalse(self.counter.exists())
+
+    def test_refuses_real_directory_current_created_during_build(self) -> None:
+        hook = (
+            f'mkdir -p "{self.install_root}/current"\n'
+            f'printf "mid-build\\n" > "{self.install_root}/current/keep-me"\n'
+        )
+        result, _ = self._run_local_install(cargo_hook=hook)
+
+        current = self.install_root / "current"
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a symlink", result.stderr + result.stdout)
+        self.assertTrue(current.is_dir())
+        self.assertFalse(current.is_symlink())
+        self.assertEqual([p.name for p in current.iterdir()], ["keep-me"])
+        self.assertFalse((self.install_root / "last-local-deploy.json").exists())
+
+    def test_no_activate_allows_real_directory_current(self) -> None:
+        current = self.install_root / "current"
+        current.mkdir(parents=True)
+        (current / "keep-me").write_text("old build\n", encoding="utf-8")
+
+        result, _ = self._run_local_install("--no-activate")
+
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue(current.is_dir())
+        self.assertFalse(current.is_symlink())
+        self.assertEqual([p.name for p in current.iterdir()], ["keep-me"])
+        self.assertFalse((self.install_root / "last-local-deploy.json").exists())
+        installed_dirs = [
+            p for p in self.install_root.iterdir() if p.name != "current" and p.is_dir()
+        ]
+        self.assertEqual(len(installed_dirs), 1)
+        self.assertTrue((installed_dirs[0] / "codex").exists())
+
+    def test_activates_symlink_and_verifies_activated_version(self) -> None:
+        self.install_root.mkdir(parents=True)
+        (self.install_root / "current").symlink_to("deleted-previous-tag")
+
+        result, _ = self._run_local_install()
+
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        current = self.install_root / "current"
+        self.assertTrue(current.is_symlink())
+        activated_tag = os.readlink(current)
+        self.assertNotEqual(activated_tag, "deleted-previous-tag")
+        deploy = json.loads(
+            (self.install_root / "last-local-deploy.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(deploy["oldTarget"], "deleted-previous-tag")
+        self.assertEqual(deploy["newTarget"], activated_tag)
+        self.assertEqual(deploy["sourceCommit"], self.sha[:12])
+        version_out = subprocess.check_output(
+            [str(current / "codex"), "--version"], text=True
+        )
+        self.assertIn(f"Release tag: {activated_tag}", version_out)
+        self.assertIn(f"Source commit: {self.sha}", version_out)
+
+    def test_post_activation_verification_fails_on_wrong_active_binary(self) -> None:
+        result, _ = self._run_local_install(wrong_activated_version=True)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation failed", result.stderr + result.stdout)
+        self.assertFalse((self.install_root / "last-local-deploy.json").exists())
 
 
 def run_installer(
