@@ -202,6 +202,15 @@ impl PendingAgentMessage {
             .is_some_and(MessageDelivery::awaits_result_write)
     }
 
+    /// The interrupted turn already used the wake. Keep the report for the next turn.
+    pub(crate) fn into_unread_result(mut self) -> Option<Self> {
+        if !self.awaits_result_write() {
+            return None;
+        }
+        self.communication.trigger_turn = false;
+        Some(self)
+    }
+
     pub(crate) fn consumed(&self, recipient: ThreadId) -> Option<ResultWrite> {
         self.delivery.as_ref()?.consumed(recipient)
     }

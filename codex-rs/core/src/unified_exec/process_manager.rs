@@ -680,6 +680,7 @@ impl UnifiedExecProcessManager {
                 let mode = ExecMode::Resumable {
                     publishing: &publishing,
                 };
+                let process_id = request.process_id;
                 let mut command = Box::pin(manager.exec_command_inner(
                     request,
                     &child,
@@ -695,6 +696,8 @@ impl UnifiedExecProcessManager {
                             child.cancellation_token.cancel();
                             command.await
                         } else {
+                            drop(command);
+                            manager.release_process_id(process_id).await;
                             Err(UnifiedExecError::Cancelled)
                         }
                     }
@@ -764,7 +767,7 @@ impl UnifiedExecProcessManager {
                 "native process manager is shutting down".into(),
             ));
         };
-        let startup = ProcessStartupGuard {
+        let mut startup = ProcessStartupGuard {
             process: None,
             membership: Some(membership),
             startup: Some(startup),
@@ -773,71 +776,26 @@ impl UnifiedExecProcessManager {
             registration: Some(registration.clone()),
             network_approval: None,
         };
-        // Acquisition must survive cancellation: a remote start can already have
-        // succeeded while its acknowledgement is still in flight.
-        let launch_context = UnifiedExecContext::new(
-            Arc::clone(&context.session),
-            Arc::clone(&context.step_context),
-            context.cancellation_token.clone(),
-            context.call_id.clone(),
-        );
-        let launch_request = request.clone();
-        // Acquisition runs on its own task, but approvals still belong to the
-        // initiating nested call, including the refusal policy while idle.
-        let nested_code_mode_call = crate::tools::in_code_mode_nested_call();
-        let launch = async move {
-            let mut startup = startup;
-            let result = launch_context
-                .session
-                .services
-                .unified_exec_manager
-                .open_session_with_sandbox(&launch_request, &launch_context)
-                .await;
-            result.map(|(attempt, deferred)| {
-                let UnifiedExecAttempt {
-                    command_approval,
-                    process,
-                    metrics_sidecar,
-                    permissions,
-                } = attempt;
-                let process = Arc::new(process);
-                startup.process = Some(Arc::clone(&process));
-                startup.network_approval = deferred.clone();
-                if let Some(registration) = &startup.registration {
-                    registration.mark_started();
+        let (attempt, mut deferred_network_approval) =
+            match self.open_session_with_sandbox(&request, context).await {
+                Ok(result) => result,
+                Err(error) => {
+                    self.release_process_id(request.process_id).await;
+                    return Err(error);
                 }
-                (
-                    command_approval,
-                    process,
-                    metrics_sidecar,
-                    permissions,
-                    deferred,
-                    startup,
-                )
-            })
-        };
-        let launch = tokio::spawn(crate::tools::scope_code_mode_nested_call(
-            nested_code_mode_call,
-            launch,
-        ));
-        let (
+            };
+        let UnifiedExecAttempt {
             mut command_approval,
             process,
             mut metrics_sidecar,
             permissions,
-            mut deferred_network_approval,
-            mut startup,
-        ) = match launch.await {
-            Ok(Ok(result)) => result,
-            result => {
-                self.release_process_id(request.process_id).await;
-                return Err(match result {
-                    Ok(Err(error)) => error,
-                    Err(error) => UnifiedExecError::process_failed(error.to_string()),
-                    _ => unreachable!(),
-                });
-            }
-        };
+        } = attempt;
+        let process = Arc::new(process);
+        startup.process = Some(Arc::clone(&process));
+        startup.network_approval = deferred_network_approval.clone();
+        if let Some(registration) = &startup.registration {
+            registration.mark_started();
+        }
         if let Some(completion) = completion.as_ref() {
             completion.publish_process(&process);
         }
@@ -1203,6 +1161,8 @@ impl UnifiedExecProcessManager {
             .await;
 
             self.release_process_id(request.process_id).await;
+            registration.mark_terminal();
+            startup.publish();
             if resumable && context.cancellation_token.is_cancelled() {
                 return Err(UnifiedExecError::Cancelled);
             }
@@ -1842,6 +1802,14 @@ impl UnifiedExecProcessManager {
                 .await;
         }
 
+        if start_options
+            .cancel_before_start
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(UnifiedExecError::Cancelled);
+        }
+
         // TODO(anp): Keep PathUri through the local PTY/process launch boundary.
         let native_cwd =
             request
@@ -1953,6 +1921,10 @@ impl UnifiedExecProcessManager {
         let exec_approval_requirement = prepared
             .approval_requirement(&context.session, &context.step_context)
             .await;
+        if prepared.completion_timeout.is_none() && context.cancellation_token.is_cancelled() {
+            tracing::Span::current().record("outcome", "cancelled");
+            return Err(UnifiedExecError::Cancelled);
+        }
         let req = UnifiedExecToolRequest {
             prepared,
             process_id: request.process_id,

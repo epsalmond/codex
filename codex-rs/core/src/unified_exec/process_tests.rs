@@ -197,6 +197,46 @@ async fn dropping_explicitly_abandoned_remote_start_does_not_clean_up_twice() {
     assert_eq!(observed.recv().await, None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn abandon_start_followed_by_terminate_confirmed_or_terminate_cleans_up_once() {
+    let (process, mut observed) = remote_process_with_cleanup(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    )
+    .await;
+    process.abandon_start();
+    assert_eq!(observed.try_recv(), Ok(Cleanup::AbandonStart));
+
+    process
+        .terminate_confirmed()
+        .await
+        .expect("abandoned process should not re-terminate");
+    process.terminate();
+    drop(process);
+    assert_eq!(observed.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandon_start_after_failed_termination_does_not_clean_up_twice() {
+    let (process, mut observed) = remote_process_with_cleanup(
+        WriteStatus::Accepted,
+        Some("terminate rejected".to_string()),
+        /*sandbox_type*/ None,
+    )
+    .await;
+    let err = process
+        .terminate_confirmed()
+        .await
+        .expect_err("expected terminate failure");
+    assert!(matches!(err, UnifiedExecError::ProcessFailed { .. }));
+    assert_eq!(observed.try_recv(), Ok(Cleanup::Terminate));
+
+    process.finish_failed_termination("terminate rejected".to_string());
+    drop(process);
+    assert_eq!(observed.recv().await, None);
+}
+
 #[tokio::test]
 async fn remote_write_unknown_process_marks_process_exited() {
     let process = remote_process(

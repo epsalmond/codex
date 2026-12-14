@@ -632,10 +632,11 @@ impl InputQueue {
     ///
     /// Unconsumed agent mail returns to the front of the mailbox in order; other input is dropped.
     /// In wake mode the next turn delivers it or a pause holds it, and an unpaused interrupt drops
-    /// it instead, so an interrupted `followup_task` does not restart a subagent. In polling mode
-    /// it is always kept for the next explicit turn: unless a replacing turn takes it, returning
-    /// mail pauses wakeups, so the stop cannot restart on it. Returns whether any mail was
-    /// returned.
+    /// ordinary mail instead (so an interrupted `followup_task` does not restart a subagent) while
+    /// preserving unread tracked results as queue-only mail so their write receipts are not lost.
+    /// In polling mode it is always kept for the next explicit turn: unless a replacing turn takes
+    /// it, returning mail pauses wakeups, so the stop cannot restart on it. Returns whether any
+    /// mail was returned.
     pub(crate) async fn clear_pending(
         &self,
         active_turn: &ActiveTurn,
@@ -660,7 +661,15 @@ impl InputQueue {
         match mode {
             ChildReportMode::WakeOnReport => {
                 if !self.wakeups_paused() && *reason == TurnAbortReason::Interrupted {
-                    return false;
+                    items = items
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            TurnInput::InterAgentCommunication(message) => message
+                                .into_unread_result()
+                                .map(TurnInput::InterAgentCommunication),
+                            _ => None,
+                        })
+                        .collect();
                 }
             }
             ChildReportMode::WaitAgent => {
@@ -1722,6 +1731,82 @@ mod tests {
                 "paused={paused} reason={reason:?} mode={mode:?}"
             );
         }
+    }
+
+    /// In unpaused wake mode, interrupting a turn still drops ordinary mail (like a
+    /// `followup_task`), but preserves unread tracked results as queue-only mail so their
+    /// unconfirmed-result receipts are not leaked.
+    #[tokio::test]
+    async fn clear_pending_in_unpaused_wake_mode_keeps_unread_tracked_results() {
+        let worker = AgentPath::try_from("/root/worker").expect("agent path");
+        let unconfirmed_results = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tracked_comm = make_mail(
+            worker.clone(),
+            AgentPath::root(),
+            "tracked result",
+            /*trigger_turn*/ true,
+        );
+        tracked_comm.id = Some(codex_protocol::ResponseItemId::with_suffix(
+            "msg",
+            uuid::Uuid::now_v7(),
+        ));
+        let delivery = crate::agent_communication::MessageDelivery::publish(
+            &crate::agent_communication::AgentCommunicationContext::new(
+                crate::agent_communication::AgentCommunicationKind::Result,
+                ThreadId::new(),
+            ),
+            tracked_comm.id.clone(),
+            &[],
+            Some(&unconfirmed_results),
+        );
+        let tracked_result = crate::PendingAgentMessage::new(tracked_comm, Some(delivery));
+        assert!(tracked_result.awaits_result_write());
+        assert_eq!(unconfirmed_results.load(Ordering::Acquire), 1);
+
+        let ordinary_followup = TurnInput::InterAgentCommunication(
+            make_mail(
+                AgentPath::root(),
+                worker,
+                "followup",
+                /*trigger_turn*/ true,
+            )
+            .into(),
+        );
+        let input_queue = InputQueue::new();
+        let active_turn = ActiveTurn::default();
+        input_queue
+            .extend_pending_input_for_turn_state(
+                active_turn.turn_state.as_ref(),
+                vec![
+                    ordinary_followup,
+                    TurnInput::InterAgentCommunication(tracked_result),
+                ],
+            )
+            .await;
+
+        assert!(
+            input_queue
+                .clear_pending(
+                    &active_turn,
+                    &TurnAbortReason::Interrupted,
+                    ChildReportMode::WakeOnReport,
+                )
+                .await
+        );
+        assert!(!input_queue.has_trigger_turn_mailbox_items().await);
+        let (delivered, _) = input_queue.drain_mailbox_input_items().await;
+        assert_eq!(delivered.len(), 1);
+        let TurnInput::InterAgentCommunication(returned) = &delivered[0] else {
+            panic!("expected returned tracked result");
+        };
+        assert_eq!(returned.content, "tracked result");
+        assert!(!returned.trigger_turn);
+        assert!(returned.awaits_result_write());
+        returned
+            .consumed(ThreadId::new())
+            .expect("tracked result write receipt")
+            .confirm();
+        assert_eq!(unconfirmed_results.load(Ordering::Acquire), 0);
     }
 
     /// A user pause holds trigger-turn mail but leaves automatic starts possible; a rejected start
