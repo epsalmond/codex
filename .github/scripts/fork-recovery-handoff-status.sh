@@ -149,7 +149,7 @@ if [[ "$fork_mode" == true ]]; then
   if ! jq -e --arg fork_sha "$fork_sha_filter" '
       [ .[] | select((.deployment.payload | type) == "object" and .deployment.payload.fork_sha == $fork_sha) ]
       | all(.[];
-          ((.deployment.id | type) == "number" and (.deployment.id | floor) == .deployment.id)
+          ((.deployment.id | type) == "number" and .deployment.id >= 0 and (.deployment.id | floor) == .deployment.id)
           and ((try (.deployment.created_at | fromdateiso8601) catch null) | type == "number")
         )
     ' "$handoffs_file" >/dev/null; then
@@ -187,7 +187,7 @@ if [[ "$fork_mode" == true ]]; then
       | all(.[];
           (.statuses | length == 0)
           or (
-            (.statuses | all(.[]; (type == "object") and ((.id | type) == "number") and ((.id | floor) == .id)))
+            (.statuses | all(.[]; (type == "object") and ((.id | type) == "number") and .id >= 0 and ((.id | floor) == .id)))
             and ((.statuses | max_by(.id) | try (.created_at | fromdateiso8601) catch null) | type == "number")
           )
         )
@@ -224,12 +224,11 @@ if [[ "$fork_mode" == true ]]; then
             }
         )
       | sort_by(.deployment_id) | reverse
-      | (.[0].deployment_id // 0) as $newest_id
-      | ([.[] | select(.state == "success") | .deployment_id] | max // 0) as $max_success_id
+      | ([.[] | select(.state == "success") | .deployment_id] | max) as $max_success_id
       | map(
           . + {
             stuck_reason: (
-              if (.state == "failure" or .state == "error") and (.deployment_id == $newest_id or .deployment_id > $max_success_id) then
+              if (.state == "failure" or .state == "error") and ($max_success_id == null or .deployment_id > $max_success_id) then
                 "failed"
               elif (.state == "" or .state == "in_progress" or .state == "queued" or .state == "pending") and (.age > $stall_seconds) then
                 "stalled"

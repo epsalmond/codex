@@ -47,6 +47,7 @@ check() {
   local expected_exit=$1 now=$2
   shift 2
   local actual_exit=0
+  : > "$fixture/summary.md"
   GITHUB_STEP_SUMMARY="$fixture/summary.md" bash "$status_script" \
     --deployment "$fixture/deployment.json" \
     --statuses "$fixture/statuses.json" \
@@ -351,6 +352,27 @@ check_fork 1 "$fork_sha_cur" $((created + 8 * hour)) \
   "queued" \
   "waiting in queue"
 
+# Exact 6h boundary is healthy; >6h (including pending state) is stalled.
+h_pending=$(make_handoff \
+  "$(make_v2_dep 1043 "2026-10-08T20:15:00Z" "rust-v0.174.0" "$upstream_sha_2" "$fork_sha_cur")" \
+  "$(make_statuses "63 pending 2026-10-08T20:15:00Z queued remotely")")
+write_handoffs "$h_pending"
+check_fork 0 "$fork_sha_cur" $((created + 6 * hour)) "healthy"
+check_fork 1 "$fork_sha_cur" $((created + 6 * hour + 1)) \
+  "1043" \
+  "pending" \
+  "stalled (limit 6h)"
+
+# Unknown deployment status emits a warning and exits 0 unless another handoff is stuck.
+h_unknown=$(make_handoff \
+  "$(make_v2_dep 1044 "2026-10-08T20:15:00Z" "rust-v0.174.0" "$upstream_sha_2" "$fork_sha_cur")" \
+  "$(make_statuses "64 mystery 2026-10-08T20:16:00Z unexpected state")")
+write_handoffs "$h_unknown"
+check_fork 0 "$fork_sha_cur" $((created + 10 * hour)) \
+  "::warning title=Unknown recovery handoff status::" \
+  "has status mystery" \
+  "healthy"
+
 # Same (upstream_sha, fork_sha) group: newer succeeded deployment supersedes older failure.
 h_same_group_success=$(make_handoff \
   "$(make_v2_dep 1045 "2026-10-08T21:00:00Z" "rust-v0.173.0" "$upstream_sha_1" "$fork_sha_cur")" \
@@ -358,11 +380,28 @@ h_same_group_success=$(make_handoff \
 write_handoffs "$h_v2_fail" "$h_same_group_success"
 check_fork 0 "$fork_sha_cur" $((created + 10 * hour)) "healthy" "1045"
 
+# Deployment ID 0 failure is still reported when no success deployment exists.
+h_id_zero_fail=$(make_handoff \
+  "$(make_v2_dep 0 "2026-10-08T20:15:00Z" "rust-v0.173.0" "$upstream_sha_1" "$fork_sha_cur")" \
+  "$(make_statuses "1 failure 2026-10-08T20:20:00Z failed at id zero")")
+write_handoffs "$h_id_zero_fail" "$h_new_in_progress"
+check_fork 1 "$fork_sha_cur" $((created + 2 * hour)) "deployment 0" "failed at id zero"
+
 # Usage/validation errors in --fork-sha mode fail closed with exit 2.
 write_handoffs
 check_fork 2 "not-a-sha" $((created + hour))
 printf '{}\n' > "$fixture/handoffs.json"
 check_fork 2 "$fork_sha_cur" $((created + hour))
+h_bad_dep_id=$(make_handoff \
+  "$(make_v2_dep 1049 "2026-10-08T20:15:00Z" "rust-v0.173.0" "$upstream_sha_1" "$fork_sha_cur" | jq '.id = -1')" \
+  "$(make_statuses)")
+write_handoffs "$h_bad_dep_id"
+check_fork 2 "$fork_sha_cur" $((created + hour)) "no id or created_at"
+h_bad_status_time=$(make_handoff \
+  "$(make_v2_dep 1051 "2026-10-08T20:15:00Z" "rust-v0.173.0" "$upstream_sha_1" "$fork_sha_cur")" \
+  "$(make_statuses "70 in_progress not-a-timestamp running")")
+write_handoffs "$h_bad_status_time"
+check_fork 2 "$fork_sha_cur" $((created + hour)) "deployment status JSON has no id or created_at"
 h_bad_schema=$(make_handoff \
   "$(make_v2_dep 1050 "2026-10-08T20:15:00Z" "rust-v0.173.0" "$upstream_sha_1" "$fork_sha_cur" | jq '.payload.schema_version = 4')" \
   "$(make_statuses)")
