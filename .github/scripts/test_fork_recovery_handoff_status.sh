@@ -310,8 +310,9 @@ h_old_v3_fail=$(make_handoff \
 write_handoffs "$h_old_v2_fail" "$h_old_v3_fail"
 check_fork 0 "$fork_sha_cur" $((created + 10 * hour)) "no recovery handoffs"
 
-# 7. Cleared failure when a newer deployment on the same fork_sha succeeds.
+# 7. Recent success (<=6h) on the same fork_sha clears older failures.
 #    Also checks highest-id status wins even when statuses are out of order.
+#    2026-10-08T21:10:00Z is created + 55m.
 h_newer_success=$(make_handoff \
   "$(make_v2_dep 1030 "2026-10-08T21:00:00Z" "rust-v0.174.0" "$upstream_sha_2" "$fork_sha_cur")" \
   "$(make_statuses \
@@ -319,7 +320,26 @@ h_newer_success=$(make_handoff \
     "52 success 2026-10-08T21:10:00Z dispatched" \
     "51 failure 2026-10-08T21:05:00Z transient")")
 write_handoffs "$h_v2_fail" "$h_newer_success"
-check_fork 0 "$fork_sha_cur" $((created + 10 * hour)) "healthy" "1030"
+# Healthy up to and including the 6h boundary after the success status.
+check_fork 0 "$fork_sha_cur" $((created + 55 * 60 + 6 * hour)) "healthy" "1030"
+# Once >6h without advancing main, the stale success fails as stuck AND no longer
+# masks older failed deployments on the same fork_sha.
+check_fork 1 "$fork_sha_cur" $((created + 55 * 60 + 6 * hour + 1)) \
+  "Found 2 stuck recovery handoff(s)" \
+  "1030" \
+  "dispatched recovery did not advance main within 6h" \
+  "1001" \
+  "failure"
+
+# Standalone stale success (>6h) on un-advanced current main fails as stuck.
+write_handoffs "$h_newer_success"
+check_fork 0 "$fork_sha_cur" $((created + 55 * 60 + 6 * hour)) "healthy" "1030"
+check_fork 1 "$fork_sha_cur" $((created + 55 * 60 + 6 * hour + 1)) \
+  "::error title=Stuck recovery handoff::" \
+  "1030" \
+  "success" \
+  "dispatched recovery did not advance main within 6h" \
+  "dispatched"
 
 # Newer failure after an older success on the same fork_sha is still red.
 h_older_success=$(make_handoff \
@@ -373,12 +393,16 @@ check_fork 0 "$fork_sha_cur" $((created + 10 * hour)) \
   "has status mystery" \
   "healthy"
 
-# Same (upstream_sha, fork_sha) group: newer succeeded deployment supersedes older failure.
+# Same (upstream_sha, fork_sha) group: newer recent succeeded deployment supersedes older failure,
+# but still fails as stuck once >6h pass without advancing main.
 h_same_group_success=$(make_handoff \
   "$(make_v2_dep 1045 "2026-10-08T21:00:00Z" "rust-v0.173.0" "$upstream_sha_1" "$fork_sha_cur")" \
   "$(make_statuses "65 success 2026-10-08T21:05:00Z retried and dispatched")")
 write_handoffs "$h_v2_fail" "$h_same_group_success"
-check_fork 0 "$fork_sha_cur" $((created + 10 * hour)) "healthy" "1045"
+check_fork 0 "$fork_sha_cur" $((created + 4 * hour)) "healthy" "1045"
+check_fork 1 "$fork_sha_cur" $((created + 10 * hour)) \
+  "1045" \
+  "dispatched recovery did not advance main within 6h"
 
 # Deployment ID 0 failure is still reported when no success deployment exists.
 h_id_zero_fail=$(make_handoff \

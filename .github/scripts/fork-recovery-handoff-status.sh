@@ -224,14 +224,17 @@ if [[ "$fork_mode" == true ]]; then
             }
         )
       | sort_by(.deployment_id) | reverse
-      | ([.[] | select(.state == "success") | .deployment_id] | max) as $max_success_id
+      | ([.[] | select(.state == "success") | .deployment_id] | max) as $newest_success_id
+      | ([.[] | select(.state == "success" and .age <= $stall_seconds) | .deployment_id] | max) as $max_fresh_success_id
       | map(
           . + {
             stuck_reason: (
-              if (.state == "failure" or .state == "error") and ($max_success_id == null or .deployment_id > $max_success_id) then
+              if (.state == "failure" or .state == "error") and ($max_fresh_success_id == null or .deployment_id > $max_fresh_success_id) then
                 "failed"
               elif (.state == "" or .state == "in_progress" or .state == "queued" or .state == "pending") and (.age > $stall_seconds) then
                 "stalled"
+              elif .state == "success" and .deployment_id == $newest_success_id and .age > $stall_seconds then
+                "dispatched_stalled"
               else
                 ""
               end
@@ -268,6 +271,7 @@ if [[ "$fork_mode" == true ]]; then
 
   summary="Found ${stuck_count} stuck recovery handoff(s) for fork ${fork_sha_filter:0:12}:"
   has_stalled=false
+  has_dispatched_stalled=false
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     d_id=$(jq -r '.deployment_id' <<<"$entry")
@@ -289,6 +293,9 @@ if [[ "$fork_mode" == true ]]; then
     if [[ "$d_reason" == "stalled" ]]; then
       reason_label="stalled (limit ${stall_hours}h)"
       has_stalled=true
+    elif [[ "$d_reason" == "dispatched_stalled" ]]; then
+      reason_label="dispatched recovery did not advance main within ${stall_hours}h"
+      has_dispatched_stalled=true
     fi
     kind_detail="$d_kind"
     if [[ "$d_schema" == "3" ]]; then
@@ -300,6 +307,9 @@ if [[ "$fork_mode" == true ]]; then
 
   if [[ "$has_stalled" == true ]]; then
     summary+=$'\n'"Check the codex-fork-release-processor unit on nas."
+  fi
+  if [[ "$has_dispatched_stalled" == true ]]; then
+    summary+=$'\n'"Inspect the dispatched fork-upstream-update.yml recovery run on GitHub Actions; main has not advanced."
   fi
   summary+=$'\n'"Inspect the terminal processor status and fix its prerequisite before retry on nas. Retry preserves the consumed model budget; exhausted attempts require operator escalation."
 
