@@ -1,7 +1,10 @@
 use super::*;
 use crate::bottom_pane::preview_line_for_title_items;
 use crate::chatwidget::ThreadUsageOutcome;
+use crate::multi_agents::SubagentCounts;
+use chrono::TimeZone;
 use codex_app_server_protocol::ThreadUsage;
+use codex_protocol::config_types::ServiceTier;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
@@ -29,6 +32,7 @@ async fn thread_color_preview_matches_footer() {
                         .into_iter()
                         .map(|item| (item, chat.status_line_value_for_item(item).unwrap())),
                     use_colors,
+                    /*compact*/ false,
                     Some(id),
                     /*pull_request_url*/ None,
                 )
@@ -113,6 +117,106 @@ pub(super) fn cache_rate_limit_snapshot(chat: &mut ChatWidget) {
         plan_type: None,
         rate_limit_reached_type: None,
     }));
+}
+
+#[tokio::test]
+async fn compact_status_line_renders_all_selected_fields_on_one_row() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-6.3-astra")).await;
+    chat.show_welcome_banner = false;
+    cache_project_root(&mut chat, "codex");
+    chat.status_state.terminal_title_status_kind = TerminalTitleStatusKind::Working;
+    chat.bottom_pane.set_task_running(/*running*/ true);
+    chat.set_service_tier(Some(ServiceTier::Fast.request_value().to_string()));
+    let response_at = chrono::Local
+        .with_ymd_and_hms(2026, 12, 19, 14, 30, 0)
+        .single()
+        .expect("fixture local time");
+    chat.last_response_clock = Some(response_at);
+    chat.on_rate_limit_snapshot(Some(RateLimitSnapshot {
+        limit_id: None,
+        limit_name: None,
+        normal_model_slug: None,
+        primary: Some(RateLimitWindow {
+            used_percent: 11,
+            window_duration_mins: Some(7 * 24 * 60),
+            resets_at: Some(response_at.timestamp()),
+        }),
+        secondary: None,
+        credits: None,
+        individual_limit: None,
+        plan_type: None,
+        rate_limit_reached_type: None,
+        spend_control_reached: None,
+    }));
+    let mut usage = make_token_info(
+        /*total_tokens*/ 243_400, /*context_window*/ 272_000,
+    );
+    usage.total_token_usage = TokenUsage {
+        input_tokens: 2_100_000,
+        cached_input_tokens: 2_000_000,
+        output_tokens: 43_000,
+        ..TokenUsage::default()
+    };
+    chat.token_info = Some(usage);
+    chat.token_usage_pending = false;
+
+    let mut items = vec![
+        StatusLineItem::Status,
+        StatusLineItem::ActiveSubagents,
+        StatusLineItem::ModelName,
+        StatusLineItem::ProjectRoot,
+        StatusLineItem::UsedTokens,
+        StatusLineItem::TotalInputTokens,
+        StatusLineItem::WeeklyLimit,
+        StatusLineItem::WeeklyReset,
+        StatusLineItem::LastResponseClock,
+        StatusLineItem::ContextUsed,
+        StatusLineItem::FastMode,
+    ];
+    chat.setup_status_line(items.clone(), /*use_theme_colors*/ true);
+    let regular = status_line_text(&chat).expect("native status line");
+    assert_eq!(
+        regular,
+        "Working · SubAgents: 0/0 · astra · codex · 143K used · 2.1M in · weekly 89% left · Reset: 12/19 2:30 pm · ⏱ 2:30 PM · Context 89% used · Fast"
+    );
+    assert_eq!(crate::width::display_width(&regular), 141);
+
+    items.push(StatusLineItem::Compact);
+    chat.setup_status_line(items.clone(), /*use_theme_colors*/ true);
+    let expected = "Working 0/0 astra codex 143K 2.1M in 89% ↻12/19 14:30 ⏱14:30 ctx 89% Fast";
+    assert_eq!(crate::width::display_width(expected), 73);
+    assert_eq!(status_preview_line(&mut chat, &items), expected);
+
+    for width in [80, 105] {
+        let rendered = render_bottom_popup(&chat, width);
+        assert!(
+            rendered.lines().any(|row| row.trim() == expected),
+            "all fields should appear together at {width} columns:\n{rendered}"
+        );
+    }
+
+    chat.set_subagent_counts(SubagentCounts {
+        running: 3,
+        waiting: 2,
+        total: 8,
+    });
+    chat.set_service_tier(None);
+    let expected = "Working 3+2w/8 astra codex 143K 2.1M in 89% ↻12/19 14:30 ⏱14:30 ctx 89% Std";
+    assert!(
+        render_bottom_popup(&chat, /*width*/ 80)
+            .lines()
+            .any(|row| row.trim() == expected)
+    );
+
+    chat.setup_status_line(
+        vec![StatusLineItem::Compact],
+        /*use_theme_colors*/ true,
+    );
+    assert_eq!(status_line_text(&chat), None);
+    assert_eq!(
+        status_preview_line_option(&mut chat, &[StatusLineItem::Compact]),
+        None,
+    );
 }
 
 #[tokio::test]
@@ -423,6 +527,13 @@ async fn status_surface_preview_omits_unavailable_rate_limit_items() {
             &[StatusLineItem::FiveHourLimit, StatusLineItem::WeeklyLimit]
         ),
         "weekly 91% left"
+    );
+    assert_eq!(
+        status_preview_line(
+            &mut chat,
+            &[StatusLineItem::WeeklyLimit, StatusLineItem::Compact]
+        ),
+        "91%"
     );
     assert_eq!(
         title_preview_line(

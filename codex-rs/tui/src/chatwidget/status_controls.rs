@@ -377,6 +377,11 @@ impl ChatWidget {
                     .map(|value| (item, value))
             }),
         );
+        for item in StatusLineItem::iter() {
+            if let Some(value) = self.compact_status_line_value_for_item(item) {
+                preview_data.set_compact(item, value);
+            }
+        }
         preview_data.thread_id = self.thread_id;
         preview_data.pull_request_url = self.status_line_pull_request_url().map(str::to_owned);
 
@@ -463,16 +468,6 @@ impl ChatWidget {
             .as_ref()
             .map(|info| info.total_token_usage.clone())
             .unwrap_or_default()
-    }
-
-    pub(super) fn status_line_limit_display(
-        &self,
-        window: Option<&RateLimitWindowDisplay>,
-        label: &str,
-    ) -> Option<String> {
-        let window = window?;
-        let remaining = (100.0f64 - window.used_percent).clamp(0.0f64, 100.0f64);
-        Some(format!("{label} {remaining:.0}% left"))
     }
 
     pub(super) fn status_line_reasoning_effort_label(

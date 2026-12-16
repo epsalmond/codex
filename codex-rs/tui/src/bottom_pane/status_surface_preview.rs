@@ -156,6 +156,7 @@ pub(crate) struct StatusSurfacePreviewData {
     pub(crate) thread_id: Option<ThreadId>,
     pub(crate) pull_request_url: Option<String>,
     values: BTreeMap<StatusSurfacePreviewItem, PreviewValue>,
+    compact_values: BTreeMap<StatusLineItem, String>,
 }
 
 impl Default for StatusSurfacePreviewData {
@@ -164,6 +165,7 @@ impl Default for StatusSurfacePreviewData {
             thread_id: None,
             pull_request_url: None,
             values: BTreeMap::new(),
+            compact_values: BTreeMap::new(),
         };
         for item in StatusSurfacePreviewItem::iter() {
             data.set_placeholder(item, item.placeholder());
@@ -216,6 +218,10 @@ impl StatusSurfacePreviewData {
                 is_placeholder: true,
             },
         );
+    }
+
+    pub(crate) fn set_compact(&mut self, item: StatusLineItem, value: String) {
+        self.compact_values.insert(item, value);
     }
 
     pub(crate) fn suppress_placeholder(&mut self, item: StatusSurfacePreviewItem) {
@@ -306,17 +312,41 @@ impl StatusSurfacePreviewData {
     where
         I: IntoIterator<Item = StatusLineItem>,
     {
+        let items = items.into_iter().collect::<Vec<_>>();
+        let compact = items.contains(&StatusLineItem::Compact);
         let segments = items.into_iter().filter_map(|item| {
-            self.value_for(item.preview_item())
-                .map(|value| (item, value.to_string()))
+            let value = self.values.get(&item.preview_item()?)?;
+            let text = if compact {
+                self.compact_values
+                    .get(&item)
+                    .map(String::as_str)
+                    .or_else(|| compact_placeholder(item).filter(|_| value.is_placeholder))
+                    .unwrap_or(&value.text)
+            } else {
+                &value.text
+            };
+            Some((item, text.to_string()))
         });
         status_line_from_segments(
             segments,
             use_theme_colors,
+            compact,
             self.thread_id,
             self.live_value_for(StatusSurfacePreviewItem::PullRequestNumber)
                 .and(self.pull_request_url.as_deref()),
         )
+    }
+}
+
+fn compact_placeholder(item: StatusLineItem) -> Option<&'static str> {
+    match item {
+        StatusLineItem::ActiveSubagents => Some("2/4"),
+        StatusLineItem::UsedTokens => Some("0"),
+        StatusLineItem::WeeklyLimit => Some("0%"),
+        StatusLineItem::WeeklyReset => Some("↻07/19 14:30"),
+        StatusLineItem::LastResponseClock => Some("⏱14:30"),
+        StatusLineItem::ContextUsed => Some("ctx 0%"),
+        _ => None,
     }
 }
 

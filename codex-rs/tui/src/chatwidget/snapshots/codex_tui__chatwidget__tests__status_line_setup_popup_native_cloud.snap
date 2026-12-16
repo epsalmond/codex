@@ -10,11 +10,11 @@ expression: status_line_popup_snapshot(&mut chat)
 › Choose a status line provider
   ───────────────────────
   [x] Use theme colors           Apply colors from the active /theme
+  [ ] Compact formatting         Shorten labels and spacing for the selected fields
   ───────────────────────
   [x] model                      Current model name
   [x] current-dir                Current working directory
   [x] thread-name                Current thread name (omitted when unnamed)
-  [x] weekly-reset               Compact local weekly reset time (omitted when unavailable)
 ↓
   sol · /tmp/project · thread name · Reset: 07/19 2:30 pm · ⏱ 2:30 PM
   enter select · esc back
