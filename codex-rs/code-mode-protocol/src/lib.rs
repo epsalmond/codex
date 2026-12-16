@@ -8,6 +8,7 @@ mod response;
 mod runtime;
 mod session;
 mod shared_catalog;
+mod timer_wait;
 
 pub use catalog::ToolCatalogFormat;
 pub use description::AUTOMATIC_DELIVERY_EXEC_GUIDANCE;
@@ -73,6 +74,7 @@ pub use session::NotificationFuture;
 pub use session::StartedCell;
 pub use session::TerminalReadySupport;
 pub use session::ToolInvocationFuture;
+pub use timer_wait::is_standalone_timer_wait;
 
 pub const PUBLIC_TOOL_NAME: &str = "exec";
 pub const WAIT_TOOL_NAME: &str = "wait";

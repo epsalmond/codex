@@ -4847,3 +4847,94 @@ async fn multi_agent_v2_close_agents_is_top_level_and_opt_out() {
     .await;
     disabled.assert_visible_lacks(&["close_agents"]);
 }
+
+#[tokio::test]
+async fn wake_mode_idle_delay_guard_predicate_respects_wake_and_polling_modes() {
+    let child_source = || {
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").expect("valid path")),
+            agent_nickname: None,
+            agent_role: None,
+        })
+    };
+
+    let mut root_auto_completion = None;
+    let _ = automatic_completion_probe(|turn| {
+        root_auto_completion = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(root_auto_completion, Some(true));
+
+    let mut root_v2_wake_without_async_completion = None;
+    let _ = automatic_completion_probe(|turn| {
+        set_feature(
+            turn,
+            Feature::AsyncProcessCompletion,
+            /*enabled*/ false,
+        );
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.wake_mode_active = true;
+        update_config(turn, |config| {
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Disabled;
+        });
+        root_v2_wake_without_async_completion = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(root_v2_wake_without_async_completion, Some(true));
+
+    let mut wake_child = None;
+    let _ = automatic_completion_probe(|turn| {
+        turn.session_source = child_source();
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.wake_mode_active = true;
+        wake_child = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(wake_child, Some(true));
+
+    let mut non_wake_child = None;
+    let _ = automatic_completion_probe(|turn| {
+        turn.session_source = child_source();
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.wake_mode_active = false;
+        non_wake_child = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(non_wake_child, Some(false));
+
+    let mut explicit_agent_polling = None;
+    let _ = automatic_completion_probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.wake_mode_active = true;
+        update_config(turn, |config| {
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+        });
+        explicit_agent_polling = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(explicit_agent_polling, Some(false));
+
+    let mut explicit_keep_polling_tools = None;
+    let _ = automatic_completion_probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.wake_mode_active = true;
+        update_config(turn, |config| {
+            config.async_completion_polling_tools = codex_features::PollingToolsMode::Keep;
+        });
+        explicit_keep_polling_tools = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(explicit_keep_polling_tools, Some(false));
+
+    let mut review_subagent = None;
+    let _ = automatic_completion_probe(|turn| {
+        turn.session_source = SessionSource::SubAgent(SubAgentSource::Review);
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.wake_mode_active = true;
+        review_subagent = Some(turn.wake_mode_idle_delay_guard_active());
+    })
+    .await;
+    assert_eq!(review_subagent, Some(false));
+}

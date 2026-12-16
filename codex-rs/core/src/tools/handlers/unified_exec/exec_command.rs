@@ -53,6 +53,7 @@ use super::preparation::ParsedExecCommand;
 
 // A byte limit is a conservative hard token bound even for byte-fallback tokenizers.
 const EXEC_COMMAND_REJECTION_MAX_BYTES: usize = 900;
+const WAKE_MODE_SHELL_DELAY_REFUSAL: &str = "Refused idle sleep command in wake mode before starting a process. Do not run a fixed sleep to wait for work; continue independent work or end your turn and resume when the native completion event or child report arrives.";
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ExecCommandHandlerOptions {
@@ -230,6 +231,13 @@ impl ExecCommandHandler {
         )
         .await;
         let prepared = parsed.prepare(self.lifetime)?;
+        if step_context.turn.wake_mode_idle_delay_guard_active()
+            && codex_shell_command::is_idle_shell_delay(&prepared.resolved.command)
+        {
+            return Err(FunctionCallError::RespondToModel(
+                WAKE_MODE_SHELL_DELAY_REFUSAL.to_string(),
+            ));
+        }
         let max_output_tokens = prepared.max_output_tokens;
         let fs = prepared.turn_environment.environment().get_filesystem();
         let aborted = || {
