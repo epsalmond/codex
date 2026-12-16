@@ -169,6 +169,37 @@ fn word_completion_during_a_task_accepts_tab_and_right_then_queues_with_tab() {
     ));
 }
 
+#[test]
+fn word_completion_keeps_visible_preview_across_task_state_transitions() {
+    let mut composer = composer_with_vocabulary();
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    composer.set_task_running(/*running*/ true);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind ");
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    composer.set_task_running(/*running*/ false);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind ");
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    composer.set_task_running(/*running*/ true);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Right),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind");
+}
+
 #[tokio::test(start_paused = true)]
 async fn word_completion_enabled_idle_tab_never_submits_and_preserves_typing() {
     let mut composer = composer_with_vocabulary();
@@ -223,8 +254,17 @@ fn word_completion_respects_custom_queue_and_submit_keybindings() {
     let mut composer = composer_with_vocabulary();
     let mut keymap = RuntimeKeymap::defaults();
     keymap.composer.submit = vec![key_hint::plain(KeyCode::Tab)];
+    keymap.composer.queue = vec![key_hint::ctrl(KeyCode::Char('q'))];
     composer.set_keymap_bindings(&keymap);
 
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::Submitted { text, .. } if text == "Check qzor"
+    ));
+
+    composer.set_task_running(/*running*/ true);
     set_draft(&mut composer, "Check qzor", "Check qzor".len());
     render(&composer, /*width*/ 50);
     assert!(matches!(
