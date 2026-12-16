@@ -119,6 +119,12 @@ struct Record {
     command: Option<String>,
     /// Optional display-only title supplied when the producer starts.
     title: Option<String>,
+    /// Root owners can still recover finished records from ended assignments via
+    /// [`CompletionDrain::ExplicitRootRecovery`]; non-root agents use exact-assignment matching.
+    allows_root_recovery: bool,
+    /// Set once the record's assignment can no longer consume results; running producers stay
+    /// visible until exit and retire once ready.
+    retire_when_ready: bool,
 }
 
 /// Bounds the display-only command kept with each record for status views.
@@ -272,7 +278,7 @@ impl AsyncCompletions {
             owner
                 .services
                 .local_agent_runtime
-                .current_wake_assignment(owner.thread_id())
+                .current_open_wake_assignment(owner.thread_id())
         });
         let root_owner = self.root_owner.get() == Some(&true);
         self.state()
@@ -280,10 +286,11 @@ impl AsyncCompletions {
             .iter()
             .filter(|(_, record)| record.yielded || record.cell_yielded_for_visibility)
             .map(|(id, record)| {
-                let wakes_owner = match &wake_assignment {
-                    Some(assignment) => record.assignment.as_ref() == Some(assignment),
-                    None => root_owner && record.assignment.is_none(),
-                };
+                let wakes_owner = !record.retire_when_ready
+                    && match &wake_assignment {
+                        Some(assignment) => record.assignment.as_ref() == Some(assignment),
+                        None => root_owner && record.assignment.is_none(),
+                    };
                 record.pending(id, wakes_owner)
             })
             .collect()
@@ -519,6 +526,12 @@ impl AsyncCompletions {
                 recorded: false,
                 command: None,
                 title: None,
+                allows_root_recovery: self
+                    .root_owner
+                    .get()
+                    .copied()
+                    .unwrap_or(!turn.session_source.is_non_root_agent()),
+                retire_when_ready: false,
             };
             // Preserve every identifier; reject before launch if escaped metadata cannot fit.
             if !record.metadata_fits(&id) {
@@ -654,6 +667,36 @@ impl AsyncCompletions {
         drop(state);
         drop(removed);
         self.changed();
+    }
+
+    /// Retires finished records whose assignment can no longer consume them, and marks running
+    /// records for that assignment to retire automatically once they finish.
+    pub(crate) fn mark_assignment_unconsumable(self: &Arc<Self>, assignment: &AgentAssignmentId) {
+        let mut state = self.state();
+        let mut retire_ids = Vec::new();
+        let mut notify = false;
+        for (id, record) in &mut state.records {
+            if record.assignment.as_ref() != Some(assignment) || record.allows_root_recovery {
+                continue;
+            }
+            if !record.retire_when_ready {
+                record.retire_when_ready = true;
+                notify = true;
+            }
+            if record.yielded && record.terminal.is_some() {
+                retire_ids.push(id.clone());
+            }
+        }
+        let removed = retire_ids
+            .into_iter()
+            .filter_map(|id| state.records.remove(&id))
+            .collect::<Vec<_>>();
+        let changed = notify || !removed.is_empty();
+        drop(state);
+        drop(removed);
+        if changed {
+            self.changed();
+        }
     }
 }
 
@@ -830,10 +873,17 @@ impl Drop for CompletionReservation {
         let mut state = self.store.state();
         let records = &mut state.records;
         let removed = if self.registered {
-            if let Some(record) = records.get_mut(&self.id) {
-                record.yielded = true;
+            if records
+                .get(&self.id)
+                .is_some_and(|record| record.retire_when_ready && record.terminal.is_some())
+            {
+                records.remove(&self.id)
+            } else {
+                if let Some(record) = records.get_mut(&self.id) {
+                    record.yielded = true;
+                }
+                None
             }
-            None
         } else {
             records.remove(&self.id)
         };
@@ -856,6 +906,25 @@ impl CompletionPublisher {
         // A cell publishes only after its provider-assigned ID is bound.
         if record.terminal.is_some() || matches!(record.producer, Producer::Cell { cell_id: None })
         {
+            return;
+        }
+        if record.retire_when_ready && record.yielded {
+            let collected_cell = match &record.producer {
+                Producer::Cell {
+                    cell_id: Some(cell_id),
+                } if record.cell_identity_current => Some(cell_id.clone()),
+                _ => None,
+            };
+            let removed = state.records.remove(&self.id);
+            if let Some(cell_id) = collected_cell {
+                state.collected_cells.push_back((cell_id, self.id.clone()));
+                if state.collected_cells.len() > MAX_RESERVATIONS {
+                    state.collected_cells.pop_front();
+                }
+            }
+            drop(state);
+            drop(removed);
+            store.changed();
             return;
         }
         let status = match status {

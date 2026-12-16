@@ -312,3 +312,96 @@ async fn status_line_subagents_counts_waiting_owner_through_ready_error_and_rest
     ");
     Ok(())
 }
+
+#[tokio::test]
+async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_retires()
+-> Result<()> {
+    let mut app = make_test_app().await;
+    let server = crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    let [root, child] = [910, 911].map(ThreadId::from_u128);
+    app.primary_thread_id = Some(root);
+    app.bind_thread_view(Some(root));
+    app.upsert_agent_picker_thread(root, None, None, false);
+    app.chat_widget.setup_status_line(
+        vec![StatusLineItem::ActiveSubagents],
+        /*use_theme_colors*/ false,
+    );
+    for notification in [
+        activity_notification(root, child, "/root/worker", SubAgentActivityKind::Started),
+        turn_started_notification(child, "interrupted-turn"),
+        turn_completed_notification(child, "interrupted-turn", TurnStatus::Interrupted),
+    ] {
+        app.handle_app_server_event(
+            &server,
+            codex_app_server_client::AppServerEvent::ServerNotification(Box::new(notification)),
+        )
+        .await;
+    }
+
+    let apply_jobs = |app: &mut App, jobs: Vec<crate::multi_agents::AgentPendingJob>| {
+        let request = app
+            .threads
+            .agent_navigation
+            .begin_pending_jobs_request(child);
+        app.apply_agent_picker_pending_jobs(root, vec![(child, request, Ok(jobs))]);
+    };
+
+    // While the interrupted child's yielded command is still running, count it as waiting and
+    // keep it out of idle cleanup.
+    apply_jobs(
+        &mut app,
+        vec![crate::multi_agents::AgentPendingJob {
+            command: "sleep 12 && printf 'done\\n'".into(),
+            started_at: 1,
+            finished: false,
+            wakes_owner: false,
+        }],
+    );
+    assert_eq!(
+        app.threads.agent_navigation.subagent_counts(Some(root)),
+        crate::multi_agents::SubagentCounts {
+            total: 1,
+            running: 0,
+            waiting: 1,
+        }
+    );
+    assert_eq!(
+        rendered_count(&app),
+        "SubAgents: 1/1 (0 working, 1 waiting)"
+    );
+    assert!(
+        app.threads
+            .agent_navigation
+            .idle_close_targets(root)
+            .is_empty()
+    );
+
+    // Once the command finishes and core retires the unconsumable record, the change event and
+    // empty pending list clear the waiting count and allow idle close.
+    app.handle_app_server_event(
+        &server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::ThreadPendingCompletionsChanged(
+                codex_app_server_protocol::ThreadPendingCompletionsChangedNotification {
+                    thread_id: child.to_string(),
+                },
+            ),
+        )),
+    )
+    .await;
+    apply_jobs(&mut app, Vec::new());
+    assert_eq!(
+        app.threads.agent_navigation.subagent_counts(Some(root)),
+        crate::multi_agents::SubagentCounts {
+            total: 1,
+            running: 0,
+            waiting: 0,
+        }
+    );
+    assert_eq!(rendered_count(&app), "SubAgents: 0/1");
+    assert_eq!(
+        app.threads.agent_navigation.idle_close_targets(root),
+        vec![child]
+    );
+    Ok(())
+}

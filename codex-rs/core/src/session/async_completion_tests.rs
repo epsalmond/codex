@@ -1218,3 +1218,145 @@ async fn pending_status_changes_cover_yield_finish_and_accept_without_an_owner_w
     assert!(changes.has_changed().unwrap());
     assert!(store.pending().is_empty());
 }
+
+#[tokio::test]
+async fn unconsumable_non_root_assignment_retires_finished_records_and_preserves_running_until_exit()
+ {
+    use codex_protocol::protocol::SubAgentSource;
+
+    let (session, mut turn_1) = make_session_and_context().await;
+    let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: ThreadId::new(),
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    });
+    turn_1.session_source = source.clone();
+    let assignment_1 = AgentAssignmentId {
+        thread_id: session.thread_id(),
+        generation: Uuid::new_v4(),
+    };
+    turn_1.agent_assignment.set(assignment_1.clone()).unwrap();
+
+    let (_, mut turn_2) = make_session_and_context().await;
+    turn_2.session_source = source;
+    let assignment_2 = AgentAssignmentId {
+        thread_id: session.thread_id(),
+        generation: Uuid::new_v4(),
+    };
+    turn_2.agent_assignment.set(assignment_2).unwrap();
+
+    let store = Arc::new(AsyncCompletions::default());
+
+    // 1) Already-finished record on assignment_1 retires immediately when marked unconsumable.
+    let mut ready = reserve(&store, &session, &turn_1, "ready").unwrap();
+    ready
+        .register()
+        .publish(CompletionStatus::Exited(0), b"already-done", 0);
+    drop(ready);
+
+    // 2) Running yielded process on assignment_1 stays visible until it finishes.
+    let mut running = reserve(&store, &session, &turn_1, "running").unwrap();
+    let running_pub = running.register();
+    drop(running);
+
+    // 3) Yielded cell waiting on native close stays visible until reservation drops.
+    let mut cell = store
+        .reserve_cell(session.thread_id(), &turn_1, "cell")
+        .unwrap();
+    cell.bind_cell("interrupted-cell").unwrap();
+    let cell_pub = cell.register();
+    cell.mark_cell_yielded_for_visibility();
+
+    // 4) Independent record on assignment_2 must remain untouched and deliverable.
+    let mut next_gen = reserve(&store, &session, &turn_2, "next-gen").unwrap();
+    next_gen
+        .register()
+        .publish(CompletionStatus::Exited(0), b"next-result", 0);
+    drop(next_gen);
+
+    let mut changes = store.subscribe_pending();
+    changes.borrow_and_update();
+    store.mark_assignment_unconsumable(&assignment_1);
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+
+    let pending_calls: Vec<_> = store
+        .pending()
+        .into_iter()
+        .map(|record| (record.call_id, record.ready))
+        .collect();
+    assert!(
+        !pending_calls.iter().any(|(call, _)| call == "ready"),
+        "already-finished unconsumable record must retire immediately"
+    );
+    assert!(pending_calls.contains(&("running".to_owned(), false)));
+    assert!(pending_calls.contains(&("cell".to_owned(), false)));
+    assert!(pending_calls.contains(&("next-gen".to_owned(), true)));
+
+    // Finishing the running process retires it immediately and notifies subscribers.
+    running_pub.publish(CompletionStatus::Exited(0), b"late-done", 0);
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert!(
+        !store
+            .pending()
+            .iter()
+            .any(|record| record.call_id == "running")
+    );
+
+    // Publishing the cell before native close holds it until reservation drops, then retires it.
+    cell_pub.publish(CompletionStatus::CellCompleted, b"cell-done", 0);
+    assert!(
+        store
+            .pending()
+            .iter()
+            .any(|record| record.call_id == "cell")
+    );
+    changes.borrow_and_update();
+    drop(cell);
+    assert!(changes.has_changed().unwrap());
+    assert!(
+        !store
+            .pending()
+            .iter()
+            .any(|record| record.call_id == "cell")
+    );
+    assert!(store.collected_cell("interrupted-cell").is_some());
+
+    // Assignment 2's deliverable result is still intact and claimable.
+    let (claim, items) = current_items(&store, &session, &turn_2);
+    assert_eq!(items.len(), 1);
+    assert_eq!(header_field(&fragment_text(&items[0]), "call"), "next-gen");
+    claim.recorded();
+    store.accept(&[items[0].item.id().unwrap().clone()]);
+    assert!(!store.has_owned_work());
+
+    // Root owners retain finished records for ExplicitRootRecovery even after assignment end.
+    let (root_session, root_turn) = make_session_and_context().await;
+    let root_assignment = AgentAssignmentId {
+        thread_id: root_session.thread_id(),
+        generation: Uuid::new_v4(),
+    };
+    root_turn
+        .agent_assignment
+        .set(root_assignment.clone())
+        .unwrap();
+    let root_store = Arc::new(AsyncCompletions::default());
+    let mut root_job = reserve(&root_store, &root_session, &root_turn, "root-job").unwrap();
+    let root_pub = root_job.register();
+    drop(root_job);
+    root_store.mark_assignment_unconsumable(&root_assignment);
+    root_pub.publish(CompletionStatus::Exited(0), b"root-done", 0);
+    assert_eq!(root_store.pending().len(), 1);
+    assert!(root_store.pending()[0].ready);
+    let (_, replacement_root_turn) = make_session_and_context().await;
+    let (_, recovered) = root_store.claim(
+        root_session.thread_id(),
+        &replacement_root_turn,
+        CompletionDrain::ExplicitRootRecovery,
+        &[],
+    );
+    assert_eq!(recovered.len(), 1);
+}

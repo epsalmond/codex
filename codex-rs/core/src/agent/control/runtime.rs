@@ -829,6 +829,13 @@ impl LocalAgentRuntime {
         self.wake_coordinator.current_assignment(thread_id)
     }
 
+    pub(crate) fn current_open_wake_assignment(
+        &self,
+        thread_id: ThreadId,
+    ) -> Option<AgentAssignmentId> {
+        self.wake_coordinator.current_open_assignment(thread_id)
+    }
+
     /// Named work holding `assignment` open, with children labelled by agent path, from one
     /// coordinator snapshot; `None` when `assignment` is not current.
     pub(crate) fn named_pending_work(
