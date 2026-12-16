@@ -113,15 +113,15 @@ pub(crate) fn nearest_checkout(cwd: &Path) -> Option<&Path> {
     None
 }
 
-fn owned_directory(path: &Path) -> io::Result<RootIdentity> {
+pub(crate) fn owned_directory(path: &Path) -> io::Result<RootIdentity> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || !owned(&metadata) {
+    if !metadata.is_dir() || !is_owned(&metadata) {
         return Err(invalid());
     }
     RootIdentity::read(path)
 }
 
-fn owned(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_owned(metadata: &fs::Metadata) -> bool {
     metadata.uid() == unsafe { libc::geteuid() }
         && metadata.mode() & 0o002 == 0
         // NAS worktrees can use the operator's private group under umask 002.
@@ -136,7 +136,7 @@ fn read_metadata(path: &Path) -> io::Result<Vec<u8>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || !owned(&metadata) {
+    if !metadata.is_file() || !is_owned(&metadata) {
         return Err(invalid());
     }
     let mut content = Vec::new();
