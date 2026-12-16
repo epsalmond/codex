@@ -256,7 +256,7 @@ impl UnifiedExecProcess {
         self.termination_requested.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn terminate_gracefully(self: &Arc<Self>) {
         if !self.has_exited() {
             self.termination_requested.store(true, Ordering::Release);
