@@ -336,18 +336,11 @@ impl App {
         if self.primary_thread_id != Some(root) {
             return None;
         }
-        let refresh = match result {
-            Ok(refresh) => refresh,
+        let (refresh, refresh_ok) = match result {
+            Ok(refresh) => (refresh, true),
             Err(err) => {
                 tracing::warn!(%err, "failed to refresh agent picker descendants");
-                self.close_unconfirmed_unloads(/*returned*/ &HashSet::new());
-                self.threads
-                    .agent_navigation
-                    .prune_untracked_picker_exclusions();
-                if completion.follow_up_requested {
-                    self.refresh_agent_picker_threads(app_server, root);
-                }
-                return None;
+                (AgentPickerThreadRefresh::default(), false)
             }
         };
         let returned = refresh
@@ -507,14 +500,17 @@ impl App {
             }
             self.refresh_agent_picker_threads(app_server, root);
         }
-        self.refresh_agent_picker_pending_jobs(
-            app_server,
-            root,
-            self.threads.agent_navigation.tracked_thread_ids(),
-        );
+        if refresh_ok {
+            self.refresh_agent_picker_pending_jobs(
+                app_server,
+                root,
+                self.threads.agent_navigation.tracked_thread_ids(),
+            );
+        }
 
         // Also syncs the active agent label and pending approvals before updating rows.
         if self.refresh_agent_picker()
+            && refresh_ok
             && self.chat_widget.active_view_id() == Some(AGENT_PICKER_VIEW_ID)
         {
             self.refresh_agent_picker_previews(

@@ -314,6 +314,10 @@ impl UnifiedExecProcess {
         if self.startup_handoff.set(StartupHandoff::Abandoned).is_err() {
             return;
         }
+        if self.termination_settled.swap(true, Ordering::AcqRel) {
+            self.finish_termination();
+            return;
+        }
         match &self.process_handle {
             ProcessHandle::Local(handle) => handle.terminate(),
             ProcessHandle::ExecServer(handle) => Arc::clone(handle).abandon_start(),
