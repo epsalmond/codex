@@ -59,11 +59,11 @@ async fn polling_guard_same_turn_without_goal(case: &str) -> Result<()> {
             "process" => {
                 #[cfg(windows)]
                 {
-                    "// @exec: {\"yield_time_ms\":30000}\nconst process = await tools.exec_command({cmd: 'powershell -Command \"Start-Sleep -Seconds 60\"', yield_time_ms: 1}); for (let i = 0; i < 4; i++) text(await tools.write_stdin({session_id: process.session_id, yield_time_ms: 1}));"
+                    "// @exec: {\"yield_time_ms\":30000}\nconst process = await tools.exec_command({cmd: 'powershell -Command \"while (-not (Test-Path never-release)) { Start-Sleep -Milliseconds 50 }\"', yield_time_ms: 1}); for (let i = 0; i < 4; i++) text(await tools.write_stdin({session_id: process.session_id, yield_time_ms: 1}));"
                 }
                 #[cfg(not(windows))]
                 {
-                    "// @exec: {\"yield_time_ms\":30000}\nconst process = await tools.exec_command({cmd: 'sleep 60', yield_time_ms: 1}); for (let i = 0; i < 4; i++) text(await tools.write_stdin({session_id: process.session_id, yield_time_ms: 1}));"
+                    "// @exec: {\"yield_time_ms\":30000}\nconst process = await tools.exec_command({cmd: 'while [ ! -f never-release ]; do sleep 0.05; done', yield_time_ms: 1}); for (let i = 0; i < 4; i++) text(await tools.write_stdin({session_id: process.session_id, yield_time_ms: 1}));"
                 }
             }
             _ => unreachable!(),

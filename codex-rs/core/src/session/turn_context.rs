@@ -490,6 +490,32 @@ impl TurnContext {
                     )))
     }
 
+    /// How this turn's thread learns about child agent reports.
+    pub(crate) fn child_report_mode(&self) -> crate::session::multi_agents::ChildReportMode {
+        if self.multi_agent_version != MultiAgentVersion::V2 {
+            return crate::session::multi_agents::ChildReportMode::WaitAgent;
+        }
+        crate::session::multi_agents::ChildReportMode::for_thread(
+            &self.config.multi_agent_v2,
+            &self.session_source,
+            self.wake_mode_active,
+        )
+    }
+
+    /// Whether this turn runs in wake mode where obvious idle shell sleeps and standalone
+    /// JavaScript timer waits should be rejected before execution. Explicit polling mode
+    /// (`agent_polling = "enabled"` or `polling_tools = "keep"`) disables the guard.
+    pub(crate) fn wake_mode_idle_delay_guard_active(&self) -> bool {
+        if self.config.multi_agent_v2.agent_polling == codex_features::AgentPolling::Enabled
+            || self.config.async_completion_polling_tools == codex_features::PollingToolsMode::Keep
+        {
+            return false;
+        }
+        self.automatic_completion_active()
+            || self.child_report_mode()
+                == crate::session::multi_agents::ChildReportMode::WakeOnReport
+    }
+
     /// Whether Code Mode replaces `wait` with `exec_terminate`: automatic completion is active
     /// and the session's provider reports cell readiness.
     pub(crate) fn code_mode_automatic_completion(&self) -> bool {

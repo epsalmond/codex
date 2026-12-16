@@ -412,3 +412,27 @@ fn strict_action_and_output_grammar_preserves_real_targets_and_progress() {
         None
     );
 }
+
+#[test]
+fn timer_only_wrapper_recognizes_ordinary_timer_variations_and_preserves_real_cells() {
+    for code in [
+        "await new Promise(resolve=>setTimeout(resolve,14000))",
+        "await new Promise(resolve => setTimeout(resolve, 14000));",
+        "// @exec: {\"yield_time_ms\": 20000}\nawait new Promise((r) => setTimeout(r, 5000));",
+    ] {
+        assert!(
+            observation::timer_only(code),
+            "expected timer-only wrapper for {code:?}"
+        );
+    }
+
+    for code in [
+        "await new Promise(done => setTimeout(done, 1)); text(\"ack\");",
+        "text(await tools.collaboration__list_agents({}));",
+    ] {
+        assert!(
+            !observation::timer_only(code),
+            "expected non-timer wrapper for {code:?}"
+        );
+    }
+}

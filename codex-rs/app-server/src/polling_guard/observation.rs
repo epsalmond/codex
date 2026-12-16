@@ -180,16 +180,11 @@ pub(super) fn check(name: &str, arguments: &str) -> Option<Check> {
     }
 }
 
-// Deliberately one exact timer-only grammar, not a JavaScript classifier.
-fn timer_only(code: &str) -> bool {
-    code.trim()
-        .strip_prefix("await new Promise(resolve => setTimeout(resolve, ")
-        .and_then(|tail| tail.strip_suffix("));"))
-        .filter(|duration| {
-            !duration.is_empty() && duration.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        .and_then(|duration| duration.parse::<u32>().ok())
-        .is_some_and(|duration| duration <= 60_000)
+pub(super) fn timer_only(code: &str) -> bool {
+    let source = codex_code_mode::parse_exec_source(code)
+        .map(|parsed| parsed.code)
+        .unwrap_or_else(|_| code.to_owned());
+    codex_code_mode::is_standalone_timer_wait(&source)
 }
 
 pub(super) fn output_text(output: &ResponseInputItem) -> Option<&str> {

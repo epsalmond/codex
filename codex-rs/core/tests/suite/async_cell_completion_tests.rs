@@ -349,9 +349,9 @@ async fn active_cell_completion(case: Case) -> Result<()> {
         release_read: Arc::new(tokio::sync::Notify::new()),
     });
     let command = if cfg!(windows) {
-        "Start-Sleep -Seconds 1; echo native-tail"
+        "for ($i=0; $i -lt 5; $i++) { Start-Sleep -Milliseconds 200 }; echo native-tail"
     } else {
-        "sleep 1; echo native-tail"
+        "for i in 1 2 3 4 5; do sleep 0.2; done; echo native-tail"
     };
     let code = match case {
         Case::NestedRead => format!(
@@ -1067,7 +1067,7 @@ async fn cell_reservation_capacity_rejects_before_execution() -> Result<()> {
 #[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cell_polling_another_cells_process_delivers_its_completion() -> Result<()> {
-    let launch = "text(JSON.stringify(await tools.exec_command({cmd:'sleep 7; echo process-tail',yield_time_ms:250})));";
+    let launch = "text(JSON.stringify(await tools.exec_command({cmd:'for i in 1 2 3 4 5 6 7; do sleep 1; done; echo process-tail',yield_time_ms:250})));";
     let poll = "// @exec: {\"yield_time_ms\": 500}\ntext(await tools.write_stdin({session_id:1000,chars:'',yield_time_ms:5000})); text('poll-tail');";
     let (release, gate) = tokio::sync::oneshot::channel();
     let (server, _) = start_streaming_sse_server(vec![

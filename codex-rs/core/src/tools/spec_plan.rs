@@ -1021,14 +1021,7 @@ fn required_child_management_tool_names(
 }
 
 fn child_report_mode(turn_context: &TurnContext) -> ChildReportMode {
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-        return ChildReportMode::WaitAgent;
-    }
-    ChildReportMode::for_thread(
-        &turn_context.config.multi_agent_v2,
-        &turn_context.session_source,
-        turn_context.wake_mode_active,
-    )
+    turn_context.child_report_mode()
 }
 
 fn image_generation_available(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
