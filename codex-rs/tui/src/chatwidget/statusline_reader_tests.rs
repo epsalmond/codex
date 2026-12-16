@@ -681,7 +681,13 @@ async fn statusline_changing_provider_or_reconnecting_discards_the_previous_read
                 reader.chat.pause_for_disconnect();
                 assert_eq!(
                     footer(&reader.chat),
-                    Some(reader.chat.model_display_name().into())
+                    Some(
+                        reader
+                            .chat
+                            .model_catalog()
+                            .status_line_display_name(reader.chat.current_model())
+                            .into()
+                    )
                 );
                 reader.assert_idle();
                 reader.chat.statusline_disconnected = false;

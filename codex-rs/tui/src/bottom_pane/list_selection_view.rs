@@ -1749,7 +1749,7 @@ impl BottomPaneView for ListSelectionView {
     }
 
     fn search_query(&self) -> Option<&str> {
-        self.is_searchable.then_some(self.search_query.as_str())
+        ListSelectionView::search_query(self)
     }
 
     fn active_tab_id(&self) -> Option<&str> {

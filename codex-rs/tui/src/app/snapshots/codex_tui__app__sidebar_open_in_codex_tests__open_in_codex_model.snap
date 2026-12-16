@@ -27,12 +27,16 @@ Scenario: The model opens a workspace file and receives a queued result while th
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Show me line 42 of the plan.
 -- request 2 (turn) --
-04:function_call/mcp__codex_tui.open_in_codex:{"target":{"line":42,"path":"PLAN.md","type":"file"}}
-05:function_call_output:Wall time: <DURATION> seconds
+06:function_call/mcp__codex_tui.open_in_codex:{"target":{"line":42,"path":"PLAN.md","type":"file"}}
+07:function_call_output:Wall time: <DURATION> seconds
     Output:
     {"status":"queued","threadId":"<UUID 1>"}

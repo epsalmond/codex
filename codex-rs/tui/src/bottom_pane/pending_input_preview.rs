@@ -29,8 +29,7 @@ pub(crate) struct PendingInputPreview {
     pub queued_agent_results: u32,
     /// One-time explanation of wake mode, shown while the root waits only on its children.
     pub wake_mode_hint: bool,
-    /// Key combination rendered in the hint line.  Defaults to Alt+Up but may
-    /// be overridden for terminals where that chord is unavailable.
+    /// Key combination rendered in the hint line. Defaults to Shift+Left.
     pub(super) edit_binding: Option<key_hint::ShortcutHint>,
     /// Key combination rendered for immediately interrupting and sending steers.
     interrupt_binding: Option<key_hint::ShortcutHint>,
@@ -52,7 +51,7 @@ impl PendingInputPreview {
             queued_messages: Vec::new(),
             queued_agent_results: 0,
             wake_mode_hint: false,
-            edit_binding: Some(key_hint::alt(KeyCode::Up).into()),
+            edit_binding: Some(key_hint::shift(KeyCode::Left).into()),
             interrupt_binding: Some(key_hint::plain(KeyCode::Esc).into()),
         }
     }

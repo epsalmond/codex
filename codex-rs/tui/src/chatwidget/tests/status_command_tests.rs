@@ -634,6 +634,7 @@ async fn status_modal_selects_and_copies_fields_through_an_active_turn() {
         format!("Open\n{open}\n\nFirst j or ↓\n{first}\n\nFirst k or ↑\n{last}")
     );
     chat.handle_key_event(KeyCode::Char('k').into());
+    chat.handle_key_event(KeyCode::Char('k').into());
     chat.handle_key_event(KeyCode::Enter.into());
     assert_matches!(
         events.try_recv(), Ok(AppEvent::CopySelection { text, .. })

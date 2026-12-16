@@ -1059,7 +1059,8 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
             insta::assert_snapshot!(rendered, @"
             › Ask Codex to do anything
 
-              server-model · <PROJECT> · ← for agents
+              server-model · <PROJECT>
+              ← for agents · ? for shortcuts
             ");
         }
         if overview {

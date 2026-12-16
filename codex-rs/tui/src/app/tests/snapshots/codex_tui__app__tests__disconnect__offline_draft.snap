@@ -1,6 +1,6 @@
 ---
 source: tui/src/app/tests/disconnect_tests.rs
-expression: "format!(\"{}\\n{}\",\nlines_to_single_string(&app.transcript_cells.last().unwrap().display_lines(80)),\nrender_bottom_popup(&app.chat_widget, 80))"
+expression: "format!(\"{}\\n{}\",\nlines_to_single_string(&app.transcript_cells.last().unwrap().display_lines(80)),\nnormalize_reconnect_status(&render_bottom_popup(&app.chat_widget, 80)))"
 ---
 
 › only once
@@ -14,5 +14,5 @@ expression: "format!(\"{}\\n{}\",\nlines_to_single_string(&app.transcript_cells.
 
 › keep this draft!
 
-  gpt-test default · /tmp/project
+  gpt-test · /tmp/project
   ⌃c quit

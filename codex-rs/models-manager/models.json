@@ -2,6 +2,7 @@
   "models": [
     {
       "slug": "gpt-6.3-astra",
+      "short_name": "astra",
       "prefer_websockets": true,
       "support_verbosity": true,
       "default_verbosity": "low",

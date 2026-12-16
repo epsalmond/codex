@@ -1899,7 +1899,7 @@ async fn status_snapshot_treats_refreshing_empty_limits_as_unavailable() {
         }
     }
     let sanitized = sanitize_directory(rendered_lines).join("\n");
-    assert!(sanitized.contains("Limits:          not available for this account"));
+    assert!(sanitized.contains("Limits:           not available for this account"));
 }
 
 #[tokio::test]

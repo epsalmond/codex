@@ -49,7 +49,9 @@ async fn question_turn_end_escapes_command_drafts_before_submission() {
             if draft == "!echo partial" && !queued {
                 insta::assert_snapshot!(
                     "question_turn_end_escaped_shell_command",
-                    normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+                    normalize_response_clock(normalize_snapshot_paths(render_bottom_popup(
+                        &chat, /*width*/ 80
+                    )))
                 );
             }
 
