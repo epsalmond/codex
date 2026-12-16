@@ -11,6 +11,16 @@ impl AgentWakeCoordinator {
         self.lock_state().current_by_thread.get(&thread_id).cloned()
     }
 
+    pub(crate) fn current_open_assignment(&self, thread_id: ThreadId) -> Option<AgentAssignmentId> {
+        let state = self.lock_state();
+        let id = state.current_by_thread.get(&thread_id)?;
+        state
+            .assignments
+            .get(id)
+            .is_some_and(|assignment| assignment.phase.is_open())
+            .then(|| id.clone())
+    }
+
     pub(crate) fn assignment_status(&self, thread_id: ThreadId) -> Option<AgentStatus> {
         let state = self.lock_state();
         let id = state.current_by_thread.get(&thread_id)?;
@@ -209,11 +219,13 @@ impl AgentWakeCoordinator {
         ) {
             return Ok(false);
         }
+        let owned_completions = assignment.owned_completions.clone();
         assignment.phase = AssignmentPhase::Interrupted;
         assignment.active_turn_id = None;
         assignment.terminal_turn_id = Some(terminal_turn_id.to_string());
         assignment.terminal_disposition = Some(TurnEndDisposition::Interrupted);
         assignment.last_classified_phase = Some(AssignmentPhase::Interrupted);
+        state.note_assignment_unconsumable(id, &owned_completions);
         state.wake_queue.remove_assignment(id);
         Self::detach_direct_children(&mut state, id);
         if state

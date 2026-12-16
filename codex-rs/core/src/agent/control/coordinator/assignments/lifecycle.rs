@@ -423,6 +423,13 @@ impl AgentWakeCoordinator {
         let mut undelivered_reports = Vec::new();
         if phase.is_terminal() {
             state.wake_queue.remove_assignment(id);
+            if let Some(owned_completions) = state
+                .assignments
+                .get(id)
+                .map(|assignment| assignment.owned_completions.clone())
+            {
+                state.note_assignment_unconsumable(id, &owned_completions);
+            }
             if disposition.is_error() {
                 pause_wakeups();
             }
@@ -575,11 +582,13 @@ impl AgentWakeCoordinator {
         }
         let terminal_turn_id = Uuid::now_v7().to_string();
         let assignment = state.assignments.get_mut(child)?;
+        let owned_completions = assignment.owned_completions.clone();
         assignment.phase = AssignmentPhase::Interrupted;
         assignment.active_turn_id = None;
         assignment.terminal_turn_id = Some(terminal_turn_id.clone());
         assignment.terminal_disposition = Some(TurnEndDisposition::Interrupted);
         assignment.last_classified_phase = Some(AssignmentPhase::Interrupted);
+        state.note_assignment_unconsumable(child, &owned_completions);
         state.wake_queue.remove_assignment(child);
         Self::detach_direct_children(state, child);
         Some(InterruptedChild {
@@ -657,6 +666,7 @@ impl AgentWakeCoordinator {
         let Some(assignment) = state.assignments.remove(child) else {
             return;
         };
+        state.note_assignment_unconsumable(child, &assignment.owned_completions);
         state.wake_queue.remove_assignment(child);
         if assignment.counts_toward_limit {
             state.outstanding_assignments = state.outstanding_assignments.saturating_sub(1);
