@@ -489,9 +489,18 @@ async fn composer_submission_sends_once_and_requests_latest() {
 }
 #[tokio::test]
 async fn dot_composer_sends_expanded_paste_only_to_the_open_room() {
-    for key in [KeyCode::Tab, KeyCode::Enter] {
+    for (word_completion, key, should_send) in [
+        (true, KeyCode::Tab, false),
+        (true, KeyCode::Enter, true),
+        (false, KeyCode::Tab, true),
+    ] {
         let (mut chat, mut events, mut operations) =
             make_chatwidget_manual(/*model_override*/ None).await;
+        chat.configure_word_completion(
+            word_completion,
+            codex_config::types::HistoryPersistence::None,
+            /*ephemeral*/ true,
+        );
         chat.dot_room = Some("review-room".into());
         let text = paste_hidden_shell_payload(&mut chat);
         chat.handle_key_event(KeyEvent::from(key));
@@ -503,7 +512,11 @@ async fn dot_composer_sends_expanded_paste_only_to_the_open_room() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(sends, vec![("review-room".into(), text, None)]);
+        if should_send {
+            assert_eq!(sends, vec![("review-room".into(), text, None)]);
+        } else {
+            assert!(sends.is_empty());
+        }
         assert!(operations.try_recv().is_err());
     }
 }

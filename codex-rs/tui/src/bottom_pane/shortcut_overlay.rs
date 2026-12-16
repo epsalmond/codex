@@ -213,7 +213,12 @@ fn bindings(props: &FooterProps) -> [(&'static str, Vec<Entry>); 3] {
     let session = vec![
         Entry::hint(
             hints.queue,
-            if props.is_task_running || props.queue_submissions {
+            if props.is_task_running
+                || props.queue_submissions
+                || (props.word_completion_enabled
+                    && hints.queue == Some(key_hint::plain(K::Tab).into())
+                    && hints.submit != hints.queue)
+            {
                 "Queue message"
             } else {
                 "Send message"

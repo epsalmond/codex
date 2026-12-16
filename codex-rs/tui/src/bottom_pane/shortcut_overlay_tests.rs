@@ -24,6 +24,7 @@ fn props() -> FooterProps {
         esc_backtrack_hint: false,
         is_task_running: true,
         queue_submissions: false,
+        word_completion_enabled: false,
         collaboration_modes_enabled: true,
         quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
         status_line_value: None,
@@ -346,5 +347,54 @@ fn shortcut_overlay_clipping_preserves_customization_in_small_areas() {
         /*width*/ 28,
         /*height*/ Some(1),
         &props(),
+    );
+}
+
+#[test]
+fn shortcut_overlay_labels_idle_tab_queue_when_word_completion_enabled() {
+    let mut props = props();
+    props.is_task_running = false;
+    props.word_completion_enabled = true;
+
+    let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
+    assert!(
+        guide
+            .lines()
+            .any(|row| row.contains("tab") && row.contains("Queue message")),
+        "expected idle tab queue hint to read Queue message when word completion is enabled:\n{guide}"
+    );
+    assert!(
+        !guide.contains("Send message"),
+        "expected idle tab queue hint not to read Send message:\n{guide}"
+    );
+
+    let mut remapped_queue = props.clone();
+    remapped_queue.key_hints.queue = Some(key_hint::ctrl(KeyCode::Char('q')).into());
+    let guide = ratatui::text::Text::from(lines(&remapped_queue, /*width*/ 80)).to_string();
+    assert!(
+        guide
+            .lines()
+            .any(|row| row.contains("⌃q") && row.contains("Send message")),
+        "expected remapped non-Tab queue hint to still read Send message while idle:\n{guide}"
+    );
+
+    let mut tab_submit = props.clone();
+    tab_submit.key_hints.submit = Some(key_hint::plain(KeyCode::Tab).into());
+    let guide = ratatui::text::Text::from(lines(&tab_submit, /*width*/ 80)).to_string();
+    assert!(
+        guide
+            .lines()
+            .any(|row| row.contains("tab") && row.contains("Send message")),
+        "expected Tab bound to submit to read Send message while idle:\n{guide}"
+    );
+
+    let mut opt_out = props;
+    opt_out.word_completion_enabled = false;
+    let guide = ratatui::text::Text::from(lines(&opt_out, /*width*/ 80)).to_string();
+    assert!(
+        guide
+            .lines()
+            .any(|row| row.contains("tab") && row.contains("Send message")),
+        "expected opt-out idle Tab queue hint to read Send message:\n{guide}"
     );
 }

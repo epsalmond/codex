@@ -16,9 +16,11 @@ hides suggestions in recognized code and file paths and while a completion
 menu is open.
 
 With the default shortcuts, Right Arrow accepts a visible suggestion without
-adding a space. While Codex is idle, Tab also accepts it and adds a space at the
-end of the draft. While a task is running, use Right Arrow to accept a suggestion.
-Tab keeps its usual role of queuing the draft.
+adding a space, and Tab accepts a visible suggestion and adds a space at the end
+of the draft—both while Codex is idle and while a task is running. When word
+completion is enabled, plain Tab does not submit an idle draft (use Enter to
+send). While a task is running and no suggestion is visible, Tab keeps its usual
+role of queuing the draft.
 
 Type an uncommon word yourself and finish it with a space, a newline, or by
 submitting the draft. For example, after typing `Lasse` and a space, try `Ask Las`
