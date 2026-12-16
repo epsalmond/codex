@@ -4,8 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_extension_api::ContentItemKind;
+use codex_extension_api::ContextContributor;
 use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::PromptFragment;
 use codex_extension_api::ToolContributor;
 use codex_lsp_protocol::DEFAULT_TIMEOUT_MS;
 use codex_lsp_protocol::MAX_PATH_BYTES;
@@ -37,10 +41,13 @@ use serde_json::json;
 
 use crate::activity::ActivityContributor;
 use crate::activity::TrialActivity;
+use crate::trial::ThreadHasEnvironment;
 use crate::trial::Trial;
 use crate::trial::TrialDisposition;
 
 const TOOL_NAME: &str = "semantic_navigation";
+const PROMPT_CONTENT_KIND: &str = "semantic_navigation.instructions";
+const NAVIGATION_PROMPT_GUIDANCE: &str = "Prefer `semantic_navigation` (or `tools.semantic_navigation` in Code Mode) for go-to-definition and find-references on saved source files before falling back to text search (`rg`/`grep`). Paths are relative to the session working directory or registered workspace, with 1-based line and column positions. If unavailable, stale, or partial, fall back to bounded text search and file reads.";
 
 /// Snapshot the operator endpoint at host installation. No broker or worker is started.
 pub fn install_with_trial<C: Sync + 'static>(
@@ -83,6 +90,17 @@ fn install_contributor<C: Sync>(
         },
         ordinary_tool_available,
     }));
+    registry.prompt_contributor(Arc::new(NavigationPromptContributor {
+        ordinary_tool_available,
+    }));
+}
+
+fn tool_available(ordinary_tool_available: bool, thread: &ExtensionData) -> bool {
+    thread
+        .get::<TrialDisposition>()
+        .map_or(ordinary_tool_available, |disposition| {
+            disposition.allows_tool()
+        })
 }
 
 #[derive(Clone)]
@@ -103,18 +121,40 @@ impl ToolContributor for NavigationContributor {
         _session: &ExtensionData,
         thread: &ExtensionData,
     ) -> Vec<Arc<dyn ToolExecutor>> {
-        let available = thread
-            .get::<TrialDisposition>()
-            .map_or(self.ordinary_tool_available, |disposition| {
-                disposition.allows_tool()
-            });
-        if available {
+        if tool_available(self.ordinary_tool_available, thread) {
             let mut tool = self.tool.clone();
             tool.trial_activity = thread.get::<TrialActivity>();
             vec![Arc::new(tool)]
         } else {
             Vec::new()
         }
+    }
+}
+
+struct NavigationPromptContributor {
+    ordinary_tool_available: bool,
+}
+
+impl ContextContributor for NavigationPromptContributor {
+    fn contribute_thread_context<'a>(
+        &'a self,
+        _session_store: &'a ExtensionData,
+        thread_store: &'a ExtensionData,
+    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
+        let available = thread_store
+            .get::<ThreadHasEnvironment>()
+            .is_none_or(|has_env| has_env.0)
+            && tool_available(self.ordinary_tool_available, thread_store);
+        Box::pin(async move {
+            if available {
+                vec![PromptFragment::developer_capability(
+                    NAVIGATION_PROMPT_GUIDANCE,
+                    ContentItemKind(PROMPT_CONTENT_KIND.to_owned()),
+                )]
+            } else {
+                Vec::new()
+            }
+        })
     }
 }
 
@@ -143,7 +183,7 @@ impl ToolExecutor for NavigationTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: TOOL_NAME.to_owned(),
-            description: "Find saved-file definitions or references (including the declaration). Paths are relative to the registered workspace; line and column are 1-based Unicode characters. Returns locations and an explicit availability/freshness status. If unavailable, continue with bounded search and file reads.".to_owned(),
+            description: "Find saved-file definitions or references (including the declaration). Paths are relative to the working directory or registered workspace; line and column are 1-based Unicode characters. Returns locations and an explicit availability/freshness status. If unavailable, continue with bounded search and file reads.".to_owned(),
             strict: true,
             parameters: codex_tools::parse_tool_input_schema(&json!({
                 "type": "object",

@@ -50,8 +50,13 @@ pub(crate) struct Assignment {
     assigned_unix_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ThreadHasEnvironment(pub(crate) bool);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TrialDisposition {
     Enrolled(Assignment),
+    Ineligible,
     Unreadable,
 }
 
@@ -75,6 +80,9 @@ impl<C> Trial<C> {
 impl<C: Sync> ThreadLifecycleContributor<C> for Trial<C> {
     fn on_thread_start<'a>(&'a self, input: ThreadStartInput<'a, C>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
+            input
+                .thread_store
+                .insert(ThreadHasEnvironment(!input.environments.is_empty()));
             let Ok(root) = SessionId::from_string(input.session_store.level_id()) else {
                 return;
             };
@@ -85,15 +93,16 @@ impl<C: Sync> ThreadLifecycleContributor<C> for Trial<C> {
                 _ => None,
             };
             match self.disposition(home.clone(), root, cwd).await {
-                Ok(Some(assignment)) => {
-                    input
-                        .thread_store
-                        .insert(TrialDisposition::Enrolled(assignment));
+                Ok(Some(disposition @ TrialDisposition::Enrolled(_))) => {
+                    input.thread_store.insert(disposition);
                     if let Ok(thread) = ThreadId::from_string(input.thread_store.level_id()) {
                         input
                             .thread_store
                             .insert(TrialActivity::new(home, root, thread));
                     }
+                }
+                Ok(Some(disposition)) => {
+                    input.thread_store.insert(disposition);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -114,12 +123,12 @@ impl<C> Trial<C> {
         home: PathBuf,
         root: SessionId,
         cwd: Option<&Path>,
-    ) -> io::Result<Option<Assignment>> {
+    ) -> io::Result<Option<TrialDisposition>> {
         let read_home = home.clone();
-        let existing =
-            tokio::task::spawn_blocking(move || read_assignment(&read_home, root)).await??;
-        if existing.is_some() {
-            return Ok(existing);
+        if let Some(existing) =
+            tokio::task::spawn_blocking(move || read_assignment(&read_home, root)).await??
+        {
+            return Ok(Some(TrialDisposition::Enrolled(existing)));
         }
         let Some(cwd) = cwd else {
             return Ok(None);
@@ -128,11 +137,11 @@ impl<C> Trial<C> {
             .await
             .unwrap_or(false)
         {
-            return Ok(None);
+            return Ok(Some(TrialDisposition::Ineligible));
         }
         tokio::task::spawn_blocking(move || create_assignment(&home, root))
             .await?
-            .map(Some)
+            .map(|assignment| Some(TrialDisposition::Enrolled(assignment)))
     }
 }
 

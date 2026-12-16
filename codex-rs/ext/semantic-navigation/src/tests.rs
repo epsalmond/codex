@@ -367,3 +367,104 @@ async fn rejects_socket_symlinks_and_unsafe_modes_without_connecting() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn prompt_and_tool_exposure_match_trial_disposition_and_environment_presence() {
+    use codex_extension_api::PromptSlot;
+    use codex_protocol::models::ContentItem;
+
+    let (path, _guard) = socket();
+    let mut exposed_builder = ExtensionRegistryBuilder::<()>::new();
+    install_contributor(&mut exposed_builder, path.clone(), true);
+    let exposed_registry = exposed_builder.build();
+
+    let mut hidden_builder = ExtensionRegistryBuilder::<()>::new();
+    install_contributor(&mut hidden_builder, path, false);
+    let hidden_registry = hidden_builder.build();
+
+    let session = ExtensionData::new("session");
+
+    async fn inspect(
+        registry: &codex_extension_api::ExtensionRegistry<()>,
+        session: &ExtensionData,
+        thread: &ExtensionData,
+    ) -> (Vec<Arc<dyn ToolExecutor>>, Vec<PromptFragment>) {
+        let tools = registry.tool_contributors()[0].tools(session, thread);
+        let prompts = registry.context_contributors()[0]
+            .contribute_thread_context(session, thread)
+            .await;
+        (tools, prompts)
+    }
+
+    // 1. Non-trial session with ordinary_tool_available == true exposes tool and prompt.
+    let non_trial = ExtensionData::new("non-trial");
+    let (tools, prompts) = inspect(&exposed_registry, &session, &non_trial).await;
+    assert_eq!(tools.len(), 1);
+    let ToolSpec::Function(spec) = tools[0].spec() else {
+        panic!("function tool spec");
+    };
+    assert!(
+        spec.description
+            .contains("Paths are relative to the working directory or registered workspace")
+    );
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].slot(), PromptSlot::DeveloperCapabilities);
+    assert_eq!(
+        prompts[0].content_kind(),
+        &ContentItemKind(PROMPT_CONTENT_KIND.to_owned())
+    );
+    let ContentItem::InputText { text } = prompts[0].content() else {
+        panic!("input text prompt fragment");
+    };
+    assert!(text.contains("semantic_navigation"));
+    assert!(text.contains("tools.semantic_navigation"));
+    assert!(text.contains("1-based"));
+
+    // 2. Non-trial session with ordinary_tool_available == false exposes neither.
+    let (tools, prompts) = inspect(&hidden_registry, &session, &non_trial).await;
+    assert!(tools.is_empty());
+    assert!(prompts.is_empty());
+
+    // 3. Environment-less thread (e.g. recap generation) suppresses prompt fragment.
+    let no_env = ExtensionData::new("no-env");
+    no_env.insert(ThreadHasEnvironment(false));
+    let (_, prompts) = inspect(&exposed_registry, &session, &no_env).await;
+    assert!(prompts.is_empty());
+
+    // 4. Enrolled On arm exposes BOTH tool and prompt (even when ordinary_tool_available == false).
+    let on_thread = ExtensionData::new("on-arm");
+    let on_assignment: crate::trial::Assignment = serde_json::from_value(json!({
+        "version": 1,
+        "arm": "on",
+        "assigned_unix_ms": 1,
+    }))
+    .unwrap();
+    on_thread.insert(TrialDisposition::Enrolled(on_assignment));
+    for registry in [&exposed_registry, &hidden_registry] {
+        let (tools, prompts) = inspect(registry, &session, &on_thread).await;
+        assert_eq!(tools.len(), 1);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].slot(), PromptSlot::DeveloperCapabilities);
+    }
+
+    // 5. Control Off arm, Ineligible, and Unreadable expose NEITHER tool NOR prompt.
+    let off_assignment: crate::trial::Assignment = serde_json::from_value(json!({
+        "version": 1,
+        "arm": "off",
+        "assigned_unix_ms": 1,
+    }))
+    .unwrap();
+    for disposition in [
+        TrialDisposition::Enrolled(off_assignment),
+        TrialDisposition::Ineligible,
+        TrialDisposition::Unreadable,
+    ] {
+        let thread = ExtensionData::new("suppressed");
+        thread.insert(disposition);
+        for registry in [&exposed_registry, &hidden_registry] {
+            let (tools, prompts) = inspect(registry, &session, &thread).await;
+            assert!(tools.is_empty(), "{disposition:?}");
+            assert!(prompts.is_empty(), "{disposition:?}");
+        }
+    }
+}
