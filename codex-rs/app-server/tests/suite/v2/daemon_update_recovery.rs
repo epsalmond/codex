@@ -654,14 +654,14 @@ async fn managed_shutdown_handles_idle_process_owner(service: bool, force: bool)
         vec![
             StreamingSseChunk {
                 gate: Some(completion_gate),
-                body: responses::sse(vec![responses::ev_response_created("owned-completion")]),
+                body: responses::sse(vec![
+                    responses::ev_response_created("owned-completion"),
+                    responses::ev_assistant_message("result", "The job finished."),
+                ]),
             },
             StreamingSseChunk {
                 gate: Some(wake_gate),
-                body: responses::sse(vec![
-                    responses::ev_assistant_message("result", "The job finished."),
-                    responses::ev_completed("owned-completion"),
-                ]),
+                body: responses::sse(vec![responses::ev_completed("owned-completion")]),
             },
         ],
     ])
@@ -762,6 +762,30 @@ async fn managed_shutdown_handles_idle_process_owner(service: bool, force: bool)
     )
     .await;
     accept_completion.send(()).expect("completion gate");
+    // The stream emits this item after processing response.created, which accepts the result.
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let frame = client.next().await.context("socket closed")??;
+            let Message::Text(text) = frame else { continue };
+            let message: serde_json::Value = serde_json::from_str(&text)?;
+            if message["method"] == "item/completed"
+                && message["params"]["threadId"] == thread
+                && message["params"]["item"]["text"] == "The job finished."
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("wake did not process model acceptance")??;
+    let result = request(
+        &mut client,
+        /*id*/ 7,
+        "thread/pendingCompletions/list",
+        json!({"threadId":thread}),
+    )
+    .await?;
+    assert_eq!(result["data"], json!([]), "the model accepted the result");
     assert_still_running(
         &mut server,
         "the wake turn keeps drain open after acceptance",

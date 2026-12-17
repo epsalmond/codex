@@ -348,12 +348,33 @@ impl AsyncCompletions {
         })
     }
 
+    /// Paused root completions are still available to an explicit turn. During a graceful drain
+    /// only running producers need to hold the daemon when their results cannot start a wake.
+    pub(crate) fn release_ready_root_drain_holds_if_paused(&self, owner: &Session) {
+        if self.root_owner.get() != Some(&true) {
+            return;
+        }
+        let mut state = self.state();
+        if !owner.input_queue.wakeups_paused() {
+            return;
+        }
+        let released = state
+            .records
+            .values_mut()
+            .filter(|record| record.assignment.is_none() && record.terminal.is_some())
+            .filter_map(|record| record.drain_hold.take())
+            .collect::<Vec<_>>();
+        drop(state);
+        drop(released);
+    }
+
     // Never acquire the coordinator or start a turn while holding the record mutex.
     fn changed(self: &Arc<Self>) {
         self.pending_updates.send_replace(());
         let Some(owner) = self.owner.get().and_then(Weak::upgrade) else {
             return;
         };
+        self.release_ready_root_drain_holds_if_paused(&owner);
         let runtime = &owner.services.local_agent_runtime;
         if let Some(assignment) = runtime.current_wake_assignment(owner.thread_id()) {
             runtime.observe_owned_completions(&assignment, self);
