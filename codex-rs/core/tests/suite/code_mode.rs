@@ -7683,9 +7683,16 @@ image({{
     let request = second_mock.single_request();
     let items = custom_tool_output_items(&request, "call-1");
     assert_eq!(items.len(), 6, "unexpected code-mode output: {items:?}");
-    for item in &items[1..] {
+    let expected_items = [
+        ("high", (2048, 768)),
+        ("high", (2048, 768)),
+        ("high", (2048, 768)),
+        ("high", (2048, 768)),
+        ("original", (2304, 864)),
+    ];
+    for (item, (expected_detail, expected_dimensions)) in items[1..].iter().zip(expected_items) {
         assert_eq!(item["type"], "input_image");
-        assert_eq!(item["detail"], "original");
+        assert_eq!(item["detail"], expected_detail);
         let image_url = item["image_url"]
             .as_str()
             .expect("image helper should emit a data URL");
@@ -7693,7 +7700,7 @@ image({{
             .split_once(',')
             .expect("image data URL should have a base64 payload");
         let image = image::load_from_memory(&BASE64_STANDARD.decode(payload)?)?;
-        assert_eq!(image.dimensions(), (2304, 864));
+        assert_eq!(image.dimensions(), expected_dimensions);
     }
 
     let body = request.body_json();
@@ -7925,7 +7932,11 @@ image(out);
     );
     assert_eq!(
         items[1].get("detail").and_then(Value::as_str),
-        Some("original")
+        if unified_image_budget {
+            Some("high")
+        } else {
+            Some("original")
+        }
     );
 
     Ok(())

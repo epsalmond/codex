@@ -749,3 +749,217 @@ fn preparation_errors_use_bounded_actionable_placeholders() {
         assert_eq!(error.placeholder(), expected);
     }
 }
+
+fn noisy_png_data_url(width: u32, height: u32) -> (String, Vec<u8>) {
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    let image = ImageBuffer::from_fn(width, height, |x, y| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407 ^ u64::from(x) ^ (u64::from(y) << 16));
+        Rgba([
+            (state >> 24) as u8,
+            (state >> 32) as u8,
+            (state >> 40) as u8,
+            255,
+        ])
+    });
+    let mut encoded = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, ImageFormat::Png)
+        .expect("encode noisy PNG");
+    let bytes = encoded.into_inner();
+    (data_url_from_bytes("image/png", &bytes), bytes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unified_budget_defaults_to_high_detail_and_preserves_explicit_original() {
+    for (input_detail, expected_detail, effective_detail, input_dimensions, expected_dimensions) in [
+        (
+            None,
+            Some(ImageDetail::High),
+            ImageDetailSetting::High,
+            (2048, 2048),
+            (1600, 1600),
+        ),
+        (
+            Some(ImageDetail::Auto),
+            Some(ImageDetail::High),
+            ImageDetailSetting::High,
+            (2048, 2048),
+            (1600, 1600),
+        ),
+        (
+            Some(ImageDetail::High),
+            Some(ImageDetail::High),
+            ImageDetailSetting::High,
+            (2048, 2048),
+            (1600, 1600),
+        ),
+        (
+            Some(ImageDetail::Low),
+            Some(ImageDetail::High),
+            ImageDetailSetting::High,
+            (2048, 2048),
+            (1600, 1600),
+        ),
+        (
+            Some(ImageDetail::Original),
+            Some(ImageDetail::Original),
+            ImageDetailSetting::Original,
+            (6401, 100),
+            (6000, 94),
+        ),
+    ] {
+        let (image_url, _) = png_data_url(input_dimensions.0, input_dimensions.1);
+        let mut items = vec![ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputImage {
+                image: ImageReference::Inline { image_url },
+                detail: input_detail,
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }];
+
+        let metadata = prepare_response_items(
+            "image-preparation-thread",
+            /*ephemeral*/ false,
+            &mut items,
+            ImagePreparationMode {
+                unified_budget: true,
+                ..Default::default()
+            },
+            ImageResizeNoticeMode::Disabled,
+            &InlineAttachmentStore,
+        )
+        .await;
+
+        let ResponseItem::Message { content, .. } = &items[0] else {
+            panic!("expected message");
+        };
+        let [
+            ContentItem::InputImage {
+                image: ImageReference::Inline { image_url },
+                detail,
+            },
+        ] = content.as_slice()
+        else {
+            panic!("expected image");
+        };
+        assert_eq!(*detail, expected_detail);
+        assert_eq!(decoded_image(image_url).1.dimensions(), expected_dimensions);
+        assert_eq!(
+            metadata,
+            vec![ImagePreparationMetadata {
+                message_role: Some("user".to_string()),
+                item_id: None,
+                effective_detail,
+                source_width: input_dimensions.0,
+                source_height: input_dimensions.1,
+                prepared_width: expected_dimensions.0,
+                prepared_height: expected_dimensions.1,
+            }]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unified_budget_bounds_large_noisy_png_unless_original_requested() {
+    let (large_url, raw_png_bytes) = noisy_png_data_url(/*width*/ 2048, /*height*/ 1536);
+    assert!(
+        raw_png_bytes.len() > 500_000,
+        "expected raw noisy PNG > 500 KB, got {} bytes",
+        raw_png_bytes.len()
+    );
+
+    for decoder in [PromptImageDecoder::Legacy, PromptImageDecoder::Sanitizer] {
+        let mut items = vec![ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: Some("call-noisy".to_string()),
+            name: None,
+            namespace: None,
+            output: FunctionCallOutputPayload::from_content_items(vec![
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::Inline {
+                        image_url: large_url.clone(),
+                    },
+                    detail: None,
+                },
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::Inline {
+                        image_url: large_url.clone(),
+                    },
+                    detail: Some(ImageDetail::Original),
+                },
+            ]),
+            internal_chat_message_metadata_passthrough: None,
+        }];
+
+        prepare_response_items(
+            "image-preparation-thread",
+            /*ephemeral*/ false,
+            &mut items,
+            ImagePreparationMode {
+                unified_budget: true,
+                decoder,
+                ..Default::default()
+            },
+            ImageResizeNoticeMode::Disabled,
+            &InlineAttachmentStore,
+        )
+        .await;
+
+        let ResponseItem::FunctionCallOutput { output, .. } = &items[0] else {
+            panic!("expected function call output");
+        };
+        let [
+            FunctionCallOutputContentItem::InputImage {
+                image:
+                    ImageReference::Inline {
+                        image_url: bounded_url,
+                    },
+                detail: bounded_detail,
+            },
+            FunctionCallOutputContentItem::InputImage {
+                image:
+                    ImageReference::Inline {
+                        image_url: original_url,
+                    },
+                detail: original_detail,
+            },
+        ] = output.content_items().expect("tool output content items")
+        else {
+            panic!("expected two inline images");
+        };
+
+        assert_eq!(*bounded_detail, Some(ImageDetail::High));
+        let (bounded_bytes, _) = decoded_image(bounded_url);
+        assert!(
+            bounded_bytes.len() <= codex_utils_image::MAX_BOUNDED_PROMPT_IMAGE_BYTES,
+            "expected bounded image <= 350_000 bytes, got {} ({decoder:?})",
+            bounded_bytes.len()
+        );
+        let bounded_json = serde_json::to_string(&json!({
+            "type": "input_image",
+            "image_url": bounded_url,
+            "detail": "high",
+        }))
+        .expect("serialize bounded image");
+        assert!(
+            bounded_json.len() <= 500_000,
+            "expected serialized envelope <= 500_000 bytes, got {} ({decoder:?})",
+            bounded_json.len()
+        );
+
+        assert_eq!(*original_detail, Some(ImageDetail::Original));
+        let (_, original_img) = decoded_image(original_url);
+        assert_eq!(original_img.dimensions(), (2048, 1536));
+        assert!(
+            original_url.starts_with("data:image/png;base64,"),
+            "expected original detail to preserve PNG ({decoder:?})"
+        );
+    }
+}
