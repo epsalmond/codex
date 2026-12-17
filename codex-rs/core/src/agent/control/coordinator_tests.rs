@@ -56,6 +56,42 @@ fn new_child(
 }
 
 #[tokio::test]
+async fn finite_work_hold_follows_the_child_report_into_its_parent_turn() {
+    use crate::session::tests::make_session_and_context;
+    use crate::thread_manager::FiniteWorkHold;
+
+    let coordinator = Arc::new(AgentWakeCoordinator::default());
+    let parent = new_root(&coordinator);
+    let child = new_child(&coordinator, &parent, "child-turn");
+    let (_, parent_turn) = make_session_and_context().await;
+    let (count, mut work) = tokio::sync::watch::channel(0);
+    let completion_hold = FiniteWorkHold::new(&count);
+    coordinator
+        .classify_turn_end(&child, "child-turn", TurnEndDisposition::Succeeded)
+        .expect("child turn completes");
+    let routing_hold = coordinator.hold_report_during_drain(&child, completion_hold);
+    let Some(TerminalReportPublication::Published(report)) =
+        coordinator.publish_terminal_report(&child, "child-turn", interruption_report())
+    else {
+        panic!("child report was not published");
+    };
+    drop(routing_hold);
+
+    assert_eq!(*work.borrow_and_update(), 1);
+    let claimed = coordinator.claim_next_mailbox_report(&parent).unwrap();
+    assert!(claimed.mark_enqueued());
+    assert!(coordinator.mark_report_recorded(&report));
+    assert_eq!(
+        coordinator.accept_reports_for_turn(&parent, &[report], Some(&parent_turn)),
+        1
+    );
+    assert_eq!(*work.borrow_and_update(), 1);
+    FiniteWorkHold::release_turn(&parent_turn);
+    assert!(work.has_changed().unwrap());
+    assert_eq!(*work.borrow_and_update(), 0);
+}
+
+#[tokio::test]
 async fn dispatcher_defers_fairly_and_waits_for_a_resource_event() {
     let control = Arc::new(LocalAgentControl::default());
     control.runtime.agent_execution_limiter.initialize(2);

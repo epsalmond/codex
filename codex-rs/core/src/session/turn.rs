@@ -4274,7 +4274,7 @@ async fn try_run_sampling_request(
                 sess.accept_coordinator_report_candidates(&turn_context, report_candidates);
                 sess.services
                     .async_completions
-                    .accept(completion_candidates);
+                    .accept_for_turn(completion_candidates, Some(&turn_context));
                 answer_moderation = None;
                 pending_assessment = None;
                 response_id_for_assessment.clone_from(&response_id);
@@ -4625,7 +4625,7 @@ async fn try_run_sampling_request(
                 sess.accept_coordinator_report_candidates(&turn_context, report_candidates);
                 sess.services
                     .async_completions
-                    .accept(completion_candidates);
+                    .accept_for_turn(completion_candidates, Some(&turn_context));
                 let retry_prompt = resampling.finish_response(
                     end_turn,
                     token_usage.is_some(),

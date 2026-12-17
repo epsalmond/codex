@@ -30,7 +30,12 @@ fn shutdown_waits_for_admitted_requests_but_force_remains_available() {
         &admission,
     );
     assert!(matches!(
-        shutdown.update(running_turn_count, *active.borrow(), connection_count),
+        shutdown.update(
+            running_turn_count,
+            *active.borrow(),
+            /*finite_work_count*/ 0,
+            connection_count
+        ),
         ShutdownAction::Noop
     ));
     shutdown.on_signal(
@@ -41,7 +46,12 @@ fn shutdown_waits_for_admitted_requests_but_force_remains_available() {
     );
     assert!(shutdown.forced());
     assert!(matches!(
-        shutdown.update(running_turn_count, *active.borrow(), connection_count),
+        shutdown.update(
+            running_turn_count,
+            *active.borrow(),
+            /*finite_work_count*/ 0,
+            connection_count
+        ),
         ShutdownAction::Finish
     ));
     drop(in_flight);

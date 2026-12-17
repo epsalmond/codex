@@ -334,6 +334,70 @@ async fn pending_work_inspection_excludes_service_records(ready: bool) {
     store.retire();
 }
 
+#[test_case::test_case(true; "rejected_start")]
+#[test_case::test_case(false; "publication_after_interrupt")]
+#[tokio::test]
+async fn paused_root_completion_releases_daemon_drain_hold(reject_start: bool) {
+    use crate::agent::control::WorkKind;
+    use crate::session::async_completion::CompletionStatus;
+
+    let (home, mut config) = test_config().await;
+    config.features.enable(Feature::MultiAgentV2).unwrap();
+    config
+        .features
+        .enable(Feature::AsyncProcessCompletion)
+        .unwrap();
+    config.multi_agent_v2.agent_polling = AgentPolling::Disabled;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    let (root_id, root) = harness.start_thread().await;
+    let session = &root.session;
+    let runtime = &session.services.local_agent_runtime;
+    runtime.enable_wake_mode();
+    let turn = session.new_default_turn().await;
+    assert_eq!(turn.multi_agent_version, MultiAgentVersion::V2);
+    assert!(turn.agent_assignment.get().is_none());
+
+    let mut finite_work = harness.manager.subscribe_finite_work_count();
+    let work = runtime
+        .reserve_owned_work(session, &turn, "native", WorkKind::Task, None)
+        .expect("reserve finite work");
+    work.mark_started();
+    work.mark_yielded(true);
+    let store = &session.services.async_completions;
+    let mut reservation = store
+        .reserve_with_lifecycle(root_id, &turn, "native", 42, None, &work)
+        .expect("reserve async completion");
+    let publisher = reservation.register();
+    drop(reservation);
+    assert_eq!(*finite_work.borrow_and_update(), 1);
+
+    if !reject_start {
+        session.pause_wakeups_for_interrupt().await;
+        assert!(session.input_queue.wakeups_paused());
+        assert_eq!(*finite_work.borrow_and_update(), 1);
+    }
+    publisher.publish(
+        CompletionStatus::Exited(0),
+        b"retained",
+        /*omitted_bytes*/ 0,
+    );
+    work.mark_terminal();
+    timeout(
+        Duration::from_secs(5),
+        finite_work.wait_for(|count| *count == 0),
+    )
+    .await
+    .expect("an explicit-only result releases the daemon drain hold")
+    .expect("manager keeps the count available");
+    assert!(session.input_queue.wakeups_paused());
+    assert_eq!(
+        session.input_queue.automatic_starts_suppressed(),
+        reject_start
+    );
+    assert!(store.has_ready(root_id, None));
+    assert_eq!(store.published_texts().len(), 1);
+}
+
 #[tokio::test]
 async fn interrupted_wake_child_retires_finished_command_after_report_acceptance() {
     use crate::agent::control::AssignmentPhase;
@@ -412,6 +476,9 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
         .set(child_assignment.clone())
         .expect("bind child assignment to turn");
 
+    let mut finite_work_count = harness.manager.subscribe_finite_work_count();
+    assert_eq!(*finite_work_count.borrow_and_update(), 0);
+
     // Reserve and yield a finite background command under the child's wake assignment.
     let work = runtime
         .reserve_owned_work(
@@ -431,6 +498,9 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
     reservation.set_command("sleep 12 && printf 'done\\n'");
     let publisher = reservation.register();
     drop(reservation);
+
+    assert!(finite_work_count.has_changed().unwrap());
+    assert_eq!(*finite_work_count.borrow_and_update(), 1);
 
     // Interrupt the child while the yielded command is still running and accept the report.
     assert_eq!(
@@ -474,6 +544,8 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
     );
     assert_eq!(runtime.current_wake_assignment(child.thread_id), None);
 
+    assert_eq!(*finite_work_count.borrow_and_update(), 1);
+
     // While the command is still running, preserve it in pending_work and block idle close.
     let summary = runtime.agent_pending_work(child.thread_id).await.unwrap();
     assert_eq!(summary.count, 1);
@@ -499,6 +571,8 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
     drop(work);
 
     assert!(pending_changes.has_changed().unwrap());
+    assert!(finite_work_count.has_changed().unwrap());
+    assert_eq!(*finite_work_count.borrow_and_update(), 0);
     let summary = runtime.agent_pending_work(child.thread_id).await.unwrap();
     assert_eq!(summary.count, 0);
     assert!(summary.jobs.is_empty());

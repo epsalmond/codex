@@ -210,7 +210,7 @@ enum OutboundControlEvent {
 struct ShutdownState {
     requested: bool,
     forced: bool,
-    last_logged_running_turn_count: Option<usize>,
+    last_logged_work: Option<(usize, usize, usize)>,
 }
 
 enum ShutdownAction {
@@ -278,7 +278,7 @@ impl ShutdownState {
 
         turn_admission.begin_drain();
         self.requested = true;
-        self.last_logged_running_turn_count = None;
+        self.last_logged_work = None;
         info!(
             "received shutdown signal; entering graceful restart drain (connections={}, runningAssistantTurns={}, new client turns rejected)",
             connection_count, running_turn_count,
@@ -289,30 +289,34 @@ impl ShutdownState {
         &mut self,
         running_turn_count: usize,
         active_admissions: usize,
+        finite_work_count: usize,
         connection_count: usize,
     ) -> ShutdownAction {
         if !self.requested {
             return ShutdownAction::Noop;
         }
 
-        if self.forced || (running_turn_count == 0 && active_admissions == 0) {
+        if self.forced
+            || (running_turn_count == 0 && active_admissions == 0 && finite_work_count == 0)
+        {
             if self.forced {
                 info!(
-                    "received second shutdown signal; forcing restart with {running_turn_count} running assistant turn(s) and {connection_count} connection(s)"
+                    "received second shutdown signal; forcing restart with {running_turn_count} running assistant turn(s), {finite_work_count} finite work hold(s), and {connection_count} connection(s)"
                 );
             } else {
                 info!(
-                    "shutdown signal restart: no assistant turns running; stopping acceptor and disconnecting {connection_count} connection(s)"
+                    "shutdown signal restart: admitted work has drained; stopping acceptor and disconnecting {connection_count} connection(s)"
                 );
             }
             return ShutdownAction::Finish;
         }
 
-        if self.last_logged_running_turn_count != Some(running_turn_count) {
+        let work = (running_turn_count, active_admissions, finite_work_count);
+        if self.last_logged_work != Some(work) {
             info!(
-                "shutdown signal restart: waiting for {running_turn_count} running assistant turn(s) and {active_admissions} admitted request(s) to finish"
+                "shutdown signal restart: waiting for {running_turn_count} running assistant turn(s), {active_admissions} admitted request(s), and {finite_work_count} finite work hold(s) to finish"
             );
-            self.last_logged_running_turn_count = Some(running_turn_count);
+            self.last_logged_work = Some(work);
         }
 
         ShutdownAction::Noop
@@ -1073,6 +1077,8 @@ pub async fn run_main_with_transport_options(
         let mut thread_created_rx = processor.thread_created_receiver();
         let mut running_turn_count_rx = processor.subscribe_running_assistant_turn_count();
         let mut active_admissions_rx = processor.turn_admission.subscribe_active();
+        let mut finite_work_count_rx = processor.subscribe_finite_work_count();
+        let mut listen_for_finite_work = managed_daemon;
         let mut connections = HashMap::<ConnectionId, Arc<ConnectionSessionState>>::new();
         let mut connection_cleanup_tasks = ConnectionCleanupTasks::new();
         let mut thread_listener_tasks = tokio::task::JoinSet::new();
@@ -1119,8 +1125,19 @@ pub async fn run_main_with_transport_options(
                 // releasing its permit, and shutdown must observe that new turn.
                 let active_admissions = *active_admissions_rx.borrow_and_update();
                 let running_turn_count = *running_turn_count_rx.borrow_and_update();
+                // A turn can yield its registered work before publishing its terminal event.
+                let finite_work_count = if managed_daemon {
+                    *finite_work_count_rx.borrow_and_update()
+                } else {
+                    0
+                };
                 let ready_to_exit = matches!(
-                    shutdown_state.update(running_turn_count, active_admissions, connections.len()),
+                    shutdown_state.update(
+                        running_turn_count,
+                        active_admissions,
+                        finite_work_count,
+                        connections.len()
+                    ),
                     ShutdownAction::Finish
                 );
                 if ready_to_exit {
@@ -1169,6 +1186,12 @@ pub async fn run_main_with_transport_options(
                     changed = active_admissions_rx.changed(), if shutdown_state.requested() => {
                         if changed.is_err() {
                             warn!("turn admission watcher closed during graceful restart drain");
+                        }
+                    }
+                    changed = finite_work_count_rx.changed(), if shutdown_state.requested() && listen_for_finite_work => {
+                        if changed.is_err() {
+                            warn!("finite work watcher closed during graceful restart drain");
+                            listen_for_finite_work = false;
                         }
                     }
                     event = transport_event_rx.recv() => {
