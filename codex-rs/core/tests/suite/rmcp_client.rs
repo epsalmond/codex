@@ -2125,7 +2125,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
         image: ImageReference::Inline {
             image_url: OPENAI_PNG.to_string(),
         },
-        detail: Some(ImageDetail::High),
+        detail: Some(ImageDetail::Low),
     });
     fixture.codex.start_or_steer_turn(input).await?;
     let turn_id = core_test_support::wait_for_event_match(&fixture.codex, |event| match event {
@@ -2198,7 +2198,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
             image: ImageReference::Inline {
                 image_url: OPENAI_PNG.to_string()
             },
-            detail: Some(ImageDetail::Original),
+            detail: Some(ImageDetail::High),
         }),
         "interrupted input must use the current model's unified image budget"
     );
@@ -3510,14 +3510,14 @@ async fn stdio_image_responses_resize_large_image() -> anyhow::Result<()> {
     let resized_url = output[1]["image_url"]
         .as_str()
         .expect("MCP image output should contain a data URL");
-    assert_eq!(output[1]["detail"], "original");
+    assert_eq!(output[1]["detail"], "high");
     let (_, resized_base64) = resized_url
         .split_once(',')
         .expect("resized image should contain a data URL prefix");
     let resized_bytes = BASE64_STANDARD.decode(resized_base64)?;
     let resized = image::load_from_memory(&resized_bytes)?;
     let resized_dimensions = resized.dimensions();
-    assert_eq!(resized_dimensions, (6000, 300));
+    assert_eq!(resized_dimensions, (2048, 102));
 
     server.verify().await;
     Ok(())

@@ -11,6 +11,7 @@ use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::InputModality;
+use codex_utils_image::MAX_BOUNDED_PROMPT_IMAGE_BYTES;
 use codex_utils_image::MAX_SANITIZED_IMAGE_BYTES;
 use codex_utils_image::PromptImageDecoder;
 use codex_utils_image::data_url_from_bytes;
@@ -18,6 +19,7 @@ use serde::Deserialize;
 
 use crate::function_tool::FunctionCallError;
 use crate::image_preparation::ImagePreparationMode;
+use crate::image_preparation::PreparedInlineImage;
 use crate::image_preparation::resize_image;
 use crate::original_image_detail::can_request_original_image_detail;
 use crate::tools::context::ToolEnvironments;
@@ -185,13 +187,6 @@ impl ViewImageHandler {
                     "unable to read image at `{model_visible_path}`: {error}"
                 ))
             })?;
-        // Validate before passing the image to Code Mode or history.
-        if !sanitize {
-            image::load_from_memory(&file_bytes).map_err(|_| invalid_image())?;
-        } else if file_bytes.len() > MAX_SANITIZED_IMAGE_BYTES {
-            return Err(invalid_image());
-        }
-
         let can_request_original_detail =
             can_request_original_image_detail(&step_context.settings.model_info);
         let use_original_detail =
@@ -201,13 +196,31 @@ impl ViewImageHandler {
         } else {
             DEFAULT_IMAGE_DETAIL
         };
+        let pre_bound_for_code_mode = image_detail != ImageDetail::Original
+            && file_bytes.len() > MAX_BOUNDED_PROMPT_IMAGE_BYTES;
+
+        // Validate before passing the image to Code Mode or history.
+        if sanitize {
+            if file_bytes.len() > MAX_SANITIZED_IMAGE_BYTES {
+                return Err(invalid_image());
+            }
+        } else if !pre_bound_for_code_mode {
+            image::load_from_memory(&file_bytes).map_err(|_| invalid_image())?;
+        }
 
         // Return the original so history can resize it and report the change to the model.
         let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
-        if sanitize {
-            // Check the image now so view_image can report an error before returning it.
-            resize_image(&image_url, &mut Some(image_detail), mode).map_err(|_| invalid_image())?;
-        }
+        let prepared = if sanitize || pre_bound_for_code_mode {
+            // Check the image now so view_image can report an error before returning it, and
+            // pre-bound oversized non-original images before handing them to Code Mode so raw
+            // multi-MB PNGs never cross the Code Mode runtime payload cap.
+            resize_image(&image_url, &mut Some(image_detail), mode).map_err(|_| invalid_image())?
+        } else {
+            None
+        };
+        let code_mode_image_url = pre_bound_for_code_mode
+            .then(|| prepared.map(PreparedInlineImage::into_data_url))
+            .flatten();
 
         let item = TurnItem::ImageView(ImageViewItem {
             id: call_id.into(),
@@ -218,6 +231,7 @@ impl ViewImageHandler {
 
         Ok(boxed_tool_output(ViewImageOutput {
             image_url,
+            code_mode_image_url,
             image_detail,
             unified_image_budget: self.options.unified_image_budget,
         }))
@@ -239,6 +253,7 @@ impl CoreToolRuntime for ViewImageHandler {
 
 pub struct ViewImageOutput {
     image_url: String,
+    code_mode_image_url: Option<String>,
     image_detail: ImageDetail,
     unified_image_budget: bool,
 }
@@ -272,11 +287,15 @@ impl ToolOutput for ViewImageOutput {
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
-        let value = if self.unified_image_budget {
-            serde_json::json!({ "image_url": self.image_url })
+        let image_url = self
+            .code_mode_image_url
+            .as_deref()
+            .unwrap_or(&self.image_url);
+        let value = if self.unified_image_budget && self.image_detail != ImageDetail::Original {
+            serde_json::json!({ "image_url": image_url })
         } else {
             serde_json::json!({
-                "image_url": self.image_url,
+                "image_url": image_url,
                 "detail": self.image_detail
             })
         };
@@ -349,6 +368,7 @@ mod tests {
     fn log_preview_omits_image_data() {
         let output = ViewImageOutput {
             image_url: "data:image/png;base64,AAA".to_string(),
+            code_mode_image_url: None,
             image_detail: DEFAULT_IMAGE_DETAIL,
             unified_image_budget: false,
         };
@@ -360,6 +380,7 @@ mod tests {
     fn code_mode_result_returns_image_url_object() {
         let output = ViewImageOutput {
             image_url: "data:image/png;base64,AAA".to_string(),
+            code_mode_image_url: None,
             image_detail: DEFAULT_IMAGE_DETAIL,
             unified_image_budget: false,
         };
@@ -375,6 +396,39 @@ mod tests {
             json!({
                 "image_url": "data:image/png;base64,AAA",
                 "detail": "high",
+            })
+        );
+    }
+
+    #[test]
+    fn code_mode_result_unified_budget_omits_default_detail_and_preserves_original() {
+        let payload = ToolPayload::Function {
+            arguments: "{}".to_string(),
+        };
+        let default_output = ViewImageOutput {
+            image_url: "data:application/octet-stream;base64,RAW".to_string(),
+            code_mode_image_url: Some("data:image/jpeg;base64,BOUNDED".to_string()),
+            image_detail: ImageDetail::High,
+            unified_image_budget: true,
+        };
+        assert_eq!(
+            default_output.code_mode_result(&payload).into_json(),
+            json!({
+                "image_url": "data:image/jpeg;base64,BOUNDED",
+            })
+        );
+
+        let original_output = ViewImageOutput {
+            image_url: "data:application/octet-stream;base64,RAW".to_string(),
+            code_mode_image_url: None,
+            image_detail: ImageDetail::Original,
+            unified_image_budget: true,
+        };
+        assert_eq!(
+            original_output.code_mode_result(&payload).into_json(),
+            json!({
+                "image_url": "data:application/octet-stream;base64,RAW",
+                "detail": "original",
             })
         );
     }

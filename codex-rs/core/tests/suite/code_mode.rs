@@ -7850,11 +7850,7 @@ async fn code_mode_can_use_view_image_result_with_image_helper(
     fs::write(&image_path, &image_bytes)?;
 
     let image_path_json = serde_json::to_string(&image_path.to_string_lossy().to_string())?;
-    let expected_output_keys = if unified_image_budget {
-        r#"["image_url"]"#
-    } else {
-        r#"["detail","image_url"]"#
-    };
+    let expected_output_keys = r#"["detail","image_url"]"#;
     let code = format!(
         r#"
 const out = await tools.view_image({{ path: {image_path_json}, detail: "original" }});
@@ -7932,12 +7928,154 @@ image(out);
     );
     assert_eq!(
         items[1].get("detail").and_then(Value::as_str),
-        if unified_image_budget {
-            Some("high")
-        } else {
-            Some("original")
-        }
+        Some("original")
     );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_view_image_bounds_oversized_png_without_dropping_and_preserves_original()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mut builder = test_codex()
+        .keep_polling_tools()
+        .with_model("gpt-5.5")
+        .with_config(|config| {
+            let _ = config.features.enable(Feature::CodeMode);
+        });
+    let test = builder.build(&server).await?;
+
+    // Build a >6 MB raw PNG (>8 MB base64) so an unbounded code_mode_result would hit
+    // code-mode-runtime's 8 MB payload cap.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let noisy = ImageBuffer::from_fn(2048, 1280, |x, y| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407 ^ u64::from(x) ^ (u64::from(y) << 16));
+        Rgba([
+            (state >> 24) as u8,
+            (state >> 32) as u8,
+            (state >> 40) as u8,
+            255,
+        ])
+    });
+    let mut large_png_bytes = Vec::new();
+    DynamicImage::ImageRgba8(noisy)
+        .write_to(&mut Cursor::new(&mut large_png_bytes), ImageFormat::Png)?;
+    assert!(
+        large_png_bytes.len() > 6_000_000,
+        "expected >6 MB noisy PNG, got {} bytes",
+        large_png_bytes.len()
+    );
+    let large_path = test.cwd_path().join("oversized_code_mode.png");
+    fs::write(&large_path, &large_png_bytes)?;
+
+    let small_png = ImageBuffer::from_pixel(
+        /*width*/ 2304,
+        /*height*/ 864,
+        Rgba([10, 80, 200, 255]),
+    );
+    let mut small_png_bytes = Vec::new();
+    DynamicImage::ImageRgba8(small_png)
+        .write_to(&mut Cursor::new(&mut small_png_bytes), ImageFormat::Png)?;
+    let small_path = test.cwd_path().join("explicit_original_code_mode.png");
+    fs::write(&small_path, &small_png_bytes)?;
+
+    let large_path_json = serde_json::to_string(&large_path.to_string_lossy().to_string())?;
+    let small_path_json = serde_json::to_string(&small_path.to_string_lossy().to_string())?;
+    let code = format!(
+        r#"
+const bounded = await tools.view_image({{ path: {large_path_json} }});
+const boundedKeys = Object.keys(bounded).sort();
+if (JSON.stringify(boundedKeys) !== JSON.stringify(["image_url"])) {{
+  throw new Error(`unexpected default view_image keys: ${{JSON.stringify(boundedKeys)}}`);
+}}
+if (bounded.image_url.length > 500000) {{
+  throw new Error(`expected bounded code_mode image_url <= 500000 bytes, got ${{bounded.image_url.length}}`);
+}}
+image(bounded);
+
+const original = await tools.view_image({{ path: {small_path_json}, detail: "original" }});
+const originalKeys = Object.keys(original).sort();
+if (JSON.stringify(originalKeys) !== JSON.stringify(["detail", "image_url"])) {{
+  throw new Error(`unexpected original view_image keys: ${{JSON.stringify(originalKeys)}}`);
+}}
+if (original.detail !== "original") {{
+  throw new Error(`expected original detail, got ${{original.detail}}`);
+}}
+image(original);
+"#
+    );
+
+    responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_custom_tool_call("call-1", "exec", &code),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let second_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("msg-1", "done"),
+            ev_completed("resp-2"),
+        ]),
+    )
+    .await;
+
+    test.submit_turn("load an oversized screenshot and an explicit original image in exec")
+        .await?;
+
+    let req = second_mock.single_request();
+    let items = custom_tool_output_items(&req, "call-1");
+    let (_, success) = custom_tool_output_body_and_success(&req, "call-1");
+    assert_ne!(
+        success,
+        Some(false),
+        "code_mode view_image call failed unexpectedly: {items:?}"
+    );
+    assert_eq!(items.len(), 3, "unexpected code-mode output: {items:?}");
+
+    assert_eq!(items[1]["type"], "input_image");
+    assert_eq!(items[1]["detail"], "high");
+    let bounded_url = items[1]["image_url"]
+        .as_str()
+        .expect("bounded image_url should be present");
+    assert!(
+        bounded_url.starts_with("data:image/jpeg;base64,"),
+        "expected JPEG output for oversized PNG"
+    );
+    let (_, bounded_b64) = bounded_url.split_once(',').expect("base64 payload");
+    let bounded_raw = BASE64_STANDARD.decode(bounded_b64)?;
+    assert!(
+        bounded_raw.len() <= 350_000,
+        "expected <= 350_000 raw bytes, got {}",
+        bounded_raw.len()
+    );
+    let bounded_item_json = serde_json::to_string(&items[1])?;
+    assert!(
+        bounded_item_json.len() <= 500_000,
+        "expected <= 500_000 serialized JSON bytes, got {}",
+        bounded_item_json.len()
+    );
+
+    assert_eq!(items[2]["type"], "input_image");
+    assert_eq!(items[2]["detail"], "original");
+    let original_url = items[2]["image_url"]
+        .as_str()
+        .expect("original image_url should be present");
+    assert!(
+        original_url.starts_with("data:image/png;base64,"),
+        "expected PNG preserved for explicit original detail"
+    );
+    let (_, original_b64) = original_url.split_once(',').expect("base64 payload");
+    let original_img = image::load_from_memory(&BASE64_STANDARD.decode(original_b64)?)?;
+    assert_eq!(original_img.dimensions(), (2304, 864));
 
     Ok(())
 }
@@ -8655,11 +8793,11 @@ await tools.exec_command({ cmd: "printf second", sandbox_permissions: "require_e
             .position(|item| item.get("image_url").and_then(Value::as_str) == Some(PRIVATE_IMAGE))
             .expect("private reviewer image should be present");
         if check_detail {
-            assert_eq!(reviewer_user_content[image_index]["detail"], "original");
+            assert_eq!(reviewer_user_content[image_index]["detail"], "high");
             let payload = reviewer_image_urls[1].split_once(',').unwrap().1;
             let dimensions =
                 image::load_from_memory(&BASE64_STANDARD.decode(payload)?)?.dimensions();
-            assert_eq!(dimensions, (6000, 32));
+            assert_eq!(dimensions, (2048, 11));
         }
         for (index, marker) in [(image_index - 1, "before"), (image_index + 1, "after")] {
             let text = reviewer_user_content[index]["text"].as_str().unwrap();
