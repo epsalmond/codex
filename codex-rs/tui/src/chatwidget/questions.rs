@@ -49,6 +49,20 @@ impl ChatWidget {
         self.bottom_pane.take_question_drafts()
     }
 
+    pub(super) fn supersede_pending_questions(&mut self) {
+        if let Some(drafts) = self.take_question_drafts() {
+            self.bottom_pane.append_question_drafts(&drafts);
+        }
+    }
+
+    pub(super) fn recover_answered_question_drafts(&mut self, question_ids: &[String]) {
+        let drafts = self
+            .bottom_pane
+            .question_editor()
+            .recover_answered_drafts(question_ids);
+        self.bottom_pane.append_question_drafts(&drafts);
+    }
+
     pub(crate) fn needs_question_answer_history(&self) -> bool {
         self.bottom_pane
             .questions
@@ -81,16 +95,18 @@ impl ChatWidget {
             .flatten()
             .map(|answer| answer.question_item_id)
             .collect();
-        if turns.iter().any(|turn| {
+        let abandoned = turns.iter().any(|turn| {
             Some(turn.id.as_str()) == self.last_turn_id()
                 && matches!(
                     turn.status,
                     codex_app_server_protocol::TurnStatus::Interrupted
                         | codex_app_server_protocol::TurnStatus::Failed
                 )
-        }) && let Some(drafts) = self.take_question_drafts()
-        {
-            self.bottom_pane.append_question_drafts(&drafts);
+        });
+        if abandoned {
+            self.supersede_pending_questions();
+        } else {
+            self.recover_answered_question_drafts(&confirmed);
         }
         self.bottom_pane
             .question_editor()

@@ -155,6 +155,40 @@ async fn ordinary_follow_up_clears_unanswered_questions_after_accepted_input() {
 }
 
 #[tokio::test]
+async fn ordinary_follow_up_recovers_unsent_answer_without_sending_it() {
+    for queued in [false, true] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        if queued {
+            chat.on_task_started();
+        }
+        chat.add_async_questions("question", &questions());
+        chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        chat.bottom_pane.handle_paste("unfinished answer".into());
+        chat.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        chat.bottom_pane
+            .set_composer_text("New prompt".into(), Vec::new(), Vec::new());
+        chat.handle_key_event(KeyEvent::from(if queued {
+            KeyCode::Tab
+        } else {
+            KeyCode::Enter
+        }));
+
+        assert_eq!(question_count(&chat), 0);
+        assert_eq!(
+            chat.bottom_pane.composer_text(),
+            "> Which way?\n\nunfinished answer"
+        );
+        if queued {
+            assert_eq!(chat.queued_user_message_texts(), ["New prompt"]);
+        } else {
+            assert_answer(ops.try_recv().unwrap(), "New prompt");
+        }
+        assert!(ops.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn local_shell_command_preserves_unanswered_questions() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());

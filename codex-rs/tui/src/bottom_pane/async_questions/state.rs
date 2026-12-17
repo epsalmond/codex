@@ -141,11 +141,7 @@ impl AsyncQuestions {
     pub(crate) fn resolve_answers(&mut self, question_ids: &[String]) -> bool {
         // History can arrive before live questions or before restoring local drafts.
         self.state.answered_ids.extend(question_ids.iter().cloned());
-        // Older desktop replies identify the whole source message instead of one question.
-        let answered = |question: &PendingQuestion| {
-            question_ids.contains(&question.question_id)
-                || question_ids.contains(&question.message_id)
-        };
+        let answered = |question: &PendingQuestion| question.is_answered_by(question_ids);
         if !self.state.pending.iter().any(answered) {
             return false;
         }
@@ -173,6 +169,23 @@ impl AsyncQuestions {
             self.composer.reset_vim_mode();
         }
         displayed_answer_changed
+    }
+
+    /// Recover unsent drafts for questions another client answered during reconnect.
+    pub(crate) fn recover_answered_drafts(&mut self, question_ids: &[String]) -> Vec<String> {
+        if self
+            .current_answer()
+            .is_some_and(|question| question.is_answered_by(question_ids))
+        {
+            self.composer.cancel_history_search();
+            self.save_current_draft();
+        }
+        self.state
+            .pending
+            .iter()
+            .filter(|question| question.is_answered_by(question_ids))
+            .filter_map(PendingQuestion::recovered_draft)
+            .collect()
     }
 
     pub(crate) fn accept_answer(&mut self) {
@@ -237,6 +250,11 @@ impl AsyncQuestions {
 }
 
 impl PendingQuestion {
+    fn is_answered_by(&self, ids: &[String]) -> bool {
+        // Older desktop replies identify the whole source message instead of one question.
+        ids.contains(&self.question_id) || ids.contains(&self.message_id)
+    }
+
     fn recovered_draft(&self) -> Option<String> {
         let answer = self.draft.text_with_pending();
         let answer = answer.trim();

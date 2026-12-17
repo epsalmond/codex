@@ -122,6 +122,7 @@ async fn completed_turn_reconnect_keeps_local_questions_and_reconciles_remote_an
     chat.handle_thread_item(local.clone(), "turn".into(), ThreadItemRenderSource::Live);
     let open = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
     chat.handle_key_event(open);
+    chat.bottom_pane.handle_paste("unsent first draft".into());
     chat.handle_key_event(open);
     chat.bottom_pane.handle_paste("local draft".into());
     chat.hold_cloud_input();
@@ -163,6 +164,10 @@ async fn completed_turn_reconnect_keeps_local_questions_and_reconciles_remote_an
         /*active_turn*/ None,
     );
     assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 1);
+    assert_eq!(
+        chat.bottom_pane.composer_text(),
+        "> Which way?\n\nunsent first draft"
+    );
     assert!(render_bottom_popup(&chat, /*width*/ 80).contains("local draft"));
     chat.thread_stream_disconnected = false;
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -175,6 +180,69 @@ async fn completed_turn_reconnect_keeps_local_questions_and_reconciles_remote_an
         r#"["request_user_input_async","local",1]"#
     );
     assert_eq!(replies[0].answer, "local draft");
+}
+
+#[tokio::test]
+async fn cloud_reconnect_restores_missed_questions_only_from_the_attached_completed_turn() {
+    for still_latest in [false, true] {
+        let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        handle_turn_started(&mut chat, "turn");
+        let skipped = question_message("skipped", &["Already dismissed?"]);
+        chat.handle_thread_item(skipped.clone(), "turn".into(), ThreadItemRenderSource::Live);
+        chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        chat.handle_key_event(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        chat.hold_cloud_input();
+        let completed_turn = |id| {
+            app_server_turn(
+                id,
+                AppServerTurnStatus::Completed,
+                /*duration_ms*/ None,
+                /*error*/ None,
+            )
+        };
+        let mut attached = completed_turn("turn");
+        attached.items = vec![
+            ThreadItem::untimed(question_message("superseded", &["Earlier question?"])),
+            ThreadItem::untimed(AppServerThreadItemPayload::UserMessage {
+                id: "ordinary-prompt".into(),
+                client_id: None,
+                content: vec![UserInput::Text {
+                    text: "Switch topics".into(),
+                    text_elements: Vec::new(),
+                }],
+            }),
+            ThreadItem::untimed(skipped),
+            ThreadItem::untimed(question_message("missed", &["Question from the outage?"])),
+        ];
+        let mut unrelated = completed_turn("unrelated");
+        unrelated.items = vec![ThreadItem::untimed(question_message(
+            "unrelated-question",
+            &["From an unrelated turn?"],
+        ))];
+        let turns = if still_latest {
+            vec![unrelated, attached]
+        } else {
+            vec![attached, unrelated]
+        };
+        chat.prepare_automatic_question_recovery(&turns);
+        chat.replay_cloud_recovery(
+            turns,
+            Some("turn"),
+            &std::collections::HashSet::from(["skipped".into()]),
+            &CloudReplayCorrections::default(),
+            Some("turn"),
+        );
+        assert_eq!(
+            chat.bottom_pane.question_editor().unanswered_count(),
+            usize::from(still_latest)
+        );
+        chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(
+            render_bottom_popup(&chat, /*width*/ 80).contains("Question from the outage?"),
+            still_latest
+        );
+    }
 }
 
 #[tokio::test]
