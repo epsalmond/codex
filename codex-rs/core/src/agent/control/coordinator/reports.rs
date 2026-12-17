@@ -2,10 +2,13 @@ use super::AgentAssignmentId;
 use super::AgentWakeCoordinator;
 use super::ReportDeliveryState;
 use super::TerminalReport;
+use crate::session::turn_context::TurnContext;
+use crate::thread_manager::FiniteWorkHold;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InterAgentCommunication;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::Weak;
 use uuid::Uuid;
 
@@ -67,12 +70,41 @@ impl Drop for ClaimedTerminalReport {
     }
 }
 
+/// Keeps the completed turn's hold available while native result routing publishes a report.
+pub(crate) struct ReportingDrainHold {
+    coordinator: Arc<AgentWakeCoordinator>,
+    assignment: AgentAssignmentId,
+}
+
+impl Drop for ReportingDrainHold {
+    fn drop(&mut self) {
+        self.coordinator
+            .lock_state()
+            .reporting_drain_holds
+            .remove(&self.assignment);
+    }
+}
+
 pub(crate) enum TerminalReportPublication {
     Published(ResponseItemId),
     AlreadyPublished(ResponseItemId),
 }
 
 impl AgentWakeCoordinator {
+    pub(crate) fn hold_report_during_drain(
+        self: &Arc<Self>,
+        assignment: &AgentAssignmentId,
+        hold: Arc<FiniteWorkHold>,
+    ) -> ReportingDrainHold {
+        self.lock_state()
+            .reporting_drain_holds
+            .insert(assignment.clone(), hold);
+        ReportingDrainHold {
+            coordinator: Arc::clone(self),
+            assignment: assignment.clone(),
+        }
+    }
+
     pub(crate) fn delivery_guard(
         self: &std::sync::Arc<Self>,
         id: ResponseItemId,
@@ -150,6 +182,7 @@ impl AgentWakeCoordinator {
                 communication.id = Some(report_id.clone());
                 let child_assignment = state.assignments.get_mut(child)?;
                 child_assignment.terminal_report_id = Some(report_id.clone());
+                let drain_hold = state.reporting_drain_holds.remove(child);
                 state.reports.insert(
                     report_id.clone(),
                     TerminalReport {
@@ -159,6 +192,7 @@ impl AgentWakeCoordinator {
                         communication,
                         delivery: ReportDeliveryState::PendingMailbox,
                         mailbox_inserted: false,
+                        drain_hold,
                     },
                 );
                 state
@@ -492,10 +526,20 @@ impl AgentWakeCoordinator {
     }
 
     /// Consumes reports only after their stable IDs appeared in an accepted model request.
+    #[cfg(test)]
     pub(crate) fn accept_reports(
         &self,
         parent: &AgentAssignmentId,
         report_ids: &[ResponseItemId],
+    ) -> usize {
+        self.accept_reports_for_turn(parent, report_ids, /*turn*/ None)
+    }
+
+    pub(crate) fn accept_reports_for_turn(
+        &self,
+        parent: &AgentAssignmentId,
+        report_ids: &[ResponseItemId],
+        turn: Option<&TurnContext>,
     ) -> usize {
         let mut state = self.lock_state();
         if state.current_by_thread.get(&parent.thread_id) != Some(parent)
@@ -517,6 +561,9 @@ impl AgentWakeCoordinator {
             let Some(report) = state.reports.remove(report_id) else {
                 continue;
             };
+            if let (Some(turn), Some(hold)) = (turn, report.drain_hold) {
+                hold.keep_for_turn(turn);
+            }
             Self::remove_pending_report(&mut state, &report.parent, report_id);
             if let Some(parent_assignment) = state.assignments.get_mut(parent) {
                 parent_assignment.direct_children.remove(&report.child);

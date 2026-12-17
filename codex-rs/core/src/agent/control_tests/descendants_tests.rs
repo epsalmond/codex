@@ -412,6 +412,9 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
         .set(child_assignment.clone())
         .expect("bind child assignment to turn");
 
+    let mut finite_work_count = harness.manager.subscribe_finite_work_count();
+    assert_eq!(*finite_work_count.borrow_and_update(), 0);
+
     // Reserve and yield a finite background command under the child's wake assignment.
     let work = runtime
         .reserve_owned_work(
@@ -431,6 +434,9 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
     reservation.set_command("sleep 12 && printf 'done\\n'");
     let publisher = reservation.register();
     drop(reservation);
+
+    assert!(finite_work_count.has_changed().unwrap());
+    assert_eq!(*finite_work_count.borrow_and_update(), 1);
 
     // Interrupt the child while the yielded command is still running and accept the report.
     assert_eq!(
@@ -474,6 +480,8 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
     );
     assert_eq!(runtime.current_wake_assignment(child.thread_id), None);
 
+    assert_eq!(*finite_work_count.borrow_and_update(), 1);
+
     // While the command is still running, preserve it in pending_work and block idle close.
     let summary = runtime.agent_pending_work(child.thread_id).await.unwrap();
     assert_eq!(summary.count, 1);
@@ -499,6 +507,8 @@ async fn interrupted_wake_child_retires_finished_command_after_report_acceptance
     drop(work);
 
     assert!(pending_changes.has_changed().unwrap());
+    assert!(finite_work_count.has_changed().unwrap());
+    assert_eq!(*finite_work_count.borrow_and_update(), 0);
     let summary = runtime.agent_pending_work(child.thread_id).await.unwrap();
     assert_eq!(summary.count, 0);
     assert!(summary.jobs.is_empty());

@@ -849,6 +849,12 @@ impl MessageProcessor {
         Arc::downgrade(&self.thread_processor.thread_manager)
     }
 
+    pub(crate) fn subscribe_finite_work_count(&self) -> watch::Receiver<usize> {
+        self.thread_processor
+            .thread_manager
+            .subscribe_finite_work_count()
+    }
+
     pub(crate) async fn daemon_recovery_snapshot(
         &self,
     ) -> codex_app_server_transport::daemon_recovery::RecoverySnapshot {

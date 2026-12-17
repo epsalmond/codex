@@ -1730,6 +1730,7 @@ impl Session {
         if !saved_guardian_completion && let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout after emitting terminal turn event: {err}");
         }
+        crate::thread_manager::FiniteWorkHold::release_turn(&turn_context);
         if cleared_active_turn && !sampling_interrupted {
             if stopped {
                 self.maybe_start_turn_after_stop().await;
@@ -2084,6 +2085,7 @@ impl Session {
         if let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout after emitting terminal turn event: {err}");
         }
+        crate::thread_manager::FiniteWorkHold::release_turn(&task.turn_context);
     }
 }
 

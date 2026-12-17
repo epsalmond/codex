@@ -3328,6 +3328,10 @@ impl Session {
             blocked,
         };
         let host_outcome = if notify_native_parent {
+            let _report_drain_hold = self
+                .services
+                .local_agent_runtime
+                .hold_report_during_drain(turn_context);
             let host_outcome = reporter.is_some().then(|| outcome.clone());
             self.services
                 .agent_control

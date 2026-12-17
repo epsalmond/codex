@@ -23,6 +23,7 @@ pub(crate) use assignments::AssignmentReservation;
 pub(crate) use owned_work::NamedPendingWork;
 mod reports;
 pub(crate) use reports::ClaimedTerminalReport;
+pub(crate) use reports::ReportingDrainHold;
 pub(crate) use reports::TerminalReportDeliveryGuard;
 pub(crate) use reports::TerminalReportPublication;
 mod wake_queue;
@@ -201,6 +202,7 @@ struct TerminalReport {
     communication: InterAgentCommunication,
     delivery: ReportDeliveryState,
     mailbox_inserted: bool,
+    drain_hold: Option<Arc<crate::thread_manager::FiniteWorkHold>>,
 }
 
 #[derive(Default)]
@@ -208,6 +210,7 @@ pub(super) struct CoordinatorState {
     current_by_thread: HashMap<ThreadId, AgentAssignmentId>,
     assignments: HashMap<AgentAssignmentId, Assignment>,
     reports: HashMap<ResponseItemId, TerminalReport>,
+    reporting_drain_holds: HashMap<AgentAssignmentId, Arc<crate::thread_manager::FiniteWorkHold>>,
     pending_by_parent: HashMap<AgentAssignmentId, VecDeque<ResponseItemId>>,
     wake_queue: WakeQueue,
     outstanding_assignments: usize,
