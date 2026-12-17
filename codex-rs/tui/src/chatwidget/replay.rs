@@ -484,11 +484,12 @@ impl ChatWidget {
             let recover_completed_questions = self.thread_stream_disconnected
                 && status == TurnStatus::Completed
                 && latest_turn_id.as_ref() == Some(&turn_id)
-                && recovery.as_ref().is_some_and(|recovery| {
-                    recovery.active_turn == Some(turn_id.as_str())
-                        || recovery.corrected.previously_running.as_deref()
-                            == Some(turn_id.as_str())
-                });
+                && (admitted
+                    || recovery.as_ref().is_some_and(|recovery| {
+                        recovery.active_turn == Some(turn_id.as_str())
+                            || recovery.corrected.previously_running.as_deref()
+                                == Some(turn_id.as_str())
+                    }));
             let last_ordinary_prompt = recover_completed_questions
                 .then(|| {
                     items.iter().rposition(|entry| {

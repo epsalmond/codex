@@ -247,6 +247,52 @@ async fn cloud_reconnect_restores_missed_questions_only_from_the_attached_comple
 }
 
 #[tokio::test]
+async fn cloud_reconnect_restores_questions_from_a_turn_admitted_before_its_stream_start() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    chat.turn_lifecycle.admitted_turn_id = Some("admitted".into());
+    chat.update_task_running_state();
+    chat.hold_cloud_input();
+
+    let mut turn = app_server_turn(
+        "admitted",
+        AppServerTurnStatus::Completed,
+        /*duration_ms*/ None,
+        /*error*/ None,
+    );
+    let mut question = ThreadItem::untimed(question_message("missed", &["Which way?"]));
+    question.completed_at_ms = Some(1);
+    turn.items.push(question);
+
+    chat.prepare_automatic_question_recovery(std::slice::from_ref(&turn));
+    chat.replay_cloud_recovery(
+        vec![turn],
+        /*latest*/ None,
+        &Default::default(),
+        &CloudReplayCorrections::default(),
+        /*active_turn*/ None,
+    );
+    assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 1);
+
+    chat.thread_stream_disconnected = false;
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.bottom_pane.handle_paste("This way".into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let Op::UserTurn { items, .. } = ops.try_recv().unwrap() else {
+        panic!("expected a new user turn for the recovered question");
+    };
+    assert_eq!(
+        crate::async_question_reply::parse_input(&items).unwrap(),
+        [crate::async_question_reply::AsyncQuestionReply {
+            question_item_id: r#"["request_user_input_async","missed",0]"#.into(),
+            question: "Which way?".into(),
+            answer: "This way".into(),
+        }]
+    );
+}
+
+#[tokio::test]
 async fn question_turn_end_escapes_command_drafts_before_submission() {
     for (draft, escaped, queued_action) in [
         ("!echo partial", "\\!echo partial", QueuedInputAction::Plain),
