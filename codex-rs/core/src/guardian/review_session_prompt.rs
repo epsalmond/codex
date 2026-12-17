@@ -117,7 +117,6 @@ impl codex_guardian_context::SyncImagePreparer for ReviewImagePreparer<'_> {
         detail: &mut Option<ImageDetail>,
     ) -> Option<Cow<'image, ImageReference>> {
         *detail = match normalize_output_image_detail(self.model_info, *detail) {
-            _ if self.mode.unified_budget => Some(ImageDetail::Original),
             Some(ImageDetail::Low) => Some(ImageDetail::High),
             detail => detail,
         };

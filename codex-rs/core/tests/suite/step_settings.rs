@@ -452,7 +452,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
         assert_eq!(request_turn_id(request), turn_id);
     }
     for (index, (call_id, limit, dimensions)) in
-        [("call-a", 100, (1600, 1600)), ("call-b", 400, (2048, 2048))]
+        [("call-a", 100, (1600, 1600)), ("call-b", 400, (1600, 1600))]
             .into_iter()
             .enumerate()
     {
@@ -492,7 +492,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
     .await;
 
     let outputs = ["call-a", "call-b"].map(|call_id| requests[2].function_call_output(call_id));
-    assert_eq!(outputs[1]["output"][1]["detail"], "original");
+    assert_eq!(outputs[1]["output"][1]["detail"], "high");
 
     // Project for each receiving model without rewriting the prepared images.
     for model in [MODEL_B, MODEL_A, MODEL_C, MODEL_B] {

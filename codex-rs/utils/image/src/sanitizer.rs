@@ -5,12 +5,15 @@ use std::path::Path;
 
 use image::DynamicImage;
 use image::ImageDecoder;
+use image::ImageEncoder;
 use image::ImageFormat;
 use image::ImageReader;
+use image::RgbImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::CompressionType;
 use image::codecs::png::FilterType;
 use image::codecs::png::PngEncoder;
+use image::imageops;
 use moxcms::ColorProfile;
 
 use crate::EncodedImage;
@@ -21,6 +24,20 @@ use crate::resize_for_prompt;
 
 // Original detail allows 10,000 patches of 32 × 32 pixels each.
 const MAX_DECODED_PIXELS: u64 = 10_240_000;
+/// Maximum raw byte size for non-original prompt images so the serialized
+/// `data:...;base64,...` JSON envelope stays within 500 KB.
+pub const MAX_BOUNDED_PROMPT_IMAGE_BYTES: usize = 350_000;
+const BOUNDED_JPEG_QUALITIES: [u8; 3] = [85, 65, 45];
+const BOUNDED_SCALE_NUMERATOR: u32 = 3;
+const BOUNDED_SCALE_DENOMINATOR: u32 = 4;
+const MIN_BOUNDED_LONG_EDGE: u32 = 640;
+
+pub(super) fn should_bound_encoded_bytes(mode: PromptImageMode) -> bool {
+    !matches!(
+        mode,
+        PromptImageMode::Original | PromptImageMode::ORIGINAL_DETAIL
+    )
+}
 
 pub(super) fn sanitize(
     path: &Path,
@@ -101,6 +118,7 @@ pub(super) fn sanitize(
     }
 
     let mut output = Vec::new();
+    let mut final_format = output_format;
     let encoded = if output_format == ImageFormat::Png {
         img.write_with_encoder(PngEncoder::new_with_quality(
             &mut output,
@@ -117,6 +135,19 @@ pub(super) fn sanitize(
         format: output_format,
         source,
     })?;
+
+    let (mut final_width, mut final_height) = (img.width(), img.height());
+    if should_bound_encoded_bytes(mode) && output.len() > MAX_BOUNDED_PROMPT_IMAGE_BYTES {
+        let (bounded_bytes, bounded_width, bounded_height) =
+            encode_bounded_jpeg(&img, MAX_BOUNDED_PROMPT_IMAGE_BYTES)?;
+        if bounded_bytes.len() < output.len() {
+            output = bounded_bytes;
+            final_format = ImageFormat::Jpeg;
+            final_width = bounded_width;
+            final_height = bounded_height;
+        }
+    }
+
     if output.len() > MAX_SANITIZED_IMAGE_BYTES {
         return Err(ImageProcessingError::ImageTooLarge {
             representation: "sanitized output",
@@ -127,15 +158,112 @@ pub(super) fn sanitize(
 
     Ok(EncodedImage {
         bytes: output.into(),
-        mime: output_format.to_mime_type().to_string(),
+        mime: final_format.to_mime_type().to_string(),
         source_width,
         source_height,
-        width: img.width(),
-        height: img.height(),
+        width: final_width,
+        height: final_height,
     })
 }
 
-fn convert_color_profile(img: &DynamicImage, icc_profile: &[u8]) -> Option<DynamicImage> {
+pub(super) fn encode_bounded_jpeg(
+    img: &DynamicImage,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, u32, u32), ImageProcessingError> {
+    let base_rgb = flatten_alpha_to_rgb8(img);
+    let (base_width, base_height) = base_rgb.dimensions();
+    let base_long_edge = base_width.max(base_height);
+    let mut current_width = base_width;
+    let mut current_height = base_height;
+    let mut smallest: Option<(Vec<u8>, u32, u32)> = None;
+
+    loop {
+        let resized_rgb = if (current_width, current_height) == (base_width, base_height) {
+            None
+        } else {
+            Some(imageops::resize(
+                &base_rgb,
+                current_width,
+                current_height,
+                imageops::FilterType::Triangle,
+            ))
+        };
+        let rgb = resized_rgb.as_ref().unwrap_or(&base_rgb);
+
+        for quality in BOUNDED_JPEG_QUALITIES {
+            let encoded = encode_jpeg_rgb(rgb, quality)?;
+            if encoded.len() <= max_bytes {
+                return Ok((encoded, current_width, current_height));
+            }
+            if smallest
+                .as_ref()
+                .is_none_or(|(best, _, _)| encoded.len() < best.len())
+            {
+                smallest = Some((encoded, current_width, current_height));
+            }
+        }
+
+        let long_edge = current_width.max(current_height);
+        if long_edge <= MIN_BOUNDED_LONG_EDGE {
+            break;
+        }
+        let next_long_edge = ((u64::from(long_edge) * u64::from(BOUNDED_SCALE_NUMERATOR))
+            / u64::from(BOUNDED_SCALE_DENOMINATOR))
+        .max(u64::from(MIN_BOUNDED_LONG_EDGE)) as u32;
+        if next_long_edge >= long_edge {
+            break;
+        }
+        let scale = f64::from(next_long_edge) / f64::from(base_long_edge);
+        current_width = ((f64::from(base_width) * scale).round() as u32).max(1);
+        current_height = ((f64::from(base_height) * scale).round() as u32).max(1);
+    }
+
+    match smallest {
+        Some(best) => Ok(best),
+        None => unreachable!("BOUNDED_JPEG_QUALITIES is non-empty"),
+    }
+}
+
+fn flatten_alpha_to_rgb8(img: &DynamicImage) -> RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut rgb = RgbImage::new(width, height);
+    for (src, dst) in rgba.pixels().zip(rgb.pixels_mut()) {
+        let [r, g, b, a] = src.0;
+        let alpha = u32::from(a);
+        let inv_alpha = 255 - alpha;
+        dst.0 = [
+            ((u32::from(r) * alpha + 255 * inv_alpha + 127) / 255) as u8,
+            ((u32::from(g) * alpha + 255 * inv_alpha + 127) / 255) as u8,
+            ((u32::from(b) * alpha + 255 * inv_alpha + 127) / 255) as u8,
+        ];
+    }
+    rgb
+}
+
+fn encode_jpeg_rgb(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, ImageProcessingError> {
+    let mut output = Vec::new();
+    JpegEncoder::new_with_quality(&mut output, quality)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ColorType::Rgb8.into(),
+        )
+        .map_err(|source| ImageProcessingError::Encode {
+            format: ImageFormat::Jpeg,
+            source,
+        })?;
+    Ok(output)
+}
+
+pub(super) fn convert_color_profile(
+    img: &DynamicImage,
+    icc_profile: &[u8],
+) -> Option<DynamicImage> {
     // Convert color profiles only for 8-bit RGB and RGBA images.
     let layout = match img.color() {
         image::ColorType::Rgba8 => moxcms::Layout::Rgba,
