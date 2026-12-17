@@ -6,6 +6,7 @@ use crate::terminal_program_status::ProgramStatus::Done;
 use crate::terminal_program_status::ProgramStatus::Idle;
 use crate::terminal_program_status::ProgramStatus::Working;
 use crate::terminal_program_status::ProgramStatusKind;
+use codex_protocol::items::AsyncUserInputQuestion;
 
 #[tokio::test]
 async fn session_status_follows_existing_lifecycle_state() {
@@ -34,9 +35,19 @@ async fn session_status_follows_existing_lifecycle_state() {
             available_decisions: None,
         },
     );
+    chat.add_async_questions(
+        "question",
+        &[AsyncUserInputQuestion {
+            title: "Which way?".into(),
+            options: None,
+        }],
+    );
     states.push(chat.desired_program_status());
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    states.push(chat.desired_program_status());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
     states.push(chat.desired_program_status());
 
     begin_unified_exec_startup(&mut chat, "background-call", "42", "sleep 5");
@@ -52,11 +63,73 @@ async fn session_status_follows_existing_lifecycle_state() {
             Idle,
             Working,
             Blocked(ProgramStatusKind::Permission),
+            Blocked(ProgramStatusKind::Question),
             Working,
             Done,
             Idle
         ]
     );
+}
+
+#[tokio::test]
+async fn async_question_status_survives_completion_until_the_last_skip() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    handle_turn_started(&mut chat, "turn");
+    for id in ["first", "second"] {
+        chat.add_async_questions(
+            id,
+            &[AsyncUserInputQuestion {
+                title: format!("{id} question?"),
+                options: None,
+            }],
+        );
+    }
+    assert_eq!(
+        chat.desired_program_status(),
+        Blocked(ProgramStatusKind::Question)
+    );
+    assert!(chat.bottom_pane.is_task_running());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    let skip = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL);
+    chat.handle_key_event(skip);
+    assert_eq!(
+        chat.desired_program_status(),
+        Blocked(ProgramStatusKind::Question)
+    );
+
+    handle_turn_completed(&mut chat, "turn", /*duration_ms*/ None);
+    assert_eq!(
+        chat.desired_program_status(),
+        Blocked(ProgramStatusKind::Question)
+    );
+    chat.handle_key_event(skip);
+    assert_eq!(chat.desired_program_status(), Done);
+    assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn read_only_or_parent_owned_question_does_not_signal_for_an_answer() {
+    for read_only in [false, true] {
+        let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        if read_only {
+            chat.pause_unavailable_thread();
+        } else {
+            chat.set_parent_owned_thread();
+        }
+        chat.add_async_questions(
+            "question",
+            &[AsyncUserInputQuestion {
+                title: "Which way?".into(),
+                options: None,
+            }],
+        );
+        assert_ne!(
+            chat.desired_program_status(),
+            Blocked(ProgramStatusKind::Question)
+        );
+        assert!(chat.pending_notification.is_none());
+    }
 }
 
 #[tokio::test]

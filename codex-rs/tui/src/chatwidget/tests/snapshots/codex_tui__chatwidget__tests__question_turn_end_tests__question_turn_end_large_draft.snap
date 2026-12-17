@@ -1,6 +1,6 @@
 ---
 source: tui/src/chatwidget/tests/question_turn_end_tests.rs
-expression: "normalize_response_clock(normalize_snapshot_paths(render_bottom_popup(&chat,\n80)))"
+expression: "normalize_snapshot_paths(render_bottom_popup(&chat, 80))"
 ---
 › $tool existing draft
 
@@ -14,4 +14,4 @@ expression: "normalize_response_clock(normalize_snapshot_paths(render_bottom_pop
 
   [Pasted Content 2413 chars]
 
-  sol · /tmp/project · ⏱ hh:mm XM
+  sol · /tmp/project
