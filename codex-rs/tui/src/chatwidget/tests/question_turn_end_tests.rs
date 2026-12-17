@@ -7,6 +7,7 @@ use codex_app_server_protocol::ThreadItem;
 use codex_context_fragments::AnsweredQuestion;
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::items::AsyncUserInputQuestion;
+use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
 fn questions(chat: &mut ChatWidget, message_id: &str, title: &str) {
