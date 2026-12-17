@@ -15,7 +15,7 @@ async fn statusline_state_projects_the_displayed_settings() {
     session.thread_name = Some("Saved carts".into());
     let expected_cwd = session.cwd.to_path_buf();
     chat.handle_thread_session(session);
-    chat.local_settings.tui.status_line = Some(vec!["status".into()]);
+    chat.local_settings.tui.status_line = Some(vec!["status".into(), "compact".into()]);
     let mut model = get_available_model(&chat, "gpt-5.5");
     model.display_name = "Test model".into();
     model.service_tiers = vec![codex_protocol::openai_models::ModelServiceTier {

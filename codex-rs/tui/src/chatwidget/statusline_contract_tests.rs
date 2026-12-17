@@ -59,6 +59,7 @@ fn generate_reference(output: &Path) -> color_eyre::Result<String> {
 
     // Item IDs use the same display serialization as the native field editor.
     let items = StatusLineItem::iter()
+        .filter(|item| *item != StatusLineItem::Compact)
         .map(|item| serde_json::to_string(&item))
         .collect::<Result<Vec<_>, _>>()?;
     writeln!(

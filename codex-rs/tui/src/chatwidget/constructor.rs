@@ -415,9 +415,12 @@ impl ChatWidget {
         } else {
             widget.bottom_pane.set_vim_enabled(/*enabled*/ false);
         }
-        widget
-            .bottom_pane
-            .set_status_line_enabled(!widget.configured_status_line_items().is_empty());
+        widget.bottom_pane.set_status_line_enabled(
+            widget
+                .configured_status_line_items()
+                .iter()
+                .any(|id| id != "compact"),
+        );
         widget
             .bottom_pane
             .set_collaboration_modes_enabled(/*enabled*/ true);

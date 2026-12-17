@@ -9,13 +9,13 @@ expression: "render_lines(&view, 72)"
   Type to search                                                        
                                                                         
 › [x] Use theme colors      Apply colors from the active /theme         
+  [ ] Compact formatting    Shorten labels and spacing for the selected…
   ───────────────────────                                               
   [x] model                 Current model name                          
   [x] current-dir           Current working directory                   
   [x] git-branch            Current Git branch (omitted when unavailabl…
   [ ] model-with-reasoning  Current model name with reasoning level     
   [ ] reasoning             Current reasoning level                     
-  [ ] project-name          Project name (omitted when unavailable)     
 ↓                                                                       
   gpt-5-codex · ~/codex-rs · jif/statusline-preview                     
   space toggle · ←/→ reorder · enter save · esc cancel

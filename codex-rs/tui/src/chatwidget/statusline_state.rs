@@ -311,7 +311,12 @@ impl ChatWidget {
             display_mode: self.history_render_mode(),
         };
         let config = StatuslineStateConfig {
-            statusline_items: self.status_line_items_with_invalids().0,
+            statusline_items: self
+                .status_line_items_with_invalids()
+                .0
+                .into_iter()
+                .filter(|item| *item != StatusLineItem::Compact)
+                .collect(),
             profile: self.status_line_config_profile(),
         };
         let name = self.thread_name.as_deref().and_then(normalize_thread_name);

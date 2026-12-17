@@ -114,7 +114,7 @@ impl ChatWidget {
         let mut status_line_items = status_line_items;
         let mut terminal_title_items = terminal_title_items;
         if self.dot_room.is_some() {
-            status_line_items.retain(|item| visible_in_dot(item.preview_item()));
+            status_line_items.retain(|item| item.preview_item().is_none_or(visible_in_dot));
             terminal_title_items.retain(|item| item.preview_item().is_none_or(visible_in_dot));
         }
         StatusSurfaceSelections {
@@ -212,23 +212,35 @@ impl ChatWidget {
         if self.refresh_provider_footer() {
             return;
         }
-        let enabled = !selections.status_line_items.is_empty();
+        let enabled = selections
+            .status_line_items
+            .iter()
+            .any(|item| *item != StatusLineItem::Compact);
         self.bottom_pane.set_status_line_enabled(enabled);
         if !enabled {
             self.set_status_line(/*status_line*/ None);
             return;
         }
 
+        let compact = selections
+            .status_line_items
+            .contains(&StatusLineItem::Compact);
         let mut segments = Vec::new();
-        for item in &selections.status_line_items {
-            if let Some(value) = self.status_line_value_for_item(*item) {
-                segments.push((*item, value));
+        for &item in &selections.status_line_items {
+            let value = if compact {
+                self.compact_status_line_value_for_item(item)
+            } else {
+                None
+            };
+            if let Some(value) = value.or_else(|| self.status_line_value_for_item(item)) {
+                segments.push((item, value));
             }
         }
 
         let line = status_line_from_segments(
             segments,
             self.local_settings.tui.status_line_use_colors,
+            compact,
             self.thread_id,
             self.status_line_pull_request_url(),
         );
@@ -813,6 +825,7 @@ impl ChatWidget {
     /// git metadata.
     pub(super) fn status_line_value_for_item(&mut self, item: StatusLineItem) -> Option<String> {
         match item {
+            StatusLineItem::Compact => None,
             StatusLineItem::ModelName => {
                 let (model, _) = self.selected_model_and_effort();
                 Some(if model.is_empty() {
@@ -867,15 +880,9 @@ impl ChatWidget {
                     .map(ConfirmedPermissions::approval_label)
                     .unwrap_or_else(|| "Approval mode unknown".into()),
             ),
-            StatusLineItem::UsedTokens => {
-                let usage = self.status_line_total_usage();
-                let total = usage.blended_total();
-                if total <= 0 {
-                    None
-                } else {
-                    Some(format!("{} used", format_tokens_compact(total)))
-                }
-            }
+            StatusLineItem::UsedTokens => self
+                .status_line_used_tokens()
+                .map(|total| format!("{} used", format_tokens_compact(total))),
             StatusLineItem::ContextRemaining => self
                 .status_line_context_remaining_percent()
                 .map(|remaining| format!("Context {remaining}% left")),
@@ -897,26 +904,19 @@ impl ChatWidget {
                     .get("codex")
                     .and_then(five_hour_status_window)?;
                 let label = limit_label_for_window(window.window_minutes, is_secondary);
-                self.status_line_limit_display(Some(window), &label)
+                Some(format_status_limit(window, Some(&label)))
             }
             StatusLineItem::WeeklyLimit => {
-                let (window, is_secondary) = self
-                    .rate_limit_snapshots_by_limit_id
-                    .get("codex")
-                    .and_then(weekly_status_window)?;
+                let (window, is_secondary) = self.status_line_weekly_window()?;
                 let label = limit_label_for_window(window.window_minutes, is_secondary);
-                self.status_line_limit_display(Some(window), &label)
+                Some(format_status_limit(window, Some(&label)))
             }
-            StatusLineItem::WeeklyReset => {
-                let (window, _) = self
-                    .rate_limit_snapshots_by_limit_id
-                    .get("codex")
-                    .and_then(weekly_status_window)?;
-                window
-                    .reset_at
-                    .as_ref()
-                    .map(|reset_at| format!("Reset: {}", reset_at.format("%m/%d %-I:%M %P")))
-            }
+            StatusLineItem::WeeklyReset => self
+                .status_line_weekly_window()?
+                .0
+                .reset_at
+                .as_ref()
+                .map(|reset_at| format!("Reset: {}", reset_at.format("%m/%d %-I:%M %P"))),
             StatusLineItem::LastResponseClock => self
                 .last_response_clock
                 .as_ref()
@@ -981,6 +981,56 @@ impl ChatWidget {
             StatusLineItem::WorkspaceHeadline => self.status_line_workspace_headline.clone(),
             StatusLineItem::TaskProgress => self.terminal_title_task_progress(),
         }
+    }
+
+    pub(super) fn compact_status_line_value_for_item(
+        &self,
+        item: StatusLineItem,
+    ) -> Option<String> {
+        match item {
+            StatusLineItem::ActiveSubagents => {
+                let counts = self.subagent_counts;
+                Some(if counts.waiting == 0 {
+                    format!("{}/{}", counts.running, counts.total)
+                } else {
+                    format!("{}+{}w/{}", counts.running, counts.waiting, counts.total)
+                })
+            }
+            StatusLineItem::UsedTokens => self.status_line_used_tokens().map(format_tokens_compact),
+            StatusLineItem::WeeklyLimit => {
+                let (window, _) = self.status_line_weekly_window()?;
+                matches_window_label(window, "weekly").then(|| format_status_limit(window, None))
+            }
+            StatusLineItem::WeeklyReset => self
+                .status_line_weekly_window()?
+                .0
+                .reset_at
+                .as_ref()
+                .map(|reset_at| format!("↻{}", reset_at.format("%m/%d %H:%M"))),
+            StatusLineItem::LastResponseClock => self
+                .last_response_clock
+                .as_ref()
+                .map(|timestamp| format!("⏱{}", timestamp.format("%H:%M"))),
+            StatusLineItem::ContextUsed => self
+                .status_line_context_used_percent()
+                .map(|used| format!("ctx {used}%")),
+            StatusLineItem::FastMode => match self.processing_tier_display_name() {
+                None | Some("Standard") => Some("Std".to_string()),
+                Some(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn status_line_used_tokens(&self) -> Option<i64> {
+        let total = self.status_line_total_usage().blended_total();
+        (total > 0).then_some(total)
+    }
+
+    fn status_line_weekly_window(&self) -> Option<(&RateLimitWindowDisplay, bool)> {
+        self.rate_limit_snapshots_by_limit_id
+            .get("codex")
+            .and_then(weekly_status_window)
     }
 
     pub(super) fn status_line_pull_request_url(&self) -> Option<&str> {
@@ -1297,6 +1347,14 @@ impl ChatWidget {
         let mut truncated = head.graphemes(true).take(max_chars - 3).collect::<String>();
         truncated.push_str("...");
         truncated
+    }
+}
+
+fn format_status_limit(window: &RateLimitWindowDisplay, label: Option<&str>) -> String {
+    let remaining = (100.0 - window.used_percent).clamp(0.0, 100.0);
+    match label {
+        Some(label) => format!("{label} {remaining:.0}% left"),
+        None => format!("{remaining:.0}%"),
     }
 }
 
