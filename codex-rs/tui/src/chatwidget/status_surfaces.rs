@@ -16,6 +16,7 @@ use crate::status::format_credit_micros;
 use crate::status::format_estimated_usd_micros;
 use crate::status::format_tokens_compact;
 use crate::terminal_program_status::ProgramStatus;
+use crate::terminal_program_status::ProgramStatusKind;
 use crate::thread_label::ThreadLabelStyle;
 use codex_config::ConfigLayerSource;
 use codex_config::os_host_name;
@@ -344,7 +345,10 @@ impl ChatWidget {
     /// Reports the displayed thread's actual state independently of terminal
     /// title/notification settings. Replays never produce an unseen result.
     pub(crate) fn desired_program_status(&self) -> ProgramStatus {
-        if let Some(kind) = self.bottom_pane.program_status_blocked_kind() {
+        if let Some(kind) = self.bottom_pane.program_status_blocked_kind().or_else(|| {
+            self.has_actionable_async_questions()
+                .then_some(ProgramStatusKind::Question)
+        }) {
             ProgramStatus::Blocked(kind)
         } else if self.is_user_turn_pending_or_running()
             || (self.status_state.program_status_after_turn == ProgramStatus::Done

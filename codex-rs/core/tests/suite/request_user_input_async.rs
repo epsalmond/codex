@@ -38,6 +38,8 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use test_case::test_case;
 
+pub(super) const DECISION_GUIDANCE: &str = "For questions asked with this tool, give the user at least 10 minutes to respond before assuming an optional default. This minimum takes precedence over shorter optional clarification defaults. Continue independent work, and end the turn with the question pending when only dependent work remains. Required decisions and approvals need an explicit answer.";
+
 enum ThreadKind {
     Root,
     NativeChild,
@@ -460,6 +462,12 @@ async fn freeform_async_message_follows_tool_mode(
             namespace_child_tool(&discovered, "message_user", "request_user_input_async")
                 .expect("async questions are searchable");
         assert_eq!(question["defer_loading"], true);
+        assert!(
+            question["description"]
+                .as_str()
+                .expect("async question description")
+                .ends_with(DECISION_GUIDANCE)
+        );
         let send = namespace_child_tool(&discovered, "message_user", TOOL);
         assert_eq!(
             send.map(|tool| &tool["defer_loading"]),
@@ -692,7 +700,10 @@ async fn freeform_async_message_emits_an_item_without_ending_the_turn(
     assert_eq!(freeform_tool["parameters"], expected_parameters);
     let question_tool = namespace_child_tool(&body, "message_user", "request_user_input_async")
         .expect("question tool is still directly available");
-    assert_eq!(question_tool["description"], "Questions only.");
+    assert_eq!(
+        question_tool["description"],
+        format!("Questions only.\n\n{DECISION_GUIDANCE}")
+    );
     assert_eq!(
         requests[1].function_call_output_text(CALL_ID),
         Some(r#"{"accepted":true}"#.to_string())
@@ -797,8 +808,12 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
         .and_then(|tool| tool.description.as_deref())
         .unwrap_or(
             "Ask the user one or more questions during ongoing work. Use this tool only to request missing information, preferences, constraints, clarification, or approval. The tool returns immediately without ending the turn or waiting for a reply; any reply arrives asynchronously as a new user message. Keep questions concise, self-contained, and easy to understand, using a level of detail appropriate to the user and task. The UI always allows a free-text answer, including when suggested options are provided. A preselected option is not submitted automatically.",
-        )
-        .to_string();
+        );
+    let expected_description = if expected_description.is_empty() {
+        DECISION_GUIDANCE.to_string()
+    } else {
+        format!("{expected_description}\n\n{DECISION_GUIDANCE}")
+    };
     let test = test_codex()
         .with_model_info_override("gpt-5.2", move |model| {
             model.supports_search_tool = false;

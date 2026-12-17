@@ -601,9 +601,6 @@ impl ChatWidget {
                 {
                     self.speak_completed_realtime_delegation(&notification.turn.id, item);
                 }
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
-                }
                 self.last_non_retry_error = None;
                 if replay_kind.is_none() {
                     self.request_pace.complete_turn();

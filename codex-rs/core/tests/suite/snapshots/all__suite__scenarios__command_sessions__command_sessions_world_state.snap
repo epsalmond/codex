@@ -6,8 +6,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -53,8 +53,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 2 (after request 3: settings changed (model))
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -114,8 +114,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 3 (after request 5: input diverged at item 00, settings changed (model))
 -- request 6 (turn) --
-00:additional_tools/developer (2; hash=4968583d5859e81d):
-        - namespace/functions; hash=cbdafebe184bfdc0
+00:additional_tools/developer (2; hash=bb28a37d686b1c18):
+        - namespace/functions; hash=4d816f118f766fb9
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async

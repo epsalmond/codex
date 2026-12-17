@@ -6,8 +6,8 @@ Scenario: Permission discovery preserves legacy output, exposes reply-only acces
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (4; hash=6a00c7f1b9ca3813):
-        - namespace/functions; hash=f0e158c86a3a6c4b
+00:additional_tools/developer (4; hash=d0686b8982d91478):
+        - namespace/functions; hash=8ff93a8f5cdab636
           - function/exec_command
           - function/write_stdin
           - function/request_user_input_async
