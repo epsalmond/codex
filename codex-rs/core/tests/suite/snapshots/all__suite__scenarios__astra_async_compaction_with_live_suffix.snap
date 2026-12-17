@@ -6,8 +6,8 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -46,8 +46,8 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 
 ## Window 2 (after request 2: input diverged at item 10)
 -- request 3 (request) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -90,8 +90,8 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 
 ## Window 3 (after request 3: input diverged at item 02)
 -- request 4 (request) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async

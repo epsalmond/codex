@@ -20,6 +20,7 @@ use codex_extension_api::ToolLifecycleContributor;
 use codex_extension_api::ToolLifecycleFuture;
 use codex_extension_api::ToolStartInput;
 use codex_extension_api::TurnContextContributionInput;
+use codex_features::AgentPolling;
 use codex_features::Feature;
 use codex_history::RolloutItem;
 use codex_login::CodexAuth;
@@ -119,6 +120,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use test_case::test_case;
 
+use super::request_user_input_async::DECISION_GUIDANCE;
 use super::rmcp_client::remote_aware_environment_id;
 use super::rmcp_client::remote_aware_stdio_server_bin;
 
@@ -2364,6 +2366,8 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                 .enable(Feature::AgentMessageBoard)
                 .expect("test config should allow channel tools");
             config.ephemeral = false;
+            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
+            config.multi_agent_v2.typed_reports = false;
             config.multi_agent_v2.expose_spawn_agent_model_overrides = false;
             config.multi_agent_v2.non_code_mode_only = true;
             config.code_mode.disable_in_process_fallback = true;
@@ -2482,7 +2486,7 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
         [MODEL_A, MODEL_B]
             .map(|model| json!({
                 "model": model,
-                "async_description": format!("Async message description for {model}."),
+                "async_description": format!("Async message description for {model}.\n\n{DECISION_GUIDANCE}"),
                 "async_parameters": async_parameters(model),
                 "multi_agent_messages": MULTI_AGENT_TOOLS
                     .map(|name| (name.to_string(), json!({

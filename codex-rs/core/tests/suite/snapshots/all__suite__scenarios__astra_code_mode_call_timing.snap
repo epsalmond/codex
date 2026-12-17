@@ -6,8 +6,8 @@ Scenario: Astra reads code-mode timings and the collector notice even at zero to
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=7dbfd51771eda94d):
-        - namespace/functions; hash=70e21f69dc9f3ea0
+00:additional_tools/developer (2; hash=5797cf0972964aa8):
+        - namespace/functions; hash=6dfb55eae3df1519
           - custom/exec
           - function/wait
           - function/request_user_input_async
