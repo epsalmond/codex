@@ -121,11 +121,16 @@ jobs:
       # fork-release's `cargo build --release` sees them. Stays at opt-level 0,
       # which is cheaper and avoids the rustc query-depth overflow in
       # codex-core that `cargo check --release` hit on nas (#209).
+      # --keep-going also reports failures in crates that do not depend on the
+      # first failing one. Cargo still never checks a dependent of a failed
+      # crate, so a chain of failures (as in rust-v0.179.0) surfaces one layer
+      # per run; the management-plane recovery processor reruns this check
+      # locally to work through such chains.
       - name: Check release-only code paths
         working-directory: codex-rs
         env:
           CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
-        run: cargo check --bin codex --bin codex-code-mode-host
+        run: cargo check --keep-going --bin codex --bin codex-code-mode-host
 
       - name: Test scoped release behavior
         run: |

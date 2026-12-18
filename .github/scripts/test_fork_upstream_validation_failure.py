@@ -618,6 +618,66 @@ class LogTests(unittest.TestCase):
         self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
         self.assertTrue(result["context_truncated"])
 
+    def test_keep_going_release_check_reports_independent_failing_crates(self):
+        # Cargo never checks a crate whose dependency failed, even with
+        # --keep-going, so only crates with no dependency path between them can
+        # fail together in one log. These three workspace crates are mutually
+        # independent and all built by the release binaries. (The rust-v0.179.0
+        # failures were a chain: codex-tui -> codex-app-server ->
+        # codex-utils-image, which one run cannot report together.)
+        crates = {
+            "codex-utils-image": ("utils/image/src/lib.rs", 3),
+            "codex-ansi-escape": ("ansi-escape/src/lib.rs", 5),
+            "codex-keyring-store": ("keyring-store/src/lib.rs", 8),
+        }
+        log = ["2026-12-18T01:28:00.0000000Z    Checking codex-core v0.0.0\n"]
+        for crate, (path, count) in crates.items():
+            log.append(f"2026-12-18T01:29:00.0000000Z    Checking {crate} v0.0.0\n")
+            for line in range(1, count + 1):
+                log += [
+                    "warning: unused import: `Foo`\n",
+                    f" --> {path}:{line}:5\n",
+                    "  |\n",
+                    f"{line} | use crate::Foo;\n",
+                    f"error[E0609]: no field `field_{line}` on type `&Thing`\n",
+                    f"   --> {path}:{line * 10}:23\n",
+                    "    |\n",
+                    f"{line * 10} |     self.field_{line}\n",
+                    "    |          ^^^^^ unknown field\n",
+                    "    = note: available fields are: `a`, `b`, `c`\n",
+                    "help: a field with a similar name exists\n",
+                    "\n",
+                ]
+            log.append(
+                f"error: could not compile `{crate}` (lib) due to {count} previous errors\n"
+            )
+            log.append("warning: build failed, waiting for other jobs to finish...\n")
+        log.append("##[error]Process completed with exit code 101.\n")
+        result = self.collect("".join(log).encode(), RELEASE_CHECK_STEP)
+        context = result["failure_context"]
+        self.assertEqual(result["validation_result"], "source_failure")
+        self.assertEqual(result["failure_reason"], "rustc_diagnostics")
+        self.assertEqual(
+            len(MOD.RUSTC.findall(context)), sum(n for _, n in crates.values())
+        )
+        for path, count in crates.values():
+            for line in range(1, count + 1):
+                self.assertIn(f"--> {path}:{line * 10}:23", context)
+        self.assertLessEqual(len(context.encode()), MOD.MAX_CONTEXT)
+        self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
+
+    def test_release_check_step_keeps_going_past_the_first_failing_crate(self):
+        workflow = (
+            Path(__file__).parents[1] / "workflows" / "fork-upstream-validation.yml"
+        ).read_text()
+        step = workflow.split(f"- name: {RELEASE_CHECK_STEP}\n", 1)[1]
+        step = step.split("\n\n", 1)[0]
+        self.assertIn('CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"', step)
+        self.assertIn(
+            "run: cargo check --keep-going --bin codex --bin codex-code-mode-host",
+            step,
+        )
+
     def test_deduplication_uses_error_and_primary_location(self):
         block = b"error[E0308]: wrong\n--> core/src/a.rs:1:2\n1 | bad()\n"
         log = block * 100 + block.replace(b":1:2", b":3:4")
