@@ -18,7 +18,7 @@ const MAX_TRACKED_WORD_BYTES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct WordCompletion {
-    enabled: bool,
+    pub(super) enabled: bool,
     predictor: WordCompleter,
     preview: RefCell<Option<WordCompletionPreview>>,
     typing: Option<TypedWord>,
@@ -159,7 +159,7 @@ impl ChatComposer {
             KeyCode::Char(ch) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
                 Some(ch)
             }
-            _ if self.editor_keymap.insert_newline.is_pressed(key) => Some('\n'),
+            _ if self.keymap.editor.insert_newline.is_pressed(key) => Some('\n'),
             _ => None,
         };
         let edit = ch.and_then(|_| self.before_word_completion_typing());
@@ -249,14 +249,27 @@ impl ChatComposer {
         key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()
             && match key.code {
-                KeyCode::Tab => !self.is_task_running && self.queue_keys.is_pressed(key),
+                KeyCode::Tab => {
+                    self.keymap.composer.queue.is_pressed(key)
+                        && !self.keymap.composer.submit.is_pressed(key)
+                }
                 KeyCode::Right => {
-                    self.editor_keymap.move_right.is_pressed(key)
-                        && !self.submit_keys.is_pressed(key)
-                        && !self.queue_keys.is_pressed(key)
+                    self.keymap.editor.move_right.is_pressed(key)
+                        && !self.keymap.composer.submit.is_pressed(key)
+                        && !self.keymap.composer.queue.is_pressed(key)
                 }
                 _ => false,
             }
+    }
+
+    pub(super) fn suppresses_idle_tab_submission(&self, key: KeyEvent) -> bool {
+        self.word_completion.enabled
+            && !self.is_task_running
+            && !self.queue_submissions
+            && key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+            && self.keymap.composer.queue.is_pressed(key)
+            && !self.keymap.composer.submit.is_pressed(key)
     }
 
     pub(super) fn try_accept_word_completion(&mut self, key: KeyEvent) -> bool {

@@ -32,7 +32,7 @@ use tracing::trace_span;
 use tracing::warn;
 
 use crate::agent::control::WorkAdmissionError;
-use crate::agent::helper_daybreak::turn::HelperTurnAdmission;
+use crate::agent::helper_daybreak::turn::DaybreakTurnAdmission;
 use crate::codex_thread::BackgroundTerminalInfo;
 use crate::codex_thread::PendingCompletionInfo;
 use crate::config::Config;
@@ -422,6 +422,16 @@ impl Session {
     ) -> TaskStartOutcome {
         reservation.turn_state.lock().await.mail_start_options =
             reservation.mail_start_options.clone();
+        // Context construction can outlive the reservation. Avoid applying its plugin
+        // selection to a replacement turn; setup can yield, so registration checks again.
+        let owns_reservation = self.active_turn.lock().await.as_ref().is_some_and(|turn| {
+            turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, &reservation.turn_state)
+        });
+        if !owns_reservation {
+            return self
+                .abort_unstarted_task(&turn_context, &reservation, input)
+                .await;
+        }
         if let Err(error) = self.admit_root_task_or_emit_error(&turn_context).await {
             // Leaving the reservation taskless would make later input wait for a turn that never
             // runs. Another caller's reservation is left alone.
@@ -430,6 +440,7 @@ impl Session {
             self.abandon_root_turn_lifecycle(&turn_context.sub_id);
             return TaskStartOutcome::Rejected(error);
         }
+        self.end_cloud_plugin_prewarm_idle();
         self.activate_plugin_selection(&turn_context).await;
         let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();
@@ -548,6 +559,14 @@ impl Session {
         debug_assert!(turn.task.is_none());
         // Keep mail in its queue until a task owns it. Suspension can save it if it wins this lock.
         let (pending_items, _) = self.input_queue.drain_mailbox_input_items().await;
+        // A follow-up can carry injections from a previous turn. Claim their IDs before admission.
+        for input in &pending_items {
+            if let TurnInput::ResponseItem(item) = input
+                && let Some(id) = item.item.id()
+            {
+                turn.injected_mail_ids.insert(id.clone());
+            }
+        }
         self.input_queue
             .extend_pending_input_for_turn_state(&turn_state, pending_items)
             .await;
@@ -600,6 +619,7 @@ impl Session {
             codex.turn.token_usage.output_tokens = field::Empty,
             codex.turn.token_usage.reasoning_output_tokens = field::Empty,
             codex.turn.token_usage.total_tokens = field::Empty,
+            codex.turn.guardian_completion = field::Empty,
         );
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
         let span_link = codex_otel::SpanLink::capture(&task_span);
@@ -891,13 +911,14 @@ impl Session {
             };
             let active_turn = active_turn.insert(ActiveTurn {
                 reserved_turn_id: Some(sub_id.clone()),
+                from_recorded_mail: matches!(cause, PendingWorkCause::RecordedMail),
                 ..ActiveTurn::default()
             });
             (Arc::clone(&active_turn.turn_state), admission)
         };
         let mut assignment_guard = self.guard_unstarted_turn_assignment(&sub_id);
 
-        let helper_admission = HelperTurnAdmission::capture(self);
+        let daybreak_admission = DaybreakTurnAdmission::for_helper(self);
         self.services
             .models_manager
             .refresh_after_auth_change(self.get_config().await.http_client_factory())
@@ -943,8 +964,7 @@ impl Session {
             final_output_json_schema: start_options.final_output_json_schema,
             prompt_cache_ttl: start_options.prompt_cache_ttl,
             cyber_access_program: start_options.cyber_access_program,
-            helper_admission: triggered.then_some(helper_admission).flatten(),
-            goal_daybreak: None,
+            daybreak_admission: triggered.then_some(daybreak_admission).flatten(),
         };
         let turn_context = self
             .new_turn_with_configuration(sub_id, configuration, options)
@@ -1705,16 +1725,16 @@ impl Session {
             self.classify_wake_turn_end(turn_context.as_ref(), &event)
                 .await;
         }
-        let saved_guardian_completion =
+        let private_guardian_completion =
             matches!(event, EventMsg::TurnComplete(_)) && self.is_private_guardian_reviewer().await;
         self.finish_turn_diff(&turn_context, &event).await;
-        if !saved_guardian_completion {
+        if !private_guardian_completion {
             self.send_event(turn_context.as_ref(), event.clone()).await;
         }
 
         let cleared_active_turn = self.clear_taskless_turn(&turn_state).await;
         drop(slot_released);
-        if saved_guardian_completion {
+        if private_guardian_completion {
             // The parent can request another review as soon as it receives this event.
             self.send_event(turn_context.as_ref(), event).await;
         }
@@ -1725,9 +1745,9 @@ impl Session {
                 .notify_active_turn_cleared();
             self.emit_thread_idle_lifecycle_if_idle(idle_cause).await;
         }
-        // Private reviewers already flushed the terminal event before delivering it.
+        // Private reviewers already queued or flushed the save before delivering the terminal event.
         // Other buffering writers still need a barrier for the terminal event.
-        if !saved_guardian_completion && let Err(err) = self.flush_rollout().await {
+        if !private_guardian_completion && let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout after emitting terminal turn event: {err}");
         }
         crate::thread_manager::FiniteWorkHold::release_turn(&turn_context);
@@ -1766,7 +1786,16 @@ impl Session {
         let (EventMsg::TurnComplete(_), Some(tracker)) = (terminal_event, tracker) else {
             return;
         };
-        let unified_diff = tracker.lock().await.get_unified_diff();
+        let (edits, unified_diff) = {
+            let tracker = tracker.lock().await;
+            (tracker.file_edits(), tracker.get_unified_diff())
+        };
+        if let Some(edits) = edits
+            && let Some(thread) = &self.services.live_thread
+            && let Some(send) = thread.file_edit_subscriber()
+        {
+            send(&turn.sub_id, edits);
+        }
         if let Some(unified_diff) = unified_diff {
             self.send_event(turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
                 .await;
@@ -1871,6 +1900,42 @@ impl Session {
         if let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout before terminal event: {err}");
         }
+    }
+
+    /// Injection acknowledges queueing. After the task stops, save its mail
+    /// before interruption or suspension discards the remaining input.
+    pub(crate) async fn record_pending_agent_mail(&self, context: &TurnContext, turn: &ActiveTurn) {
+        let model_info = context.capture_current_model_info();
+        let mut remaining_input = Vec::new();
+        for entry in self
+            .input_queue
+            .take_pending_input_for_turn_state(&turn.turn_state)
+            .await
+        {
+            match entry {
+                InputQueueEntry {
+                    input: TurnInput::ResponseItem(item),
+                    additional_context,
+                } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
+                    if let Some(additional_context) = additional_context {
+                        record_delivered_additional_context(
+                            self,
+                            context,
+                            &model_info,
+                            &additional_context,
+                        )
+                        .await;
+                    }
+                    self.record_annotated_conversation_items(context, &model_info, vec![item])
+                        .await;
+                }
+                entry => remaining_input.push(entry),
+            }
+        }
+        // Existing cleanup requeues native terminal results from this input.
+        self.input_queue
+            .extend_pending_input_for_turn_state(&turn.turn_state, remaining_input)
+            .await;
     }
 
     pub(super) async fn cancel_running_task(
@@ -1992,42 +2057,7 @@ impl Session {
             .await;
 
         if reason == TurnAbortReason::Interrupted {
-            // Injection acknowledges queueing. Preserve accepted agent mail before
-            // teardown discards pending input and the host observes TurnAborted.
-            let model_info = task.turn_context.capture_current_model_info();
-            let mut remaining_input = Vec::new();
-            for input in self
-                .input_queue
-                .take_pending_input_for_turn_state(turn_state)
-                .await
-            {
-                match input {
-                    InputQueueEntry {
-                        input: TurnInput::ResponseItem(item),
-                        additional_context,
-                    } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
-                        if let Some(context) = additional_context {
-                            record_delivered_additional_context(
-                                self,
-                                &task.turn_context,
-                                &model_info,
-                                &context,
-                            )
-                            .await;
-                        }
-                        self.record_annotated_conversation_items(
-                            &task.turn_context,
-                            &model_info,
-                            vec![item],
-                        )
-                        .await;
-                    }
-                    input => remaining_input.push(input),
-                }
-            }
-            // Existing cleanup requeues native terminal results from this input.
-            self.input_queue
-                .extend_pending_input_for_turn_state(turn_state, remaining_input)
+            self.record_pending_agent_mail(&task.turn_context, active_turn)
                 .await;
             if record_interrupted_turn_marker {
                 self.record_interrupted_turn_history(

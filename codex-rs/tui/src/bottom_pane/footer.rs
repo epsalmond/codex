@@ -53,9 +53,11 @@ use ratatui::widgets::Widget;
 #[derive(Clone, Debug)]
 pub(crate) struct FooterProps {
     pub(crate) mode: FooterMode,
+    pub(crate) supports_modifier_key_reporting: bool,
     pub(crate) esc_backtrack_hint: bool,
     pub(crate) is_task_running: bool,
     pub(crate) queue_submissions: bool,
+    pub(crate) word_completion_enabled: bool,
     pub(crate) collaboration_modes_enabled: bool,
     /// Which key the user must press again to quit.
     ///
@@ -79,6 +81,8 @@ pub(crate) enum CollaborationModeIndicator {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum GoalStatusIndicator {
+    Persistent { elapsed_secs: Option<u64> },
+    Sleeping,
     Active { usage: Option<String> },
     Paused,
     Blocked,
@@ -95,6 +99,7 @@ pub(crate) struct FooterKeyHints {
     pub(crate) toggle_shortcuts: Option<ShortcutHint>,
     pub(crate) shortcut_guide: shortcut_overlay::ShortcutGuideKeys,
     pub(crate) queue: Option<ShortcutHint>,
+    pub(crate) submit: Option<ShortcutHint>,
     pub(crate) insert_newline: Option<ShortcutHint>,
     pub(crate) external_editor: Option<ShortcutHint>,
     pub(crate) edit_previous: Option<ShortcutHint>,
@@ -118,6 +123,7 @@ impl FooterKeyHints {
                 key_hint::ctrl(KeyCode::Char('v')),
             ),
             queue: Some(key_hint::plain(KeyCode::Tab).into()),
+            submit: Some(key_hint::plain(KeyCode::Enter).into()),
             insert_newline: Some(key_hint::ctrl(KeyCode::Char('j')).into()),
             external_editor: Some(key_hint::ctrl(KeyCode::Char('g')).into()),
             edit_previous: Some(key_hint::plain(KeyCode::Esc).into()),
@@ -556,6 +562,14 @@ pub(crate) fn goal_status_indicator_line(
 ) -> Option<Line<'static>> {
     let indicator = indicator?;
     let label = match indicator {
+        GoalStatusIndicator::Persistent { elapsed_secs } => match elapsed_secs {
+            Some(seconds) => format!(
+                "∞ Persistent ({})",
+                crate::status_indicator_widget::fmt_elapsed_compact(*seconds)
+            ),
+            None => "∞ Persistent".to_string(),
+        },
+        GoalStatusIndicator::Sleeping => "∞ Sleeping".to_string(),
         GoalStatusIndicator::Active { usage } => {
             if let Some(usage) = usage {
                 format!("Pursuing goal ({usage})")
@@ -629,6 +643,7 @@ pub(crate) fn side_conversation_context_line(label: &str) -> Line<'static> {
             " to cycle",
             " to switch",
             " to close",
+            " to stop & leave",
             " to archive",
             " for side",
         ]
@@ -1280,9 +1295,11 @@ mod tests {
             "footer_shortcuts_default",
             FooterProps {
                 mode: FooterMode::ComposerEmpty,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1296,9 +1313,11 @@ mod tests {
             "footer_shortcuts_shift_and_esc",
             FooterProps {
                 mode: FooterMode::ShortcutOverlay(Default::default()),
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: true,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1315,9 +1334,11 @@ mod tests {
             "footer_shortcuts_collaboration_modes_enabled",
             FooterProps {
                 mode: FooterMode::ShortcutOverlay(Default::default()),
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: true,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1331,9 +1352,11 @@ mod tests {
             "footer_shortcuts_running",
             FooterProps {
                 mode: FooterMode::ShortcutOverlay(Default::default()),
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: true,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1347,9 +1370,11 @@ mod tests {
             "footer_ctrl_c_quit_idle",
             FooterProps {
                 mode: FooterMode::QuitShortcutReminder,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1363,9 +1388,11 @@ mod tests {
             "footer_esc_hint_idle",
             FooterProps {
                 mode: FooterMode::EscHint,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1379,9 +1406,11 @@ mod tests {
             "footer_esc_hint_primed",
             FooterProps {
                 mode: FooterMode::EscHint,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: true,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1395,9 +1424,11 @@ mod tests {
             "footer_shortcuts_context_running",
             FooterProps {
                 mode: FooterMode::ComposerEmpty,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: true,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1413,9 +1444,11 @@ mod tests {
             "footer_context_tokens_used",
             FooterProps {
                 mode: FooterMode::ComposerEmpty,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1431,9 +1464,11 @@ mod tests {
             "footer_composer_has_draft_queue_hint_enabled",
             FooterProps {
                 mode: FooterMode::ComposerHasDraft,
+                supports_modifier_key_reporting: false,
                 esc_backtrack_hint: false,
                 is_task_running: true,
                 queue_submissions: false,
+                word_completion_enabled: false,
                 collaboration_modes_enabled: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1445,9 +1480,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: true,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1472,9 +1509,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: true,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: true,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1492,9 +1531,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1507,9 +1548,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerHasDraft,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: true,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1522,9 +1565,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerHasDraft,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1537,9 +1582,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: true,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None, // command timed out / empty
@@ -1566,9 +1613,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: true,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1587,9 +1636,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1609,9 +1660,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: true,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(
@@ -1636,9 +1689,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1651,9 +1706,11 @@ mod tests {
 
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+            supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1669,9 +1726,11 @@ mod tests {
     fn footer_status_line_truncates_to_keep_mode_indicator() {
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
+                supports_modifier_key_reporting: false,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
+            word_completion_enabled: false,
             collaboration_modes_enabled: true,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from(

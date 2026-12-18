@@ -391,7 +391,7 @@ async fn prompt_and_tool_exposure_match_trial_disposition_and_environment_presen
     ) -> (Vec<Arc<dyn ToolExecutor>>, Vec<PromptFragment>) {
         let tools = registry.tool_contributors()[0].tools(session, thread);
         let prompts = registry.context_contributors()[0]
-            .contribute_thread_context(session, thread)
+            .contribute_thread_context(session, thread, &ExtensionData::new("step"))
             .await;
         (tools, prompts)
     }

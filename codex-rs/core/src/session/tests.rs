@@ -24,6 +24,9 @@ mod work_lifecycle_admission_tests;
 #[path = "patch_approval_tests.rs"]
 mod patch_approval_tests;
 
+#[path = "step_preparation_tests.rs"]
+mod step_preparation_tests;
+
 use super::mcp_refresh::McpRefresh;
 use super::multi_agents::ChildReportMode;
 #[path = "turn_start_mcp_tests.rs"]
@@ -711,6 +714,7 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claimed*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
@@ -863,6 +867,7 @@ async fn timed_out_startup_prewarm_keeps_its_span_link() -> anyhow::Result<()> {
     session
         .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             tokio::spawn(std::future::pending().instrument(prewarm)),
+            /*warmup_claimed*/ Arc::default(),
             Instant::now(),
             Duration::ZERO,
             link,
@@ -902,6 +907,7 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claimed*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
@@ -2110,6 +2116,7 @@ async fn refresh_runtime_config_refreshes_hooks() -> anyhow::Result<()> {
                     r#async: false,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             },
@@ -3478,7 +3485,7 @@ async fn resumed_history_injects_initial_context_on_first_context_update_only() 
 
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let initial_context = build_initial_context(&session, &turn_context).await;
@@ -3492,7 +3499,7 @@ async fn resumed_history_injects_initial_context_on_first_context_update_only() 
     );
 
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history_after_second_seed = session.clone_history().await;
@@ -7372,7 +7379,7 @@ pub(crate) async fn make_session_and_context_with_session_source(
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Session::make_turn_context(
+    let turn_context = session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -8145,7 +8152,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     let handle = tokio::spawn({
         let session = Arc::clone(&session);
-        let turn_context = Arc::clone(&turn_context);
         let step_context = Arc::clone(&step_context);
         let tracker = Arc::clone(&tracker);
         let call_id = call_id.clone();
@@ -8153,7 +8159,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
             let invocation = ToolInvocation {
                 session,
                 step_context,
-                turn: turn_context,
                 cancellation_token: CancellationToken::new(),
                 tracker,
                 call_id: call_id.into(),
@@ -8240,7 +8245,6 @@ async fn request_permissions_tool_rejects_invalid_requests(
     let invocation = ToolInvocation {
         session: Arc::new(session),
         step_context,
-        turn: turn_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
         call_id: "call-1".into(),
@@ -9715,7 +9719,7 @@ where
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Arc::new(Session::make_turn_context(
+    let turn_context = Arc::new(session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -9946,6 +9950,7 @@ async fn refresh_mcp_servers_uses_latest_state_for_existing_turns() {
     let rematerialized_old = session
         .mcp_runtime_for_step(
             &turn_context,
+            &turn_context.model_info().slug,
             &[],
             /*captured_executor_discovery_v2*/ None,
             /*required_servers*/ &[],
@@ -10608,6 +10613,7 @@ async fn step_context_keeps_its_mcp_runtime_for_tools() -> anyhow::Result<()> {
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -10989,14 +10995,14 @@ async fn record_context_update_items(
 ) -> Vec<ResponseItem> {
     let previous_step = StepContext::for_test(previous_context);
     session
-        .record_context_updates_and_set_reference_context_item(&previous_step)
+        .record_step_context(&previous_step, /*with_input*/ false)
         .await
         .expect("world state should build");
     let previous_len = session.clone_history().await.raw_items().len();
 
     let current_step = StepContext::for_test(Arc::new(current_context));
     session
-        .record_context_updates_and_set_reference_context_item(&current_step)
+        .record_step_context(&current_step, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history = session.clone_history().await;
@@ -11185,6 +11191,7 @@ impl codex_extension_api::ContextContributor for PromptExtensionTestContributor 
         &'a self,
         _session_store: &'a codex_extension_api::ExtensionData,
         thread_store: &'a codex_extension_api::ExtensionData,
+        _step_store: &'a codex_extension_api::ExtensionData,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Vec<codex_extension_api::PromptFragment>> + Send + 'a>,
     > {
@@ -11317,7 +11324,7 @@ async fn record_context_updates_includes_turn_context_fragments_on_steady_state_
 
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11576,7 +11583,7 @@ async fn record_context_updates_and_set_reference_context_item_injects_full_cont
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history = session.clone_history().await;
@@ -11619,7 +11626,7 @@ async fn record_context_updates_and_set_reference_context_item_reinjects_full_co
         )
         .await;
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     {
@@ -11634,7 +11641,7 @@ async fn record_context_updates_and_set_reference_context_item_reinjects_full_co
         .await;
 
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11681,7 +11688,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_baseline
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11740,7 +11747,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_permissi
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     session
@@ -11970,7 +11977,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_full_rei
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     session
@@ -12429,6 +12436,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
         .capture_step_context(primary_turn, &CancellationToken::new())
         .await
         .expect("capture primary step");
+    let (capture, _guard) = step_preparation_tests::capture_preparation_logs().unwrap();
     let fallback = session
         .capture_speculative_step_context(turn, &CancellationToken::new())
         .await
@@ -12497,6 +12505,42 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             .map(Arc::as_ptr),
         Some(Arc::as_ptr(expected)),
     );
+    if matches!(first_attempt, FirstAttempt::Retries) {
+        assert!(
+            fallback
+                .extension_data
+                .get::<super::PendingPreparation>()
+                .is_none()
+        );
+        // Retaining the same candidate again must not log it twice.
+        session.set_last_known_step_context(&fallback).await;
+    }
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    let summaries = logs
+        .lines()
+        .filter(|line| line.contains("step_preparation_us"))
+        .collect::<Vec<_>>();
+    match first_attempt {
+        FirstAttempt::Succeeds => assert!(summaries.is_empty()),
+        FirstAttempt::Retries => {
+            assert_eq!(summaries.len(), 1);
+            assert!(summaries[0].contains("retained=true"));
+            assert!(summaries[0].contains("deferred_us="));
+            assert!(summaries[0].contains(&format!("thread_id={}", session.thread_id)));
+            assert!(summaries[0].contains(&format!("turn_id={}", fallback.turn.sub_id)));
+            let id = fallback
+                .extension_data
+                .get::<super::PreparationId>()
+                .unwrap()
+                .0;
+            let key = format!("preparation_id={id}");
+            assert!(summaries[0].contains(&key));
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("world_state.build") && line.contains(&key))
+            );
+        }
+    }
     assert_eq!(
         requests
             .requests()
@@ -13832,7 +13876,6 @@ async fn unified_exec_rejects_escalated_permissions_when_policy_not_on_request()
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::clone(&tracker),

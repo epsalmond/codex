@@ -14,6 +14,8 @@ use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::CommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus;
+use codex_protocol::items::ContextCompactionItem;
+use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::McpToolCallItem;
 use codex_protocol::items::McpToolCallStatus;
 use codex_protocol::items::TurnItem;
@@ -21,6 +23,7 @@ use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::parse_command::ParsedCommand;
@@ -461,6 +464,7 @@ async fn paginated_command_history_caps_aggregated_output() {
     let output = format!("head\n{}\ntail", "x".repeat(128 * 1024));
     let command = CommandExecutionItem {
         sandbox_type: None,
+        executor_environment_id: None,
         model_context: None,
         id: "exec-1".to_string(),
         plugin_id: None,
@@ -777,6 +781,9 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
         vec![("turn-1".to_string(), "agent-1".to_string())]
     );
 
+    let revision = items_revision(&store, thread_id)
+        .await
+        .expect("initial revision");
     sqlx::query("DELETE FROM thread_history_projection_state WHERE thread_id = ?")
         .bind(thread_id.to_string())
         .execute(&pool)
@@ -785,6 +792,12 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
     super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
         .await
         .expect("replay canonical rollout");
+    assert_ne!(
+        items_revision(&store, thread_id)
+            .await
+            .expect("rebuilt revision"),
+        revision
+    );
 
     let replayed_rows = sqlx::query_as::<_, (String, i64, i64, String)>(
         "SELECT item_id, rollout_ordinal, created_at_ms, item_type FROM thread_realtime_items WHERE thread_id = ? ORDER BY rollout_ordinal",
@@ -923,6 +936,7 @@ async fn referenced_paginated_rollout_projects_inherited_ordinal_range() {
         })
         .await
         .expect("append child history");
+    assert_eq!(items_revision(&store, child_id).await, None);
     let latest_history_base = prepare_paginated_fork(&store, child_id, ForkBoundary::Latest)
         .await
         .history_base;
@@ -1683,6 +1697,9 @@ async fn unexpected_duplicate_item_completion_does_not_poison_projection() {
         })
         .await
         .expect("append completed item");
+    let revision = items_revision(&store, thread_id)
+        .await
+        .expect("initial revision");
     let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
         home.path().abs(),
     ))
@@ -1712,6 +1729,12 @@ async fn unexpected_duplicate_item_completion_does_not_poison_projection() {
         })
         .await
         .expect("append unexpected duplicate item completion");
+    assert_ne!(
+        items_revision(&store, thread_id)
+            .await
+            .expect("updated revision"),
+        revision
+    );
 
     let item = sqlx::query_as::<_, (i64, i64, i64, String)>(
         r#"
@@ -1734,6 +1757,96 @@ WHERE thread_id = ? AND turn_id = ? AND item_id = ?
             client_id: Some("updated".to_string()),
             content: Vec::new(),
         }
+    );
+}
+
+#[tokio::test]
+async fn realtime_only_append_invalidates_the_completed_turn_revision() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::default();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_started("turn-1"), turn_completed("turn-1")],
+        })
+        .await
+        .expect("complete turn");
+    let revision = items_revision(&store, thread_id)
+        .await
+        .expect("initial revision");
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![RolloutItem::RealtimeItem(RealtimeItem {
+                id: "voice:started".to_string(),
+                realtime_session_id: "voice".to_string(),
+                observed_at_ms: None,
+                content: RealtimeItemContent::RealtimeSessionStarted,
+            })],
+        })
+        .await
+        .expect("append realtime history");
+    assert_ne!(
+        items_revision(&store, thread_id)
+            .await
+            .expect("updated revision"),
+        revision
+    );
+}
+
+#[tokio::test]
+async fn item_revision_recovers_after_an_older_writer_advances_the_checkpoint() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::default();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_started("turn-1"), user_message("original")],
+        })
+        .await
+        .expect("append original items");
+    let revision = items_revision(&store, thread_id)
+        .await
+        .expect("initial revision");
+    let pool = store
+        .thread_history_db()
+        .await
+        .expect("open thread history db");
+    let (offset, _) = projection_state(pool, thread_id).await;
+
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![user_message("added")],
+        })
+        .await
+        .expect("append another item");
+    // Simulate the columns an older writer leaves untouched when advancing the checkpoint.
+    sqlx::query("UPDATE thread_history_projection_state SET items_revision = ?, items_revision_byte_offset = ? WHERE thread_id = ?")
+        .bind(&revision)
+        .bind(offset)
+        .bind(thread_id.to_string())
+        .execute(pool)
+        .await
+        .expect("restore old revision columns");
+    assert_eq!(items_revision(&store, thread_id).await, None);
+
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_completed("turn-1")],
+        })
+        .await
+        .expect("append a turn-only update");
+    assert_ne!(
+        items_revision(&store, thread_id)
+            .await
+            .expect("recovered revision"),
+        revision
     );
 }
 
@@ -1771,7 +1884,8 @@ async fn committed_projection_delivers_all_items_in_one_batch() {
     assert_eq!(
         store
             .completed_turn_metadata(
-                thread_id, "turn", /*start*/ 1, /*end*/ 43, /*count*/ 41
+                thread_id, "turn", /*start*/ 1, /*end*/ 43, /*count*/ 41,
+                /*prompt_id*/ None
             )
             .await
             .unwrap(),
@@ -1993,11 +2107,27 @@ WHERE thread_id = ? AND turn_id = ?
         })
         .await
         .expect("append delayed turn lifecycle");
+    let (_, start) = projection_state(&pool, thread_id).await;
+    let output = |id: &str, text: &str| {
+        completed_item(
+            thread_id,
+            "turn-2",
+            TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                id: id.into(),
+                namespace: Some("codex_app".into()),
+                name: "send_message_to_thread".into(),
+                output: FunctionCallOutputBody::Text(text.into()),
+            }),
+        )
+    };
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
             items: vec![
                 turn_started("turn-2"),
+                // Neither an ordinary receipt nor a later delivery opens the turn.
+                output("receipt", "Message delivered."),
+                output("later", "<codex_delegation><source_thread_id>source</source_thread_id><input>Hi</input></codex_delegation>"),
                 completed_item(
                     thread_id,
                     "turn-2",
@@ -2018,17 +2148,43 @@ WHERE thread_id = ? AND turn_id = ?
                     agent_message("partial-2", MessagePhase::PartialAnswer),
                 ),
                 turn_completed("turn-2"),
+                turn_started("turn-3"),
+                completed_item(
+                    thread_id,
+                    "turn-3",
+                    TurnItem::ContextCompaction(ContextCompactionItem::new()),
+                ),
+                completed_item(
+                    thread_id,
+                    "turn-3",
+                    TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                        id: "scheduled".into(),
+                        namespace: Some("agent".into()),
+                        name: "automation_run".into(),
+                        output: FunctionCallOutputBody::Text("<heartbeat>Prepare Monday's report.</heartbeat>".into()),
+                    }),
+                ),
+                turn_completed("turn-3"),
             ],
         })
         .await
-        .expect("append turn without a final answer");
+        .expect("append turns without final answers");
+
+    // The worker may skip the first tool output only if the summary actually includes it.
+    let count = 5;
+    let end = start + count + 1;
+    let completion = |prompt_id| {
+        store.completed_turn_metadata(thread_id, "turn-2", start, end, count, Some(prompt_id))
+    };
+    assert_eq!(completion("user-2").await.unwrap(), Some((end, None)));
+    assert_eq!(completion("receipt").await.unwrap(), None);
 
     let summary = store
         .list_turns(ListTurnsParams {
             thread_id,
             include_archived: false,
             cursor: None,
-            page_size: 2,
+            page_size: 3,
             sort_direction: SortDirection::Asc,
             items_view: StoredTurnItemsView::Summary,
         })
@@ -2051,6 +2207,7 @@ WHERE thread_id = ? AND turn_id = ?
         vec![
             ("turn-1", vec!["user-1", "final-1"]),
             ("turn-2", vec!["user-2"]),
+            ("turn-3", vec!["scheduled"]),
         ]
     );
 }
@@ -3384,6 +3541,37 @@ fn compress_rollout(path: &Path) {
     .expect("compress rollout");
     fs::write(compressed_path, compressed).expect("write compressed rollout");
     fs::remove_file(path).expect("remove plain rollout");
+}
+
+async fn items_revision(store: &LocalThreadStore, thread_id: ThreadId) -> Option<String> {
+    // These projection fixtures write the rollout directly. Register it for paginated reads.
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    codex_rollout::state_db::reconcile_rollout(
+        store.state_db().await.as_deref(),
+        path.as_path(),
+        "test-provider",
+        /*builder*/ None,
+        &[],
+        /*archived_only*/ Some(false),
+        /*new_thread_memory_mode*/ None,
+    )
+    .await;
+    let page = store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: None,
+            page_size: 1,
+            sort_direction: SortDirection::Desc,
+            items_view: StoredTurnItemsView::NotLoaded,
+        })
+        .await
+        .expect("list latest turn");
+    assert_eq!(page.turns.len(), 1);
+    page.items_revision
 }
 
 async fn projection_state(pool: &sqlx::SqlitePool, thread_id: ThreadId) -> (i64, i64) {

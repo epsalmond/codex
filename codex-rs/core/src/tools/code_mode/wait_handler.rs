@@ -173,7 +173,7 @@ impl CodeModeWaitHandler {
         skip_all,
         fields(
             conversation.id = %invocation.session.thread_id,
-            turn_id = invocation.turn.sub_id.as_str(),
+            turn_id = invocation.step_context.turn.sub_id.as_str(),
             call_id = trace_id(&invocation.call_id),
             cell.id = tracing::field::Empty,
             outcome = "interrupted",
@@ -186,13 +186,13 @@ impl CodeModeWaitHandler {
         let handler_span = tracing::Span::current();
         let ToolInvocation {
             session,
-            turn,
             step_context,
             call_id,
             tool_name,
             payload,
             ..
         } = invocation;
+        let turn = step_context.turn.clone();
 
         let mut telemetry = CodeModeToolCallGuard::new(
             &session,
@@ -218,6 +218,8 @@ impl CodeModeWaitHandler {
                 telemetry.cell_id = Some(cell_id.clone());
                 let cell_id_text = cell_id.clone();
                 let cell_id = codex_code_mode::CellId::new(cell_id);
+                let code_mode = &exec.session.services.code_mode_service;
+                let yielded = code_mode.dispatch_broker.yielded_cell(&cell_id);
                 // An authoritative collected identity also survives provider shutdown/restart.
                 let wait_response = if terminate
                     && self.mode == Mode::Wait
@@ -239,9 +241,7 @@ impl CodeModeWaitHandler {
                         .await
                         .map(CellWaitOutcome::Runtime)
                 } else {
-                    exec.session
-                        .services
-                        .code_mode_service
+                    code_mode
                         .wait(
                             codex_code_mode::WaitRequest {
                                 cell_id: cell_id.clone(),
@@ -333,10 +333,7 @@ impl CodeModeWaitHandler {
                             },
                         );
                         cell_trace.record_ended(response);
-                        exec.session
-                            .services
-                            .code_mode_service
-                            .finish_cell_dispatch(runtime_cell_id);
+                        code_mode.finish_cell_dispatch(runtime_cell_id);
                         exec.session
                             .services
                             .analytics_events_client
@@ -350,6 +347,15 @@ impl CodeModeWaitHandler {
                     }
                 } else {
                     telemetry.record_cell_timing(&cell_id, CodeModeCellTiming::CellUnavailable);
+                }
+                if let Some(cell) = yielded
+                    && !matches!(
+                        &wait_response,
+                        codex_code_mode::WaitOutcome::LiveCell(RuntimeResponse::Yielded { .. })
+                    )
+                {
+                    cell.collected
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Some(code_mode_host_duration) = wait_response.code_mode_host_duration() {
                     telemetry.record_code_mode_host_duration(code_mode_host_duration);

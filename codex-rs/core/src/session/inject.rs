@@ -20,6 +20,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_thread_store::PersistContext;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -58,17 +59,26 @@ pub(crate) fn plaintext_agent_messages<'a>(
         .collect()
 }
 
-/// Uploaded files need the admission checks on typed turn input before entering history.
-pub(crate) fn validate_injected_response_item(item: &ResponseItem) -> CodexResult<()> {
-    if item.file_audio_ids().next().is_some() {
-        return Err(CodexErr::InvalidRequest(
-            "Uploaded audio files must be submitted as turn input.".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 impl Session {
+    pub(crate) fn validate_injected_response_item(&self, item: &ResponseItem) -> CodexResult<()> {
+        if self.tool_policy.dynamic_tools_only
+            && matches!(
+                item,
+                ResponseItem::AdditionalTools { .. } | ResponseItem::ToolSearchOutput { .. }
+            )
+        {
+            return Err(CodexErr::InvalidRequest(
+                "Cannot inject tool declarations into a fixed tool catalog".into(),
+            ));
+        }
+        if item.file_audio_ids().next().is_some() {
+            return Err(CodexErr::InvalidRequest(
+                "Uploaded audio files must be submitted as turn input.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Seal idle input before exposing its wake to the ordinary mailbox scheduler.
     pub(crate) async fn checkpoint_client_injection(
         self: &Arc<Self>,
@@ -81,7 +91,8 @@ impl Session {
                 // Hosted children share the root's session ID without native lineage.
                 matches!(&self.agent_runtime, AgentRuntimeServices::Host(_))
                     && self.session_id() == SessionId::from(self.thread_id())
-                    && self.has_outstanding_durable_sleep()
+                    && (self.enabled(Feature::WakeOnAgentMessages)
+                        || self.has_outstanding_durable_sleep())
             } else {
                 self.multi_agent_version()
                     .is_some_and(MultiAgentVersion::uses_v2_runtime)
@@ -125,7 +136,8 @@ impl Session {
             let step = self
                 .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
                 .await?;
-            self.try_publish_initial_context(step.as_ref()).await?;
+            self.try_publish_initial_context(step.as_ref(), /*with_input*/ false)
+                .await?;
         }
         Ok(turn)
     }
@@ -233,12 +245,38 @@ impl Session {
             .map(|item| self.annotate_client_response_item(item))
             .collect::<Vec<_>>();
         let mut active = self.active_turn.lock().await;
-        if turn_context.config.multi_agent_v2.disable_native_tools
+        let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+        let mut mail_ids = HashSet::new();
+        if hosted {
+            // Completion can move mail into history after the host's retry check.
+            // Check both owners while the active turn cannot change.
+            let turn = active.as_ref();
+            let state = self.state.lock().await;
+            let history = &state.history;
+            items.retain(|item| match &item.item {
+                ResponseItem::AgentMessage { id: Some(id), .. } => {
+                    !turn.is_some_and(|turn| turn.injected_mail_ids.contains(id))
+                        && !history
+                            .raw_items()
+                            .rev()
+                            .any(|saved| saved.id() == Some(id))
+                        && mail_ids.insert(id.clone())
+                }
+                _ => true,
+            });
+            if items.is_empty() {
+                return Ok(0);
+            }
+        }
+        if hosted
             && self
                 .input_queue
                 .try_enqueue_after_followup(&mut items)
                 .await
         {
+            if let Some(turn) = active.as_mut() {
+                turn.injected_mail_ids.extend(mail_ids);
+            }
             return Ok(0);
         }
         // A reservation without a task is an idle thread whose turn has not started yet. Record
@@ -258,6 +296,8 @@ impl Session {
                         .collect(),
                 )
                 .await;
+            // Publish the IDs under the same lock, only after enqueue succeeds.
+            active_turn.injected_mail_ids.extend(mail_ids);
             return Ok(0);
         }
         let finishing = active.as_ref().and_then(|turn| turn.finishing.clone());

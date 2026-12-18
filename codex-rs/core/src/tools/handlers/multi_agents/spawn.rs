@@ -46,7 +46,10 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move { handle_spawn_agent(invocation).await.map(boxed_tool_output) })
+        Box::pin(async move {
+            let result = handle_spawn_agent(invocation).await?;
+            Ok(agent_tool_output("spawn_agent", result))
+        })
     }
 }
 
@@ -56,6 +59,7 @@ async fn handle_spawn_agent(
     let ToolInvocation {
         session,
         step_context,
+        environments,
         payload,
         call_id,
         ..
@@ -78,10 +82,15 @@ async fn handle_spawn_agent(
             "Agent depth limit reached. Solve the task yourself.".to_string(),
         ));
     }
-    let input_items = input_items
-        .into_iter()
-        .map(ResolvedUserInput::from_client)
-        .collect();
+    let mut resolved_items = Vec::with_capacity(input_items.len());
+    for item in input_items {
+        let resolved = ResolvedUserInput::resolve_in_executor(item, || {
+            delegated_media_source(&step_context, &environments)
+        })
+        .await
+        .map_err(FunctionCallError::RespondToModel)?;
+        resolved_items.push(resolved);
+    }
     let prepared = prepare_agent_spawn_config(
         &session,
         step_context.as_ref(),
@@ -123,7 +132,7 @@ async fn handle_spawn_agent(
         .spawn(SpawnRequest {
             caller: session.thread_id,
             config,
-            input: AgentInput::UserInput(input_items),
+            input: AgentInput::UserInput(resolved_items),
             source: thread_spawn_source(
                 session.thread_id,
                 &turn.session_source,
@@ -254,22 +263,4 @@ pub(crate) struct SpawnAgentResult {
     nickname: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-}
-
-impl ToolOutput for SpawnAgentResult {
-    fn log_output(&self) -> String {
-        tool_output_json_text(self, "spawn_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), "spawn_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
-        tool_output_code_mode_result(self, "spawn_agent")
-    }
 }

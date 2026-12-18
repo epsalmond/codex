@@ -1,6 +1,53 @@
 use super::*;
 use crate::agent::types::AgentMetadata;
+use codex_code_mode::CodeModeToolResult;
+use codex_protocol::models::ResponseInputItem;
 use pretty_assertions::assert_eq;
+
+#[test]
+fn close_output_preserves_failure_logging_and_model_result() {
+    let payload = ToolPayload::Function {
+        arguments: "{}".to_string(),
+    };
+    for success in [true, false] {
+        let failed = if success {
+            Vec::new()
+        } else {
+            vec![CloseFailure {
+                target: "/root/busy".to_string(),
+                error: "became busy".to_string(),
+            }]
+        };
+        let output = close_agents_output(CloseAgentsResult {
+            closed: vec![ClosedAgent {
+                agent_name: "/root/idle".to_string(),
+                previous_status: JsonValue::String("unloaded".to_string()),
+            }],
+            failed,
+        });
+        let expected = if success {
+            r#"{"closed":[{"agent_name":"/root/idle","previous_status":"unloaded"}],"failed":[]}"#
+        } else {
+            r#"{"closed":[{"agent_name":"/root/idle","previous_status":"unloaded"}],"failed":[{"target":"/root/busy","error":"became busy"}]}"#
+        };
+        assert_eq!(output.success_for_logging(), success);
+        assert_eq!(output.log_output(), expected);
+        let ResponseInputItem::FunctionCallOutput {
+            call_id,
+            output: response,
+        } = output.to_response_item("close-1", &payload)
+        else {
+            panic!("expected function call output");
+        };
+        assert_eq!(call_id, "close-1");
+        assert_eq!(response.success, Some(true));
+        assert_eq!(response.body.to_text().as_deref(), Some(expected));
+        assert_eq!(
+            output.code_mode_result(&payload),
+            CodeModeToolResult::Json(serde_json::from_str(expected).expect("valid result JSON"))
+        );
+    }
+}
 
 fn agent(path: &str, live_status: Option<AgentStatus>) -> ListedAgent {
     ListedAgent {

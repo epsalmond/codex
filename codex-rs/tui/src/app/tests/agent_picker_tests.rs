@@ -26,8 +26,7 @@ async fn child_notifications_cache_last_context_and_final_response_while_hidden(
     app.enqueue_thread_notification(thread_id, usage_notification)
         .await?;
     assert_eq!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .picker_details(&thread_id)
             .and_then(|details| details.context_usage.as_ref()),
         Some(&AgentPickerContextUsage {
@@ -64,15 +63,11 @@ async fn child_notifications_cache_last_context_and_final_response_while_hidden(
     app.enqueue_thread_notification(thread_id, completed_notification)
         .await?;
 
-    let details = app
-        .threads
-        .agent_navigation
-        .picker_details(&thread_id)
-        .unwrap();
+    let details = app.agents().picker_details(&thread_id).unwrap();
     assert_eq!(details.response_preview.as_deref(), Some("review complete"));
     assert_eq!(details.context_usage.as_ref().unwrap().last_tokens, 0);
     assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
+        app.agents().get(&thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: Some("Review".to_string()),
             agent_role: Some("worker".to_string()),
@@ -89,11 +84,7 @@ async fn child_notifications_cache_last_context_and_final_response_while_hidden(
         }),
     )
     .await?;
-    let details = app
-        .threads
-        .agent_navigation
-        .picker_details(&thread_id)
-        .unwrap();
+    let details = app.agents().picker_details(&thread_id).unwrap();
     assert_eq!(details.response_preview, None);
     assert_eq!(details.context_usage, None);
     assert_eq!(details.context_snapshot, None);
@@ -105,7 +96,7 @@ async fn hidden_completion_and_token_updates_do_not_schedule_preview_reads() -> 
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let root_id = ThreadId::new();
     let child_id = ThreadId::new();
-    app.primary_thread_id = Some(root_id);
+    app.bind_task_root(root_id);
     app.upsert_agent_picker_thread(
         child_id,
         /*agent_nickname*/ None,
@@ -142,8 +133,7 @@ async fn hidden_completion_and_token_updates_do_not_schedule_preview_reads() -> 
     ));
     assert!(app_event_rx.try_recv().is_err());
     assert!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .picker_details(&child_id)
             .is_some_and(|details| details.response_preview.is_none())
     );
@@ -243,50 +233,20 @@ async fn child_failure_and_close_update_picker_status() -> Result<()> {
 
     app.enqueue_thread_notification(thread_id, turn_started_notification(thread_id, "turn-1"))
         .await?;
-    assert!(
-        app.threads
-            .agent_navigation
-            .get(&thread_id)
-            .unwrap()
-            .is_running
-    );
+    assert!(app.agents().get(&thread_id).unwrap().is_running);
 
     app.enqueue_thread_notification(
         thread_id,
         turn_completed_notification(thread_id, "turn-1", TurnStatus::Failed),
     )
     .await?;
-    assert!(
-        !app.threads
-            .agent_navigation
-            .get(&thread_id)
-            .unwrap()
-            .is_running
-    );
-    assert!(
-        app.threads
-            .agent_navigation
-            .picker_details(&thread_id)
-            .unwrap()
-            .is_error
-    );
+    assert!(!app.agents().get(&thread_id).unwrap().is_running);
+    assert!(app.agents().picker_details(&thread_id).unwrap().is_error);
 
     app.enqueue_thread_notification(thread_id, thread_closed_notification(thread_id))
         .await?;
-    assert!(
-        app.threads
-            .agent_navigation
-            .get(&thread_id)
-            .unwrap()
-            .is_closed
-    );
-    assert!(
-        !app.threads
-            .agent_navigation
-            .picker_details(&thread_id)
-            .unwrap()
-            .is_error
-    );
+    assert!(app.agents().get(&thread_id).unwrap().is_closed);
+    assert!(!app.agents().picker_details(&thread_id).unwrap().is_error);
     Ok(())
 }
 
@@ -313,13 +273,7 @@ async fn not_loaded_status_does_not_close_a_live_picker_thread() -> Result<()> {
     )
     .await?;
 
-    assert!(
-        !app.threads
-            .agent_navigation
-            .get(&thread_id)
-            .unwrap()
-            .is_closed
-    );
+    assert!(!app.agents().get(&thread_id).unwrap().is_closed);
     Ok(())
 }
 
@@ -330,7 +284,7 @@ async fn picker_rows_show_status_context_and_preview_at_normal_and_narrow_widths
     let running_id = ThreadId::from_u128(/*value*/ 2);
     let closed_id = ThreadId::from_u128(/*value*/ 4);
     let error_id = ThreadId::from_u128(/*value*/ 5);
-    app.primary_thread_id = Some(ThreadId::from_u128(/*value*/ 3));
+    app.bind_task_root(ThreadId::from_u128(/*value*/ 3));
     app.bind_thread_view(Some(idle_id));
     app.upsert_agent_picker_thread(
         idle_id,
@@ -338,14 +292,14 @@ async fn picker_rows_show_status_context_and_preview_at_normal_and_narrow_widths
         Some("worker".to_string()),
         /*is_closed*/ false,
     );
-    app.threads.agent_navigation.set_context_usage(
+    app.agents_mut().set_context_usage(
         idle_id,
         Some(AgentPickerContextUsage {
             last_tokens: 4_800,
             model_context_window: Some(/*value*/ 32_000),
         }),
     );
-    app.threads.agent_navigation.set_response_preview(
+    app.agents_mut().set_response_preview(
         idle_id,
         Some("Finished the dependency review and recorded the recommendation.".to_string()),
     );
@@ -355,8 +309,8 @@ async fn picker_rows_show_status_context_and_preview_at_normal_and_narrow_widths
         Some("worker".to_string()),
         /*is_closed*/ false,
     );
-    app.threads.agent_navigation.mark_running(running_id);
-    app.threads.agent_navigation.set_agent_path(
+    app.agents_mut().mark_running(running_id);
+    app.agents_mut().set_agent_path(
         running_id,
         Some("/agents/review/long-running-test-agent".to_string()),
     );
@@ -372,9 +326,7 @@ async fn picker_rows_show_status_context_and_preview_at_normal_and_narrow_widths
         Some("worker".to_string()),
         /*is_closed*/ false,
     );
-    app.threads
-        .agent_navigation
-        .set_error(error_id, /*is_error*/ true);
+    app.agents_mut().set_error(error_id, /*is_error*/ true);
     app.upsert_agent_picker_thread(
         ThreadId::from_u128(/*value*/ 3),
         /*agent_nickname*/ None,
@@ -438,7 +390,7 @@ async fn archives_reconcile_visibility_without_forgetting_closed_history() -> Re
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     let root = ThreadId::new();
     let child = ThreadId::new();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     for id in [root, child] {
         app.upsert_agent_picker_thread(
             id,
@@ -450,35 +402,30 @@ async fn archives_reconcile_visibility_without_forgetting_closed_history() -> Re
     app.ensure_thread_channel(child);
     app.enqueue_thread_notification(child, thread_closed_notification(child))
         .await?;
-    assert_eq!(app.threads.agent_navigation.visible_threads().len(), 2);
-    let request_id = app
-        .threads
-        .agent_navigation
-        .begin_picker_refresh(root)
-        .unwrap();
+    assert_eq!(app.agents().visible_threads().len(), 2);
+    let request_id = app.agents_mut().begin_picker_refresh(root).unwrap();
     app.apply_agent_picker_thread_refresh(
         &app_server,
         root,
         request_id,
-        app.threads.agent_navigation.status_revision_snapshot(),
+        app.agents().status_revision_snapshot(),
         Ok(AgentPickerThreadRefresh {
             threads: vec![],
             archived_threads: std::collections::HashMap::from([(child, Default::default())]),
         }),
     );
-    assert_eq!(app.threads.agent_navigation.visible_threads().len(), 1);
+    assert_eq!(app.agents().visible_threads().len(), 1);
     assert_eq!(
         app.threads.thread_event_channels[&child].attachment(),
         ThreadEventAttachment::ReplayOnly
     );
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id: child,
             agent_path: "/root/late".into(),
             is_running_hint: true,
         });
-    assert_eq!(app.threads.agent_navigation.visible_threads().len(), 1);
+    assert_eq!(app.agents().visible_threads().len(), 1);
     app.handle_agent_picker_visibility_notification(
         &app_server,
         &ServerNotification::ThreadUnarchived(
@@ -487,12 +434,8 @@ async fn archives_reconcile_visibility_without_forgetting_closed_history() -> Re
             },
         ),
     );
-    assert_eq!(app.threads.agent_navigation.visible_threads().len(), 2);
-    let request_id = app
-        .threads
-        .agent_navigation
-        .begin_picker_refresh(root)
-        .unwrap();
+    assert_eq!(app.agents().visible_threads().len(), 2);
+    let request_id = app.agents_mut().begin_picker_refresh(root).unwrap();
     app.handle_agent_picker_visibility_notification(
         &app_server,
         &ServerNotification::ThreadArchived(
@@ -507,16 +450,15 @@ async fn archives_reconcile_visibility_without_forgetting_closed_history() -> Re
         &app_server,
         root,
         request_id,
-        app.threads.agent_navigation.status_revision_snapshot(),
+        app.agents().status_revision_snapshot(),
         Ok(AgentPickerThreadRefresh {
             threads: vec![],
             archived_threads: std::collections::HashMap::from([(child, Default::default())]),
         }),
     );
-    assert_eq!(app.threads.agent_navigation.visible_threads().len(), 2);
+    assert_eq!(app.agents().visible_threads().len(), 2);
     assert_eq!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .adjacent_thread_id(Some(root), AgentNavigationDirection::Next),
         Some(child)
     );
@@ -534,7 +476,7 @@ async fn picker_main_shortcut_and_close_keys_respect_search_mode() -> Result<()>
         let (mut app, mut rx, _) = make_test_app_with_channels().await;
         let root = ThreadId::from_u128(/*value*/ 3);
         let child = ThreadId::from_u128(/*value*/ 1);
-        app.primary_thread_id = Some(root);
+        app.bind_task_root(root);
         app.bind_thread_view(Some(child));
         // Main must be row one even when first discovered after a child.
         for id in [child, root] {
@@ -667,11 +609,7 @@ async fn hidden_terminal_snapshot_without_counters_updates_picker_without_reques
     completed.context_usage = Some(snapshot.clone());
     app.enqueue_thread_notification(child_id, notification)
         .await?;
-    let details = app
-        .threads
-        .agent_navigation
-        .picker_details(&child_id)
-        .unwrap();
+    let details = app.agents().picker_details(&child_id).unwrap();
     assert_eq!(details.context_snapshot.as_ref(), Some(&snapshot));
     assert_eq!(details.context_usage, None);
     assert!(app_event_rx.try_recv().is_err());
@@ -723,7 +661,7 @@ async fn idle_picker_rows_show_pending_jobs_once_listed() -> Result<()> {
     let delivered = ThreadId::from_u128(/*value*/ 12);
     let unlisted = ThreadId::from_u128(/*value*/ 13);
     let running = ThreadId::from_u128(/*value*/ 14);
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.bind_thread_view(Some(delivered));
     for (id, name) in [
         (root, None),
@@ -745,23 +683,19 @@ async fn idle_picker_rows_show_pending_jobs_once_listed() -> Result<()> {
         finished,
         wakes_owner: true,
     };
-    app.threads
-        .agent_navigation
-        .set_pending_jobs(root, Some(Vec::new()));
-    app.threads.agent_navigation.set_pending_jobs(
+    app.agents_mut().set_pending_jobs(root, Some(Vec::new()));
+    app.agents_mut().set_pending_jobs(
         waiting,
         Some(vec![
             job("agent-job -- cargo build", /*finished*/ false),
             job("wait-for-build -- just test", /*finished*/ false),
         ]),
     );
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .set_pending_jobs(delivered, Some(vec![job("sleep 5", /*finished*/ true)]));
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .set_pending_jobs(running, Some(vec![job("npm run dev", /*finished*/ false)]));
-    app.threads.agent_navigation.mark_running(running);
+    app.agents_mut().mark_running(running);
 
     let params = app.agent_picker_selection_view_params(/*selected*/ None);
     app.chat_widget.show_selection_view(params);
@@ -770,22 +704,18 @@ async fn idle_picker_rows_show_pending_jobs_once_listed() -> Result<()> {
         render_bottom_popup(&app.chat_widget, /*width*/ 96)
     );
 
-    let request = app
-        .threads
-        .agent_navigation
-        .begin_pending_jobs_request(delivered);
+    let request = app.agents_mut().begin_pending_jobs_request(delivered);
     // A new turn invalidates requests that could still list already consumed results.
     app.cache_agent_picker_notification(delivered, &turn_started_notification(delivered, "turn-2"));
     assert_eq!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .picker_details(&delivered)
             .and_then(|details| details.pending_jobs.clone()),
         None
     );
 
     // A list that was in flight when the turn started must not restore the consumed jobs.
-    app.threads.agent_navigation.mark_running(delivered);
+    app.agents_mut().mark_running(delivered);
     app.apply_agent_picker_pending_jobs(
         root,
         vec![(
@@ -795,8 +725,7 @@ async fn idle_picker_rows_show_pending_jobs_once_listed() -> Result<()> {
         )],
     );
     assert_eq!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .picker_details(&delivered)
             .and_then(|details| details.pending_jobs.clone()),
         None
@@ -832,7 +761,7 @@ async fn picker_height_stays_fixed_while_selection_moves_through_many_agents() -
     const HEIGHT: u16 = 32;
     let mut app = make_test_app().await;
     let root = ThreadId::from_u128(/*value*/ 100);
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.bind_thread_view(Some(root));
     app.upsert_agent_picker_thread(
         root,
@@ -861,7 +790,7 @@ async fn picker_height_stays_fixed_while_selection_moves_through_many_agents() -
             n if n % 7 == 0 => (n / 7 % 3 + 1) as usize,
             _ => continue,
         };
-        app.threads.agent_navigation.set_pending_jobs(
+        app.agents_mut().set_pending_jobs(
             id,
             Some(
                 (0..count)
@@ -975,7 +904,7 @@ async fn picker_lifecycle_follows_spawn_edges_not_load_state() -> Result<()> {
     let unloaded_open = ThreadId::new();
     let closed = ThreadId::new();
     let legacy = ThreadId::new();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.upsert_agent_picker_thread(
         root, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
@@ -987,16 +916,12 @@ async fn picker_lifecycle_follows_spawn_edges_not_load_state() -> Result<()> {
         /*is_closed*/ true,
     );
 
-    let request_id = app
-        .threads
-        .agent_navigation
-        .begin_picker_refresh(root)
-        .unwrap();
+    let request_id = app.agents_mut().begin_picker_refresh(root).unwrap();
     app.apply_agent_picker_thread_refresh(
         &app_server,
         root,
         request_id,
-        app.threads.agent_navigation.status_revision_snapshot(),
+        app.agents().status_revision_snapshot(),
         Ok(crate::app_event::AgentPickerThreadRefresh {
             threads: vec![
                 listed_subagent(
@@ -1020,13 +945,7 @@ async fn picker_lifecycle_follows_spawn_edges_not_load_state() -> Result<()> {
         }),
     );
 
-    let is_closed = |thread_id| {
-        app.threads
-            .agent_navigation
-            .get(&thread_id)
-            .unwrap()
-            .is_closed
-    };
+    let is_closed = |thread_id| app.agents().get(&thread_id).unwrap().is_closed;
     assert_eq!(
         (
             is_closed(unloaded_open),
@@ -1036,21 +955,14 @@ async fn picker_lifecycle_follows_spawn_edges_not_load_state() -> Result<()> {
         (false, true, true)
     );
     assert_eq!(
-        app.threads
-            .agent_navigation
-            .subagent_counts(Some(root))
-            .total,
+        app.agents().subagent_counts(Some(root)).total,
         1,
         "the unloaded open child still counts as open"
     );
 
     // A local close after the request began outranks a stale "open".
-    let request_id = app
-        .threads
-        .agent_navigation
-        .begin_picker_refresh(root)
-        .unwrap();
-    let revisions = app.threads.agent_navigation.status_revision_snapshot();
+    let request_id = app.agents_mut().begin_picker_refresh(root).unwrap();
+    let revisions = app.agents().status_revision_snapshot();
     app.mark_agent_picker_thread_closed(unloaded_open);
     app.apply_agent_picker_thread_refresh(
         &app_server,
@@ -1066,13 +978,7 @@ async fn picker_lifecycle_follows_spawn_edges_not_load_state() -> Result<()> {
             archived_threads: std::collections::HashMap::new(),
         }),
     );
-    assert!(
-        app.threads
-            .agent_navigation
-            .get(&unloaded_open)
-            .unwrap()
-            .is_closed
-    );
+    assert!(app.agents().get(&unloaded_open).unwrap().is_closed);
     app_server.shutdown().await?;
     Ok(())
 }
@@ -1082,22 +988,21 @@ async fn unloading_a_session_subagent_leaves_it_open_until_the_backend_says_clos
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let root = ThreadId::new();
     let child = ThreadId::new();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.upsert_agent_picker_thread(
         child,
         /*agent_nickname*/ None,
         Some("worker".to_string()),
         /*is_closed*/ false,
     );
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .set_agent_path(child, Some("/root/worker".to_string()));
     app.ensure_thread_channel(child);
 
     app.enqueue_thread_notification(child, thread_closed_notification(child))
         .await?;
 
-    assert!(!app.threads.agent_navigation.get(&child).unwrap().is_closed);
+    assert!(!app.agents().get(&child).unwrap().is_closed);
     let mut refresh_requested = false;
     while let Ok(event) = app_event_rx.try_recv() {
         refresh_requested |= matches!(event, AppEvent::RefreshAgentPickerThreads);
@@ -1107,19 +1012,15 @@ async fn unloading_a_session_subagent_leaves_it_open_until_the_backend_says_clos
     // Without lifecycle from the backend, the unload counts as a close, as before.
     let app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
-    let request_id = app
-        .threads
-        .agent_navigation
-        .begin_picker_refresh(root)
-        .unwrap();
+    let request_id = app.agents_mut().begin_picker_refresh(root).unwrap();
     app.apply_agent_picker_thread_refresh(
         &app_server,
         root,
         request_id,
-        app.threads.agent_navigation.status_revision_snapshot(),
+        app.agents().status_revision_snapshot(),
         Err("thread/list failed".to_string()),
     );
-    assert!(app.threads.agent_navigation.get(&child).unwrap().is_closed);
+    assert!(app.agents().get(&child).unwrap().is_closed);
     app_server.shutdown().await?;
     Ok(())
 }

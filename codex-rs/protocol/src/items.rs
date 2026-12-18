@@ -285,6 +285,11 @@ pub struct CommandExecutionItem {
     #[schemars(skip)]
     #[ts(skip)]
     pub sandbox_type: Option<crate::sandbox::SandboxType>,
+    /// Provisioned environment at launch. Used only for live command analytics.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub executor_environment_id: Option<String>,
     #[serde(skip)]
     #[schemars(skip)]
     #[ts(skip)]
@@ -493,6 +498,8 @@ pub struct McpToolCallItem {
     #[ts(optional)]
     pub environment_id: Option<String>,
     pub tool: String,
+    /// When restoring model context, this may be null or contain only the
+    /// requested `link_id` used to check the widget account.
     pub arguments: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

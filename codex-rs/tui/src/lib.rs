@@ -145,6 +145,7 @@ mod image_decode;
 mod markdown_copy;
 mod permission_discovery;
 mod pets;
+mod reactive;
 mod realtime_call;
 mod security_setup;
 mod worktree_browser;
@@ -223,6 +224,7 @@ mod session_start;
 mod session_state;
 mod shortcut_help;
 mod sidebar_chooser;
+mod sidebar_file;
 mod sidebar_image;
 mod sidebar_tab_strip;
 mod skills_helpers;
@@ -243,6 +245,7 @@ mod streaming;
 mod style;
 mod subscription;
 mod system_motion;
+mod system_sleep;
 mod task_mentions;
 mod temporary_structured_request;
 mod terminal_capabilities;
@@ -431,6 +434,21 @@ impl AppServerTarget {
         auth_config
     }
 
+    async fn connect_session(&self, config: &Config) -> color_eyre::Result<AppServerClient> {
+        let mut client = app_server_connection::connect(self).await?;
+        if matches!(self, Self::LocalDaemon { .. })
+            && config.features.enabled(Feature::PreferSearchMcp)
+            && let AppServerClient::Remote(daemon) = &mut client
+            && update_versions::daemon_supports_search_mcp(
+                env!("CARGO_PKG_VERSION"),
+                daemon.server_version(),
+            )
+        {
+            daemon.prefer_search_mcp();
+        }
+        Ok(client)
+    }
+
     fn thread_params_mode(&self) -> ThreadParamsMode {
         match self {
             Self::Embedded | Self::LocalDaemon { .. } => ThreadParamsMode::Embedded,
@@ -545,7 +563,7 @@ async fn start_app_server(
     let connection = if matches!(target, AppServerTarget::Embedded) {
         None
     } else {
-        Some(app_server_connection::connect(target).await)
+        Some(target.connect_session(&config).await)
     };
     if let Some(connection) = connection {
         match connection {
@@ -1176,6 +1194,7 @@ fn restore_terminal_before_fatal_exit() {
     if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
         let _ = tui::restore_after_exit();
     }
+    startup_recovery::print_migration_hint();
     startup_recovery::print_unsent_draft();
 }
 
@@ -1200,18 +1219,38 @@ pub async fn run_main(
     loader_overrides: LoaderOverrides,
     explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
 ) -> std::io::Result<AppExitInfo> {
+    #[cfg(not(target_os = "linux"))]
     system_motion::initialize().await;
     startup_recovery::scope(async move {
+        // The Linux portal can stall. Overlap its bounded lookup with validation and
+        // bootstrap loading, but join it before deriving any animation settings.
+        #[cfg(target_os = "linux")]
+        let mut motion = tokio::task::JoinSet::new();
+        #[cfg(target_os = "linux")]
+        motion.spawn(system_motion::initialize());
+        let motion_ready = async {
+            #[cfg(target_os = "linux")]
+            motion
+                .join_next()
+                .await
+                .transpose()
+                .map_err(std::io::Error::other)?;
+            Ok(system_motion::mode())
+        };
         // Startup retains a large future for the whole session. Keep it off callers' stacks,
         // which also need room to construct a replacement chat widget on `/new`.
-        match boxed_future!(startup_orchestration::run_main_inner(
+        let result = boxed_future!(startup_orchestration::run_main_inner(
             cli,
             arg0_paths,
             loader_overrides,
             explicit_remote_endpoint,
+            motion_ready,
         ))
-        .await
-        {
+        .await;
+        // An early return must cancel and drain the lookup without waiting for the portal.
+        #[cfg(target_os = "linux")]
+        motion.shutdown().await;
+        let result = match result {
             Err(err) if startup_draft::StartupCancelled::matches(&err) => {
                 Ok(AppExitInfo::default())
             }
@@ -1224,7 +1263,10 @@ pub async fn run_main(
                 Ok(info)
             }
             result => result,
-        }
+        };
+        // A canceled picker or a switch to Agents can skip chat entirely.
+        startup_recovery::print_migration_hint();
+        result
     })
     .await
 }
@@ -1244,6 +1286,7 @@ async fn run_ratatui_app(
     overrides: ConfigOverrides,
     cli_kv_overrides: Vec<(String, toml::Value)>,
     mut cloud_config_bundle: CloudConfigBundleLoader,
+    policy_base_url: Option<String>,
     feedback: codex_feedback::CodexFeedback,
     log_db: Option<log_db::LogDbLayer>,
     mut state_db: Option<StateDbHandle>,
@@ -1568,7 +1611,10 @@ async fn run_ratatui_app(
                 // policy due to login status detection edge cases.
                 if show_login_screen && !uses_remote_workspace && !workload_identity_selected {
                     cloud_config_bundle = managed_config_bundle_loader_for_storage(
-                        embedded_network_policy.bind_bootstrap_auth(initial_config.auth_config()),
+                        embedded_network_policy.bind_bootstrap_auth(AuthConfig {
+                            chatgpt_base_url: policy_base_url,
+                            ..initial_config.auth_config()
+                        }),
                         initial_config.config_layer_stack.requirements_toml(),
                         /*enable_codex_api_key_env*/ false,
                         // The server may have started requiring OAuth during onboarding.
@@ -2217,14 +2263,26 @@ async fn run_ratatui_app(
     #[cfg(not(target_os = "windows"))]
     let should_prompt_windows_sandbox_nux_at_startup = false;
 
+    if matches!(
+        session_selection,
+        resume_picker::SessionSelection::StartFresh
+    ) && (cli.resume_last || cli.resume_picker || cli.resume_session_id.is_some())
+        && cli.initial_approval_preset.is_none()
+        && let Some(warning) = add_dir_warning_message(
+            &cli.add_dir,
+            &config.permissions.effective_permission_profile(),
+            config.cwd.as_path(),
+        )
+    {
+        color_eyre::eyre::bail!("Error adding directories: {warning}");
+    }
     let initial_permission_config = if let Some(preset) = &cli.initial_approval_preset {
-        let resuming = cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some();
-        if resuming
-            && !matches!(
-                session_selection,
-                resume_picker::SessionSelection::Resume(_)
-            )
-        {
+        let resuming = matches!(
+            session_selection,
+            resume_picker::SessionSelection::Resume(_)
+        );
+        // Only a failed --last lookup should reject StartFresh. Esc requests it explicitly.
+        if cli.resume_last && !resuming {
             color_eyre::eyre::bail!("No conversation selected to resume with --approve-for-me.");
         }
         if resuming && app_server.thread_params_mode() != ThreadParamsMode::Embedded {
@@ -2407,7 +2465,7 @@ async fn run_ratatui_app(
     };
 
     let mut initial_backends = app::backend_sessions::InitialBackendSessions::singleton(app_server);
-    if cfg!(any(target_os = "macos", target_os = "linux"))
+    if cfg!(any(target_os = "macos", target_os = "linux", windows))
         && config.features.enabled(Feature::TuiMultiBackend)
         && cloud_preview_available
         && !workload_identity_selected
@@ -2420,31 +2478,33 @@ async fn run_ratatui_app(
         // A daemon-backed resume can rebuild Config without the local transport handle.
         let mut cloud_config = config.clone();
         embedded_network_policy.bind_config(&mut cloud_config);
-        let connection = cloud_backend::connect_cli(
-            &cloud_config,
-            loader_overrides.clone(),
-            strict_config,
-            codex_cloud_config::managed_config_bundle_loader_for_auth,
-        );
-        match Box::pin(connection).await {
-            Ok(client) => initial_backends.register(
-                AppServerSession::new(
-                    backend_id::BackendId::new(),
-                    client,
-                    ThreadParamsMode::Cloud,
-                ),
-                AppServerTarget::Cloud,
-                cloud_config,
-                local_settings.clone(),
-            ),
-            Err(error) => tui.insert_history_lines(vec![ratatui::text::Line::from(format!(
-                "Could not add the Cloud connection. {error}"
-            ))]),
-        }
+        let loader_overrides = loader_overrides.clone();
+        // Local startup never waits for optional discovery. The event loop owns the lookup
+        // until the existing managed-policy deadline, or drops it when this session exits.
+        initial_backends.cloud_discovery = Some(boxed_future!(async move {
+            let client = cloud_backend::connect_cli(
+                &cloud_config,
+                loader_overrides,
+                strict_config,
+                codex_cloud_config::managed_config_bundle_loader_for_auth,
+            )
+            .await
+            .ok()?;
+            // The user may have switched accounts while policy was loading.
+            if let codex_app_server_client::AppServerRequestHandle::Cloud(handle) =
+                client.request_handle()
+                && handle.preview_login_is_current().await
+            {
+                return Some(Box::new((client, cloud_config)));
+            }
+            let _ = client.shutdown().await;
+            None
+        }));
     }
 
     // Keep the large event-loop future out of the enclosing startup futures so session
     // transitions have enough stack headroom to rebuild configuration and the chat widget.
+    let mut daemon_update_task = None;
     let app_result = boxed_future!(App::run(
         &mut tui,
         initial_backends,
@@ -2472,6 +2532,7 @@ async fn run_ratatui_app(
         startup_hooks_browser,
         daemon_startup_warning,
         managed_daemon,
+        &mut daemon_update_task,
         startup_draft,
         managed_worktree,
         daemon_cli_executable,
@@ -2479,6 +2540,10 @@ async fn run_ratatui_app(
     .await;
 
     terminal_restore_guard.restore_silently();
+    // Finish any in-flight updater launch with terminal input already restored.
+    if let Some(task) = daemon_update_task {
+        let _ = task.await;
+    }
     codex_statsig::StatsigRuntime::finish(statsig).await;
     // Mark the end of the recorded session.
     session_log::log_session_end();
@@ -2534,7 +2599,7 @@ impl Drop for TerminalRestoreGuard {
 /// - Otherwise, respect the `tui.alternate_screen` config setting:
 ///   - `always`: Use alternate screen
 ///   - `never`: Inline mode only, preserves scrollback
-///   - `auto` (default): Use native scrollback for Terminal.app over SSH, otherwise alternate screen
+///   - `auto` (default): Use native scrollback when the SSH terminal probe requests it
 fn determine_alt_screen_mode(
     no_alt_screen: bool,
     tui_alternate_screen: AltScreenMode,
@@ -2638,7 +2703,7 @@ async fn load_config_with_worktree_source_policy(
 ) -> std::io::Result<Config> {
     let config = ConfigBuilder::default()
         .cli_overrides(cli_kv_overrides.clone())
-        .harness_overrides(overrides.clone())
+        .harness_overrides(overrides)
         .loader_overrides(loader_overrides.clone())
         .strict_config(strict_config)
         .cloud_config_bundle(cloud_config_bundle.clone())
@@ -2650,7 +2715,7 @@ async fn load_config_with_worktree_source_policy(
         worktree
             .check_source_policy(
                 &cli_kv_overrides,
-                &overrides,
+                &config.codex_home,
                 &loader_overrides,
                 &cloud_config_bundle,
                 strict_config,

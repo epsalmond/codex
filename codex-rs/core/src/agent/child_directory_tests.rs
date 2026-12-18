@@ -697,6 +697,7 @@ default_tools_approval_mode = "approve"
                 child.cwd.to_path_buf(),
                 &refreshed.config_layer_stack,
                 AbsolutePathBuf::from_absolute_path(&fixture.codex_home).expect("codex home"),
+                crate::config::ProjectLayers::Refreshed,
             )
         };
         let incoming = Box::pin(rebuild())
