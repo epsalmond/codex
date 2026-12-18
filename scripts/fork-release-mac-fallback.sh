@@ -47,6 +47,9 @@ while (($# > 0)); do
   esac
 done
 [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || { usage >&2; die "--run-id is required"; }
+[[ -z "$release_sha" || "$release_sha" =~ ^[0-9a-f]{40}$ ]] ||
+  die "--release-sha must be a full lowercase commit SHA"
+[[ "$host" != -* ]] || die "--host must be an ssh host name, not an option"
 for tool in gh git jq python3 ssh tar sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done

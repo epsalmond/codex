@@ -290,5 +290,6 @@ The dispatch skips validate and build, and publishes as usual after:
 The workflow does not sign or notarize macOS binaries on either path. The
 release notes record the provenance, and the staging draft is deleted after
 publishing. What the checks cannot prove is that the Mac's compiler produced
-the binary from that commit; the receipt reports it, as the hosted runner's
-log does for the normal path.
+the binary from that commit: the receipt is written by the maintainer's Mac,
+not by GitHub-hosted infrastructure, so anyone who can create a draft release
+and dispatch the workflow (repository write access) vouches for that build.

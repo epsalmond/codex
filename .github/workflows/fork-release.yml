@@ -722,7 +722,7 @@ jobs:
               echo '### Build provenance'
               echo
               echo "The Linux archives and symbols come from [GitHub Actions build $BUILD_REVISION](https://github.com/$FORK_REPO/actions/runs/$RECOVER_MAC_RUN_ID/attempts/$RECOVER_MAC_RUN_ATTEMPT)."
-              echo "Its macOS ARM64 job did not get a hosted runner. The macOS archive and symbols were built on a maintainer Mac from the same source commit with the same build helper and build identity $BUILD_REVISION, and verified by this workflow before publishing."
+              echo "Its macOS ARM64 job did not get a hosted runner. The macOS archive and symbols were built on a maintainer Mac from the same source commit with the same build helper and build identity $BUILD_REVISION, outside GitHub Actions. This workflow checked the macOS files against the build receipt (hashes, dSYM UUIDs, embedded tag and commit), but the receipt is reported by the maintainer's Mac, not by GitHub."
             } >> release-body.md
           fi
 
