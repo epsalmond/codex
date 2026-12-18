@@ -239,7 +239,13 @@ fi
 
 target=$(rustc -vV | awk '$1 == "host:" { print $2 }')
 case "$target" in
-  *-apple-darwin) split_debuginfo=packed ;;
+  *-apple-darwin)
+    split_debuginfo=packed
+    # macOS tar stores extended attributes (such as com.apple.provenance) as
+    # AppleDouble ._* entries. Hosted runners' files have none, so keep the
+    # package and symbols archives free of them too.
+    export COPYFILE_DISABLE=1
+    ;;
   *-unknown-linux-gnu) split_debuginfo=off ;;
   *) die "unsupported host target $target (fork releases cover Linux glibc and macOS)" ;;
 esac
@@ -436,6 +442,25 @@ helper=$own_helper
 mkdir -p "$out/python-shim"
 ln -sfn "$python" "$out/python-shim/python3"
 PATH="$out/python-shim:$PATH"
+# The release steps' tar calls would also record those attributes as pax
+# headers; leave them out so the archives match a hosted runner's.
+if [[ "$target" == *-apple-darwin ]]; then
+  mkdir -p "$out/tar-shim"
+  # bsdtar accepts --no-xattrs only when creating an archive.
+  cat > "$out/tar-shim/tar" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --create) exec /usr/bin/tar --no-xattrs "$@" ;;
+    --*) ;;
+    -*c*) exec /usr/bin/tar --no-xattrs "$@" ;;
+  esac
+done
+exec /usr/bin/tar "$@"
+SHIM
+  chmod 755 "$out/tar-shim/tar"
+  PATH="$out/tar-shim:$PATH"
+fi
 
 # rusty_v8: run the setup-rusty-v8 action's own script so the download and
 # checksum checks stay identical to the workflow.
@@ -569,7 +594,7 @@ Path(receipt).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
   rm -rf "$smoke_dir"
   cd "$repo"
-  rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim"
+  rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim" "$out/tar-shim"
   if $keep_worktree; then
     say "kept worktree $wt"
   else
@@ -610,7 +635,7 @@ fi
 
 # ---- clean up ----------------------------------------------------------------
 cd "$repo"
-rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim" "$out/bwrap"
+rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim" "$out/tar-shim" "$out/bwrap"
 if $keep_worktree; then
   say "kept worktree $wt"
 else

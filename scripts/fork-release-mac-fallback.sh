@@ -130,7 +130,7 @@ say "build finished in $(( ($(date +%s) - started) / 60 )) minutes"
 target=aarch64-apple-darwin
 files=("codex-$target.tar.gz" "codex-symbols-$target.tar.gz" "fork-release-receipt-$target.json")
 # shellcheck disable=SC2029 # The out path is meant to expand on the Mac.
-ssh "$host" "cd \"\${XDG_CACHE_HOME:-\$HOME/.cache}/codex-shake-local/${release_sha:0:12}/out\" && tar -cf - ${files[*]}" |
+ssh "$host" "cd \"\${XDG_CACHE_HOME:-\$HOME/.cache}/codex-shake-local/${release_sha:0:12}/out\" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - ${files[*]}" |
   tar -C "$dist/dist" -xf -
 receipt_sha256=$(sha256sum "$dist/dist/fork-release-receipt-$target.json" | cut -d' ' -f1)
 
