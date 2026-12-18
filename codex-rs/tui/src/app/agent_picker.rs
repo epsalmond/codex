@@ -269,6 +269,7 @@ impl App {
                                             limit: Some(/*value*/ 20),
                                             sort_direction: Some(SortDirection::Desc),
                                             items_view: Some(TurnItemsView::Full),
+                                            defer_images: false,
                                         },
                                     },
                                 )

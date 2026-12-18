@@ -2531,7 +2531,7 @@ impl TextArea {
         }
         let lines = self.wrapped_lines(area.width);
         let (row, column) =
-            wrapping::cursor_position(&self.text, &lines, area.width, self.cursor_pos)?;
+            wrapping::cursor_position(self, &lines, area.width)?;
         let screen_row = row.checked_sub(self.effective_scroll(area, &lines, state))?;
         if screen_row >= usize::from(area.height) {
             return None;
@@ -2539,16 +2539,16 @@ impl TextArea {
         let line = &lines[row];
         let visible = wrapping::visible_prefix(&self.text[line.start..line.end - 1], area.width);
         let before = visible.get(..self.cursor_pos.checked_sub(line.start)?)?;
-        if display_width(text_for_display(before).as_ref()) != column {
+        if self.ambiguous_width.measure(text_for_display(before).as_ref()) != column {
             // Do not draw at a caret clamped onto an occupied cell.
             return None;
         }
-        let text_width = display_width(text_for_display(visible).as_ref());
+        let text_width = self.ambiguous_width.measure(text_for_display(visible).as_ref());
         let spare = usize::from(area.width).checked_sub(text_width)?;
         let mut ghost_width = 0;
         let mut ghost_end = 0;
         for (start, grapheme) in suffix.grapheme_indices(/*is_extended*/ true) {
-            let width = display_width(grapheme);
+            let width = self.ambiguous_width.measure(grapheme);
             if width == 0 || ghost_width + width > spare {
                 break;
             }
