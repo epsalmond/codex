@@ -141,7 +141,7 @@ fn word_completion_clips_at_graphemes_on_a_wrapped_row() {
 }
 
 #[test]
-fn word_completion_during_a_task_accepts_right_and_keeps_tab_for_queueing() {
+fn word_completion_during_a_task_accepts_tab_and_right_then_queues_with_tab() {
     let mut composer = composer_with_vocabulary();
     composer.set_task_running(/*running*/ true);
     set_draft(&mut composer, "Check qzor", "Check qzor".len());
@@ -159,7 +159,124 @@ fn word_completion_during_a_task_accepts_right_and_keeps_tab_for_queueing() {
     assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
     assert!(matches!(
         key(&mut composer, KeyCode::Tab),
-        InputResult::Queued { text, .. } if text == "Check qzor"
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind ");
+    assert_eq!(composer.current_cursor(), "Check qzornwind ".len());
+
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::Queued { text, .. } if text == "Check qzornwind"
+    ));
+}
+
+#[test]
+fn word_completion_keeps_visible_preview_across_task_state_transitions() {
+    let mut composer = composer_with_vocabulary();
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    composer.set_task_running(/*running*/ true);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind ");
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    composer.set_task_running(/*running*/ false);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind ");
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    composer.set_task_running(/*running*/ true);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Right),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzornwind");
+}
+
+#[tokio::test(start_paused = true)]
+async fn word_completion_enabled_idle_tab_never_submits_and_preserves_typing() {
+    let mut composer = composer_with_vocabulary();
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "");
+
+    type_settled(&mut composer, "Zephryx").await;
+    let (buffer, (x, y)) = render(&composer, /*width*/ 50);
+    assert!(!buffer[(x, y)].modifier.contains(Modifier::DIM));
+
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Zephryx");
+
+    type_settled(&mut composer, " ").await;
+    assert_eq!(
+        composer.word_completion.predictor.predict("Ask Zeph"),
+        Some("ryx".into())
+    );
+    assert!(matches!(
+        key(&mut composer, KeyCode::Enter),
+        InputResult::Submitted { text, .. } if text == "Zephryx"
+    ));
+}
+
+#[test]
+fn word_completion_respects_custom_queue_and_submit_keybindings() {
+    let mut composer = composer_with_vocabulary();
+    let mut keymap = RuntimeKeymap::defaults();
+    keymap.composer.queue = vec![key_hint::ctrl(KeyCode::Char('q'))];
+    composer.set_keymap_bindings(&keymap);
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::None
+    ));
+    assert_eq!(composer.current_text(), "Check qzor");
+    assert!(matches!(
+        composer
+            .handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .0,
+        InputResult::Submitted { text, .. } if text == "Check qzor"
+    ));
+
+    let mut composer = composer_with_vocabulary();
+    let mut keymap = RuntimeKeymap::defaults();
+    keymap.composer.submit = vec![key_hint::plain(KeyCode::Tab)];
+    keymap.composer.queue = vec![key_hint::ctrl(KeyCode::Char('q'))];
+    composer.set_keymap_bindings(&keymap);
+
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::Submitted { text, .. } if text == "Check qzor"
+    ));
+
+    composer.set_task_running(/*running*/ true);
+    set_draft(&mut composer, "Check qzor", "Check qzor".len());
+    render(&composer, /*width*/ 50);
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::Submitted { text, .. } if text == "Check qzor"
+    ));
+
+    set_draft(&mut composer, "hello", "hello".len());
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::Submitted { text, .. } if text == "hello"
     ));
 }
 

@@ -116,9 +116,10 @@
 //! command dispatch dismisses completion immediately when it clears the draft.
 //! While editing prose, a local word completer can paint a dim suffix at the caret. The
 //! preview shares the real draft's wrapping and cursor and leaves submission text untouched.
-//! Plain Right accepts the visible suffix as one draft edit. While idle, Tab can also accept it
-//! and adds a space at the end of the draft. During a task, Tab queues the draft. Popups and
-//! paste detection keep their key handling.
+//! Plain Right or Tab accepts the visible suffix as one draft edit, both while idle and
+//! during a task; Tab also adds a space at the end of the draft. With no visible suggestion,
+//! Tab queues the draft during a task and, while word completion is enabled, does not submit an
+//! idle draft. Popups and paste detection keep their key handling.
 //! A word finished by typing a separator or submitting can enter the local vocabulary once its
 //! characters have been classified as ordinary typing. Pasted, restored, or completed text does
 //! not enter this vocabulary.
@@ -176,8 +177,8 @@
 //! # Submission and Prompt Expansion
 //!
 //! Multiline pastes continue blockquote prefixes.
-//! `Enter` submits immediately. `Tab` requests queuing while a task is running; if no task is
-//! running, `Tab` submits just like Enter so input is never dropped.
+//! `Enter` submits immediately. `Tab` requests queuing while a task is running; when
+//! `tui.word_completion` is disabled, idle `Tab` also submits like Enter.
 //! Submit and queue bindings act only on fresh key presses; repeated events are consumed so a held
 //! key cannot dispatch a preserved draft after another input layer closes.
 //! Vim Replace shares Insert's composer actions; only textarea editing differs.
@@ -849,6 +850,7 @@ impl ChatComposer {
                 )
                 .map(ShortcutHint::from),
                 queue_key: default_keymap.primary_hint(KeymapContext::Composer, "queue"),
+                submit_key: default_keymap.primary_hint(KeymapContext::Composer, "submit"),
                 toggle_shortcuts_key: default_keymap
                     .primary_hint(KeymapContext::Composer, "toggle_shortcuts"),
                 shortcut_guide_keys: super::shortcut_overlay::ShortcutGuideKeys::from_keymap(
@@ -1162,6 +1164,7 @@ impl ChatComposer {
                 .map(ShortcutHint::from),
             };
         self.footer.queue_key = keymap.primary_hint(KeymapContext::Composer, "queue");
+        self.footer.submit_key = keymap.primary_hint(KeymapContext::Composer, "submit");
         self.footer.toggle_shortcuts_key =
             keymap.primary_hint(KeymapContext::Composer, "toggle_shortcuts");
         self.footer.shortcut_guide_keys = super::shortcut_overlay::ShortcutGuideKeys::from_keymap(
@@ -3709,6 +3712,9 @@ impl ChatComposer {
         {
             return (InputResult::None, true);
         }
+        if self.suppresses_idle_tab_submission(key_event) {
+            return (InputResult::None, true);
+        }
         let queue = self.keymap.composer.queue.is_pressed(key_event)
             && (self.is_task_running || self.queue_submissions || !self.is_bang_shell_command());
         if queue || self.keymap.composer.submit.is_pressed(key_event) {
@@ -4585,9 +4591,6 @@ impl ChatComposer {
     }
 
     pub fn set_task_running(&mut self, running: bool) {
-        if self.is_task_running != running {
-            self.word_completion.clear_preview();
-        }
         self.is_task_running = running;
     }
 

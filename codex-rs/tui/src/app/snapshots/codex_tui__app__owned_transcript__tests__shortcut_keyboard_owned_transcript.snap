@@ -13,7 +13,7 @@ expression: normalize_snapshot_paths(buffer_text(buffer))
   │ `  1  2  3  4  5  6  7  8  9  0  -  =    Bksp       Ins  Home  PgU   │
   │                                            Transcript page up ──┘    │
   │  Tab  Q  W  E  R  T  Y  U  I  O  P  [  ]    \       Del   End  PgD   │
-  │   └── Send message                       Transcript page down ──┘    │
+  │   └── Queue message                      Transcript page down ──┘    │
   │  Caps  A  S  D  F  G  H  J  K  L  ;  '   Enter                       │
   │                                                                      │
   │  Shift  Z  X  C  V  B  N  M  ,  .  /    Shift              ↑         │
