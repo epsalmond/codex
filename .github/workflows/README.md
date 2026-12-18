@@ -59,8 +59,18 @@ closure. It must select exactly one runnable case. Missing, ignored, filtered-ou
 renamed, or extra selected cases fail the gate, including changes within either
 parameterized family. Tests run without
 retries or snapshot updates. The gate reuses the current Linux job's cache and V8
-setup; it does not build the full workspace test suite. macOS and Windows keep
-their existing checks and builds.
+setup; it does not build the full workspace test suite. Windows keeps its
+existing checks and build.
+
+The macOS (`aarch64-apple-darwin`) check is off for pull requests and main
+pushes because hosted macOS arm64 runners are short on capacity: queued jobs
+were cancelled after 15 minutes without a runner, and a job that got one took
+over an hour. `fork-release.yml` still builds and packages macOS for every
+release. Run the macOS check on demand with:
+
+```bash
+gh workflow run fork-ci.yml -R epsalmond/codex --ref <branch> -f macos=true
+```
 
 ## Pull Requests
 
