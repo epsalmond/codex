@@ -91,16 +91,15 @@ async fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
         command.env_remove(key);
     }
 
-    // Fail configuration loading before any network request.
+    // Fork policy: the upstream daemon updater stays disabled without a stored
+    // setting, so the update skips it before loading configuration.
     std::fs::remove_file(settings)?;
     std::fs::write(project.path().join("config.toml"), "[invalid")?;
     command
         .assert()
-        .failure()
-        .stderr(contains("CLI update succeeded"))
-        .stderr(contains("codex app-server daemon update"))
-        .stderr(contains("/daemon"))
-        .stderr(contains("codex app-server daemon start"));
+        .success()
+        .stdout(contains("Update ran successfully"))
+        .stderr(contains("automatic updates are disabled"));
     Ok(())
 }
 
