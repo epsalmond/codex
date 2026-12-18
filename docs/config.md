@@ -31,7 +31,8 @@ By default, it saves up to 512 recent words with their original casing in
 that same Codex home can reuse them. With `history.persistence = "none"` or in
 an ephemeral session, the personal vocabulary stays in memory for that launch.
 
-To turn word completion off, add this to `config.toml`:
+To turn word completion off, add this to `config.toml`. This also restores
+plain Tab sending an idle draft:
 
 ```toml
 [tui]

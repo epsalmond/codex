@@ -111,9 +111,9 @@
 //! While editing prose, a local word completer can paint a dim suffix at the caret. The
 //! preview shares the real draft's wrapping and cursor and leaves submission text untouched.
 //! Plain Right or Tab accepts the visible suffix as one draft edit, both while idle and
-//! during a task. Tab adds a space at the end of the draft and queues the draft during a task
-//! when no suggestion is visible; when enabled, plain Tab does not submit an idle draft. Popups
-//! and paste detection keep their key handling.
+//! during a task; Tab also adds a space at the end of the draft. With no visible suggestion,
+//! Tab queues the draft during a task and, while word completion is enabled, does not submit an
+//! idle draft. Popups and paste detection keep their key handling.
 //! A word finished by typing a separator or submitting can enter the local vocabulary once its
 //! characters have been classified as ordinary typing. Pasted, restored, or completed text does
 //! not enter this vocabulary.
