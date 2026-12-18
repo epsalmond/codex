@@ -12,6 +12,8 @@ use codex_core::AgentRuntimeOwnership;
 use codex_core::AgentTurnAdmission;
 use codex_core::InheritedSessionId;
 use codex_core::RestrictRootCapabilities;
+use codex_core::SleepFuture;
+use codex_core::SleepRequest;
 use codex_core::StartThreadOptions;
 use codex_core::ThreadConfigSnapshot;
 use codex_core::TurnInputRequest;
@@ -111,6 +113,9 @@ use super::direct_tool_metadata::tool_call_metadata;
 
 #[path = "spawn_settings_tests.rs"]
 mod spawn_settings_tests;
+
+#[path = "collab_local_media_tests.rs"]
+mod collab_local_media_tests;
 
 #[path = "guardian_subagent_notification_tests.rs"]
 mod guardian_subagent_notification_tests;
@@ -1856,11 +1861,7 @@ async fn spawned_full_history_v2_child_uses_model_precedence_without_dropping_co
                 Ok(chrono::Utc::now())
             }
 
-            fn sleep(
-                &self,
-                _thread_id: ThreadId,
-                _duration: Duration,
-            ) -> codex_core::SleepFuture<'_> {
+            fn sleep(&self, _: SleepRequest) -> SleepFuture<'_> {
                 Box::pin(async { Ok(()) })
             }
         }
@@ -3511,6 +3512,7 @@ async fn skill_instructions_in_parent_and_spawned_child(include_instructions: bo
     let mut extensions = ExtensionRegistryBuilder::new();
     codex_skills_extension::install(&mut extensions, |config: &Config| SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
+        catalog_layout: config.skill_catalog_layout,
         catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         omit_descriptions: false,
         max_context_tokens: config.skill_max_context_tokens,

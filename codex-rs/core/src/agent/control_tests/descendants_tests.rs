@@ -634,7 +634,6 @@ async fn close_idle(root: &CodexThread) -> serde_json::Value {
         .handle(ToolInvocation {
             session: Arc::clone(&root.session),
             step_context: StepContext::for_test(Arc::clone(&turn)),
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
             call_id: "close-idle".into(),

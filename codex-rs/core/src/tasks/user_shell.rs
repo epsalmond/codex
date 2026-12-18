@@ -195,6 +195,7 @@ pub(crate) async fn execute_user_shell_command(
             &TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: call_id.clone(),
                 plugin_id: None,
                 script_path: None,
@@ -262,6 +263,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,
@@ -286,6 +288,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: Some(SandboxType::None),
+                        executor_environment_id: None,
                         id: call_id.clone(),
                         plugin_id: None,
                         script_path: None,
@@ -327,6 +330,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,

@@ -27,6 +27,7 @@ codex_rust_crate(
     test_data_extra = ["//codex-rs/ext/goal:stall_warning_templates"] + glob([
         "src/**/*.rs",
         "src/**/snapshots/**",
+        "src/ui_tree/ui-extensions-versioning.json",
         "tests/fixtures/**",
     ]),
     test_shard_counts = {

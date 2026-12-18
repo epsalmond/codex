@@ -111,7 +111,7 @@ impl ToolExecutor<ToolInvocation> for TestHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             Ok(Box::new(FunctionToolOutput::from_text(
-                probe_marker(&invocation.turn.sub_id, &invocation.tracker),
+                probe_marker(&invocation.step_context.turn.sub_id, &invocation.tracker),
                 Some(true),
             )) as Box<dyn crate::tools::context::ToolOutput>)
         })
@@ -155,7 +155,7 @@ async fn detached_code_mode_callback_keeps_thread_id_on_dispatch_span() -> anyho
     ));
     let cell_id = CellId::new("audit-cell".to_string());
     super::dispatch_gate(&broker.dispatch_gates, &cell_id);
-    broker.mark_cell_ready_for_dispatch(&cell_id, /*originating_call*/ None);
+    let _starting = broker.mark_cell_ready_for_dispatch(&cell_id, /*originating_call*/ None);
     let records = DispatchRecords::default();
     let router_parents = RouterParents::default();
     let subscriber = tracing_subscriber::registry().with(DispatchCapture {
@@ -175,6 +175,7 @@ async fn detached_code_mode_callback_keeps_thread_id_on_dispatch_span() -> anyho
     let session = Arc::new(session);
     let _worker = broker.start_worker(&session);
     // Process-owned code-mode callbacks run on a fresh task without a turn span.
+    let cell_id = cell_id.clone();
     let result = tokio::spawn(async move {
         delegate
             .invoke_tool(probe_call(&cell_id), CancellationToken::new())
@@ -261,7 +262,7 @@ async fn dropped_tool_callbacks_release_the_origin_before_dispatch() {
     *queued_response = response_tx;
     broker.dispatch_tx.send(message).await.unwrap();
     super::dispatch_gate(&broker.dispatch_gates, &cell_id);
-    broker.mark_cell_ready_for_dispatch(&cell_id, /*originating_call*/ None);
+    let _starting = broker.mark_cell_ready_for_dispatch(&cell_id, /*originating_call*/ None);
     let _worker = broker.start_worker(&session);
     let response = response_rx.await;
     assert_eq!(
@@ -300,7 +301,7 @@ async fn worker_lease_outlives_turn_and_releases_on_cell_close() -> anyhow::Resu
     // The sampling step's lease, then the cell's own lease once it is admitted.
     let turn_worker = broker.start_worker(&session);
     super::dispatch_gate(&broker.dispatch_gates, &cell_id);
-    broker.mark_cell_ready_for_dispatch(&cell_id, /*originating_call*/ None);
+    let _starting = broker.mark_cell_ready_for_dispatch(&cell_id, /*originating_call*/ None);
     broker.retain_worker_for_cell(&cell_id, broker.start_worker(&session));
     drop(turn_worker);
     assert!(broker.has_live_worker(), "a live cell keeps the receiver");
@@ -324,7 +325,8 @@ async fn worker_lease_outlives_turn_and_releases_on_cell_close() -> anyhow::Resu
     );
     let later_cell = CellId::new("later-cell".to_string());
     super::dispatch_gate(&broker.dispatch_gates, &later_cell);
-    broker.mark_cell_ready_for_dispatch(&later_cell, /*originating_call*/ None);
+    let _later_starting =
+        broker.mark_cell_ready_for_dispatch(&later_cell, /*originating_call*/ None);
     let pending = tokio::time::timeout(
         Duration::from_millis(200),
         delegate.invoke_tool(probe_call(&later_cell), CancellationToken::new()),
@@ -333,4 +335,48 @@ async fn worker_lease_outlives_turn_and_releases_on_cell_close() -> anyhow::Resu
     assert!(pending.is_err(), "no receiver serves calls without a lease");
     assert_eq!(broker.dispatch_rx.len(), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn closing_before_a_buffered_yield_balances_timing_without_reopening_dispatch() {
+    use codex_extension_api::CodeModeCellTiming;
+    use codex_extension_api::ExtensionRegistryBuilder;
+    use codex_extension_api::ToolLifecycleContributor;
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<CodeModeCellTiming>>);
+    impl ToolLifecycleContributor for Events {
+        fn on_code_mode_cell_timing(&self, _: &str, _: &str, _: &str, timing: CodeModeCellTiming) {
+            self.0.lock().unwrap().push(timing);
+        }
+    }
+
+    let (mut session, _) = make_session_and_context().await;
+    let events = Arc::new(Events::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.tool_lifecycle_contributor(events.clone());
+    session.services.extensions = Arc::new(registry.build());
+    let session = Arc::new(session);
+    let broker = &session.services.code_mode_service.dispatch_broker;
+    let id = CellId::new("1".to_string());
+    super::dispatch_gate(&broker.dispatch_gates, &id);
+    let start = broker.mark_cell_ready_for_dispatch(&id, /*originating_call*/ None);
+    broker.close_cell(&id);
+    start.record_yield(&session, "exec");
+    assert!(broker.active_cell_ids().is_empty());
+    assert!(matches!(
+        events.0.lock().unwrap().as_slice(),
+        [
+            CodeModeCellTiming::ExecYielded,
+            CodeModeCellTiming::CellUnavailable
+        ]
+    ));
+
+    let next = CellId::new("g2:1".to_string());
+    super::dispatch_gate(&broker.dispatch_gates, &next);
+    let pending = broker.mark_cell_ready_for_dispatch(&next, /*originating_call*/ None);
+    broker.close_cell(&id);
+    assert_eq!(broker.active_cell_ids(), vec![next.clone()]);
+    drop(pending);
+    assert!(broker.active_cell_ids().is_empty());
 }

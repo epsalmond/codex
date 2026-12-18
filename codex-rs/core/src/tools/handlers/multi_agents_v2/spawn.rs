@@ -82,7 +82,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 completed_at_ms,
             );
 
-            result.map(|(output, _, _, _)| boxed_tool_output(output))
+            result.map(|(output, _, _, _)| agent_tool_output("spawn_agent", output))
         })
     }
 }
@@ -277,24 +277,6 @@ pub(crate) enum SpawnAgentResult {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,
     },
-}
-
-impl ToolOutput for SpawnAgentResult {
-    fn log_output(&self) -> String {
-        tool_output_json_text(self, "spawn_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), "spawn_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
-        tool_output_code_mode_result(self, "spawn_agent")
-    }
 }
 
 #[cfg(test)]

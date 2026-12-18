@@ -241,6 +241,7 @@ async fn to_extension_call<'a>(
     });
     let settings = &invocation.step_context.settings;
     let codex_turn_metadata = invocation
+        .step_context
         .turn
         .turn_metadata_state
         .current_meta_value_for_extension_request(ExecutionMetadata::from_settings(
@@ -248,7 +249,7 @@ async fn to_extension_call<'a>(
         ))
         .and_then(|metadata| to_ascii_json_string(&metadata).ok());
     ExtensionToolCall {
-        turn_id: invocation.turn.sub_id.clone(),
+        turn_id: invocation.step_context.turn.sub_id.clone(),
         call_id: invocation.call_id.to_string(),
         tool_name: invocation.tool_name.clone(),
         model: settings.model_info.slug.clone(),
@@ -259,10 +260,10 @@ async fn to_extension_call<'a>(
         conversation_history,
         turn_item_emitter: Arc::new(CoreTurnItemEmitter {
             session: Arc::downgrade(&invocation.session),
-            turn: Arc::downgrade(&invocation.turn),
+            turn: Arc::downgrade(&invocation.step_context.turn),
         }),
         attachment_store: Arc::clone(&invocation.session.services.image_store),
-        ephemeral: invocation.turn.config.ephemeral,
+        ephemeral: invocation.step_context.turn.config.ephemeral,
         environments,
         payload: invocation.payload.clone(),
     }
@@ -431,7 +432,6 @@ mod tests {
         let invocation = ToolInvocation {
             session: session.into(),
             step_context: StepContext::for_test(Arc::clone(&turn)),
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
             call_id: "call-extension".into(),
@@ -529,10 +529,10 @@ mod tests {
         model_info.node_repl_disabled = !turn.model_info().node_repl_disabled;
         let node_repl_disabled = model_info.node_repl_disabled;
         let cancellation_token = tokio_util::sync::CancellationToken::new();
+        drop(turn);
         let invocation = ToolInvocation {
             session,
             step_context,
-            turn,
             cancellation_token: cancellation_token.clone(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
             call_id: "call-extension".into(),
@@ -697,7 +697,6 @@ mod tests {
 
             let invocation = |step_context| ToolInvocation {
                 session: Arc::clone(&session),
-                turn: Arc::clone(&turn),
                 step_context,
                 environments: Default::default(),
                 cancellation_token: tokio_util::sync::CancellationToken::new(),

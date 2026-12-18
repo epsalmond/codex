@@ -21,5 +21,9 @@ Scenario: additional context is inserted before the user turn input.
 04:message/developer:
     <automation_info>run one</automation_info>
 05:function_call_output/agent.browser_info:tab one
-06:message/user:
+06:message/developer:
+    <workspace_info>project one</workspace_info>
+07:message/user:
+    <AGENTS_MD>
+08:message/user:
     inspect the active tab

@@ -74,7 +74,12 @@ async fn handle_close_agents(
 ) -> Result<CloseAgentsResult, FunctionCallError> {
     let arguments = function_arguments(invocation.payload.clone())?;
     let args: CloseAgentsArgs = parse_arguments(&arguments)?;
-    let ToolInvocation { session, turn, .. } = invocation;
+    let ToolInvocation {
+        session,
+        step_context,
+        ..
+    } = invocation;
+    let turn = step_context.turn.clone();
     if args.targets.is_empty() {
         return Err(FunctionCallError::RespondToModel(format!(
             "{CLOSE_AGENTS_TOOL_NAME} needs at least one target, or [\"{CLOSE_AGENTS_IDLE_TARGET}\"]."

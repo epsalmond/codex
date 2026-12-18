@@ -1549,7 +1549,6 @@ async fn model_wait_or_terminate(
         .handle(ToolInvocation {
             session: Arc::clone(&fixture.base.session),
             step_context: StepContext::for_test(Arc::clone(&turn)),
-            turn,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(
                 crate::turn_diff_tracker::TurnDiffTracker::new(),
