@@ -5,6 +5,12 @@ name: fork-release
 # the workflow then creates its deterministic tag after validation and all
 # archives succeed. Existing local-features-v* tag pushes remain a manual
 # recovery path.
+#
+# When the hosted macOS job cannot get a runner, scripts/fork-release-mac-fallback.sh
+# builds the macOS archive for the failed attempt on a maintainer Mac and
+# dispatches this workflow with recover_mac_run_id: the failed attempt's Linux
+# artifacts and the verified Mac archive are then published under that
+# attempt's identity, without rebuilding. See .github/workflows/README.md.
 on:
   push:
     branches:
@@ -17,22 +23,36 @@ on:
         description: Exact upstream merge commit already landed on main.
         required: true
         type: string
+      # Required for a release dispatch (fork-release-metadata.sh checks
+      # them); a macOS recovery dispatch leaves them empty.
       upstream_tag:
         description: Stable upstream rust-v tag merged into release_sha.
-        required: true
+        required: false
         type: string
       upstream_sha:
         description: Exact commit resolved by upstream_tag.
-        required: true
+        required: false
         type: string
       fork_sha:
         description: Exact main parent of the upstream merge.
-        required: true
+        required: false
         type: string
       recover_build_242_3:
         description: Publish the pinned 0.172.0 build 242.3 from verified existing artifacts without rebuilding it.
         default: false
         type: boolean
+      recover_mac_run_id:
+        description: macOS fallback. Failed fork-release run whose Linux builds succeeded and whose macOS build did not; set by scripts/fork-release-mac-fallback.sh.
+        default: ""
+        type: string
+      recover_mac_run_attempt:
+        description: macOS fallback. Attempt of recover_mac_run_id to publish (its latest).
+        default: ""
+        type: string
+      mac_receipt_sha256:
+        description: macOS fallback. SHA-256 of the staged Mac build receipt.
+        default: ""
+        type: string
 
 env:
   FORK_BRANCH: main
@@ -55,8 +75,15 @@ jobs:
     if: >-
       (github.ref_type != 'tag' || github.actor != vars.RELEASE_APP_BOT_LOGIN) &&
       (!inputs.recover_build_242_3 || (github.repository == 'epsalmond/codex' &&
+        github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) &&
+      (!inputs.recover_mac_run_id || (!inputs.recover_build_242_3 &&
+        github.repository == 'epsalmond/codex' &&
         github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      # The macOS fallback reads the failed run's jobs.
+      actions: read
     outputs:
       release_sha: ${{ steps.metadata.outputs.release_sha }}
       release_tag: ${{ steps.metadata.outputs.release_tag }}
@@ -74,7 +101,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out metadata helpers for the historical source
-        if: inputs.recover_build_242_3
+        if: inputs.recover_build_242_3 || inputs.recover_mac_run_id
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}
@@ -96,8 +123,22 @@ jobs:
           UPSTREAM_SHA: ${{ inputs.upstream_sha }}
           FORK_SHA: ${{ inputs.fork_sha }}
           RECOVER_BUILD_242_3: ${{ inputs.recover_build_242_3 }}
+          RECOVER_MAC_RUN_ID: ${{ inputs.recover_mac_run_id }}
+          RECOVER_MAC_RUN_ATTEMPT: ${{ inputs.recover_mac_run_attempt }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ -n "${RECOVER_MAC_RUN_ID:-}" ]]; then
+            # Identity of the failed attempt, which the Mac build carries.
+            test "$EVENT_NAME" = workflow_dispatch
+            test "$EVENT_REF" = refs/heads/main
+            test -z "$UPSTREAM_TAG$UPSTREAM_SHA$FORK_SHA"
+            REPO="$GITHUB_REPOSITORY" RECOVER_RUN_ID="$RECOVER_MAC_RUN_ID" \
+              RECOVER_RUN_ATTEMPT="$RECOVER_MAC_RUN_ATTEMPT" RELEASE_SHA="$EVENT_SHA" \
+              REPO_ROOT="$GITHUB_WORKSPACE" OUTPUT="$GITHUB_OUTPUT" \
+              bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh identity
+            exit 0
+          fi
           if [[ "$EVENT_NAME" == push && "$EVENT_REF" == refs/heads/main &&
                 "$EVENT_BEFORE" == 519814bd087017808daaa05f4e247275c8540031 ]] &&
             bash .github/scripts/recover-release-242-3.sh is-recovery-merge "$EVENT_SHA"; then
@@ -169,7 +210,7 @@ jobs:
 
   validate:
     name: Validate workflow and updater
-    if: ${{ !inputs.recover_build_242_3 && needs.prepare.outputs.release_sha != '' }}
+    if: ${{ !inputs.recover_build_242_3 && !inputs.recover_mac_run_id && needs.prepare.outputs.release_sha != '' }}
     needs: prepare
     permissions:
       contents: read
@@ -182,7 +223,7 @@ jobs:
 
   build:
     name: Build - ${{ matrix.target }}
-    if: ${{ !inputs.recover_build_242_3 && needs.prepare.outputs.release_sha != '' }}
+    if: ${{ !inputs.recover_build_242_3 && !inputs.recover_mac_run_id && needs.prepare.outputs.release_sha != '' }}
     needs: [prepare, validate]
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -415,7 +456,8 @@ jobs:
   recover_mac:
     name: Stage verified native Mac artifacts
     if: >-
-      inputs.recover_build_242_3 && github.repository == 'epsalmond/codex' &&
+      (inputs.recover_build_242_3 || inputs.recover_mac_run_id) &&
+      needs.prepare.result == 'success' && github.repository == 'epsalmond/codex' &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: prepare
     runs-on: ubuntu-22.04
@@ -433,6 +475,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify and download pinned Mac files from the staging draft
+        if: inputs.recover_build_242_3
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -440,14 +483,25 @@ jobs:
           BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
         run: bash .github/scripts/recover-release-242-3.sh download-mac
 
+      # The publish job re-verifies these against the release commit.
+      - name: Download the Mac fallback build from its staging draft
+        if: inputs.recover_mac_run_id
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          MAC_RECEIPT_SHA256: ${{ inputs.mac_receipt_sha256 }}
+        run: bash .github/scripts/fork-release-mac-recovery.sh download-mac
+
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         id: stage
         with:
-          name: recovery-242-3-native-mac-${{ github.run_attempt }}
-          path: |
-            dist/codex-aarch64-apple-darwin.tar.gz
-            dist/codex-symbols-aarch64-apple-darwin.tar.gz
-            dist/native-macos-receipt.json
+          name: recovery-native-mac-${{ github.run_attempt }}
+          # dist/ holds only the three files the recovery mode downloaded
+          # (each mode names its own receipt); publish verifies them again.
+          path: dist/
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -463,9 +517,9 @@ jobs:
     needs: [prepare, validate, build, recover_mac]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.release_sha != '' &&
-      ((inputs.recover_build_242_3 && needs.validate.result == 'skipped' &&
+      (((inputs.recover_build_242_3 || inputs.recover_mac_run_id) && needs.validate.result == 'skipped' &&
         needs.build.result == 'skipped' && needs.recover_mac.result == 'success') ||
-       (!inputs.recover_build_242_3 && needs.validate.result == 'success' &&
+       (!inputs.recover_build_242_3 && !inputs.recover_mac_run_id && needs.validate.result == 'success' &&
         needs.build.result == 'success' && needs.recover_mac.result == 'skipped'))
     runs-on: ubuntu-22.04
     permissions:
@@ -490,7 +544,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify prepared workflow attempt
-        if: ${{ !inputs.recover_build_242_3 }}
+        if: ${{ !inputs.recover_build_242_3 && !inputs.recover_mac_run_id }}
         shell: bash
         env:
           PREPARED_ATTEMPT: ${{ needs.prepare.outputs.build_attempt }}
@@ -502,7 +556,7 @@ jobs:
           fi
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: ${{ !inputs.recover_build_242_3 }}
+        if: ${{ !inputs.recover_build_242_3 && !inputs.recover_mac_run_id }}
         with:
           pattern: release-*
           path: dist
@@ -517,11 +571,39 @@ jobs:
           BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
         run: bash fork-release-tools/.github/scripts/recover-release-242-3.sh linux
 
+      - name: Verify failed attempt and download its Linux artifacts
+        if: inputs.recover_mac_run_id
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RECOVER_RUN_ID: ${{ inputs.recover_mac_run_id }}
+          RECOVER_RUN_ATTEMPT: ${{ inputs.recover_mac_run_attempt }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_VERSION: ${{ needs.prepare.outputs.source_version }}
+          REPO_ROOT: ${{ github.workspace }}
+        run: bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh linux
+
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: inputs.recover_build_242_3
+        if: inputs.recover_build_242_3 || inputs.recover_mac_run_id
         with:
           artifact-ids: ${{ needs.recover_mac.outputs.artifact_id }}
           path: dist
+
+      - name: Verify the Mac fallback build
+        if: inputs.recover_mac_run_id
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_VERSION: ${{ needs.prepare.outputs.source_version }}
+          BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
+          MAC_RECEIPT_SHA256: ${{ inputs.mac_receipt_sha256 }}
+          REPO_ROOT: ${{ github.workspace }}
+          # Same attempt's hosted package: the Mac archive must match its layout.
+          REFERENCE_ARCHIVE: dist/codex-x86_64-unknown-linux-gnu.tar.gz
+        run: bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh verify-mac
 
       - name: Verify staged Mac files before packaging
         if: inputs.recover_build_242_3
@@ -577,6 +659,9 @@ jobs:
           SOURCE_KIND: ${{ needs.prepare.outputs.source_kind }}
           DEB_NAME: ${{ steps.deb.outputs.deb_name }}
           RECOVER_BUILD_242_3: ${{ inputs.recover_build_242_3 }}
+          BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
+          RECOVER_MAC_RUN_ID: ${{ inputs.recover_mac_run_id }}
+          RECOVER_MAC_RUN_ATTEMPT: ${{ inputs.recover_mac_run_attempt }}
         run: |
           set -euo pipefail
           test "$(git rev-parse --verify 'HEAD^{commit}')" = "$RELEASE_SHA"
@@ -631,6 +716,15 @@ jobs:
           The macOS ARM64 job was canceled while waiting for a hosted runner. The macOS archive and symbols were built natively on a maintainer Mac from the same source commit and stamped with build identity 242.3.
           EOF
           fi
+          if [[ -n "${RECOVER_MAC_RUN_ID:-}" ]]; then
+            {
+              echo
+              echo '### Build provenance'
+              echo
+              echo "The Linux archives and symbols come from [GitHub Actions build $BUILD_REVISION](https://github.com/$FORK_REPO/actions/runs/$RECOVER_MAC_RUN_ID/attempts/$RECOVER_MAC_RUN_ATTEMPT)."
+              echo "Its macOS ARM64 job did not get a hosted runner. The macOS archive and symbols were built on a maintainer Mac from the same source commit with the same build helper and build identity $BUILD_REVISION, outside GitHub Actions. This workflow checked the macOS files against the build receipt (hashes, dSYM UUIDs, embedded tag and commit), but the receipt is reported by the maintainer's Mac, not by GitHub."
+            } >> release-body.md
+          fi
 
       - name: Create release publisher token
         id: publisher-token
@@ -669,6 +763,17 @@ jobs:
           BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
           WORKFLOW_SHA: ${{ github.sha }}
         run: bash fork-release-tools/.github/scripts/recover-release-242-3.sh state
+
+      # A recovery publishes an older attempt's identity. Never let it move
+      # codex-shake-update or the Homebrew formula back behind a newer release.
+      - name: Refuse to publish a recovery behind a newer release
+        if: inputs.recover_mac_run_id
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh check-newer
 
       - name: Create immutable release after identity verification
         shell: bash
@@ -740,6 +845,24 @@ jobs:
             --verify-tag --target "$RELEASE_SHA" --prerelease \
             --title "$release_title" \
             --notes-file release-body.md "${assets[@]}"
+
+      # The staged files are published now; drop the draft that carried them.
+      - name: Delete the Mac fallback staging draft
+        if: inputs.recover_mac_run_id
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.publisher-token.outputs.token }}
+          FORK_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          staging=$(RELEASE_TAG="$RELEASE_TAG" bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh staging-tag)
+          ids=$(gh api --paginate --slurp "repos/$FORK_REPO/releases?per_page=100" |
+            jq -r --arg tag "$staging" '.[][] | select(.tag_name == $tag and .draft) | .id')
+          for id in $ids; do
+            gh api --method DELETE "repos/$FORK_REPO/releases/$id" ||
+              echo "::warning::Could not delete staging draft $staging ($id); delete it by hand"
+          done
 
       - name: Verify all published recovery assets before updating Homebrew
         if: inputs.recover_build_242_3

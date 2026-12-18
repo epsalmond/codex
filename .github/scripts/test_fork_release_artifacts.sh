@@ -115,6 +115,8 @@ grep -Fq 'runner: ubuntu-22.04-arm' "$workflow"
 # since candidate_sha may predate both this test and the new publisher steps.
 validation="$script_dir/../workflows/fork-upstream-validation.yml"
 # shellcheck disable=SC2016 # Verify the literal path used by Actions.
-grep -Fq 'run: bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_artifacts.sh"' "$validation"
+grep -Fxq '          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_artifacts.sh"' "$validation"
+# shellcheck disable=SC2016 # Verify the literal path used by Actions.
+grep -Fxq '          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_mac_recovery.sh"' "$validation"
 grep -Fxq '            .github/workflows' "$validation"
 echo 'fork-release artifact tests passed'

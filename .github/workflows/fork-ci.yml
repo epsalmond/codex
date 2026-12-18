@@ -184,6 +184,7 @@ jobs:
         run: |
           bash .github/scripts/test_fork_release_metadata.sh
           bash .github/scripts/test_fork_release_artifacts.sh
+          bash .github/scripts/test_fork_release_mac_recovery.sh
           bash .github/scripts/test_fork_release_notes.sh
           bash .github/scripts/test_build_fork_deb.sh
           bash .github/scripts/test_render_brew_formula.sh

@@ -712,6 +712,10 @@ class ShakeLocalInstallTest(unittest.TestCase):
             "# stub\n", encoding="utf-8"
         )
         (bench_dir / "pricing.json").write_text("{}\n", encoding="utf-8")
+        (bench_dir / "scripts" / "test_shake_savings_estimate.py").write_text(
+            "print('fixture estimator test ran')\n",
+            encoding="utf-8",
+        )
 
         gh_scripts = repo / ".github" / "scripts"
         gh_scripts.mkdir(parents=True)
@@ -807,6 +811,7 @@ class ShakeLocalInstallTest(unittest.TestCase):
         cargo_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
+            'if [[ "${1:-}" == -V ]]; then echo "cargo 1.99.1 (fixture)"; exit 0; fi\n'
             'printf \'%s\\n\' "$CODEX_FORK_RELEASE_TAG" >> "$LOCAL_TEST_CARGO_LOG"\n'
             "mkdir -p target/release\n"
             'build_rev=$(python3 "$LOCAL_TEST_IDENTITY_HELPER" describe "$CODEX_FORK_RELEASE_TAG")\n'
@@ -933,6 +938,73 @@ class ShakeLocalInstallTest(unittest.TestCase):
         )
         self.assertIn(f"Release tag: {activated_tag}", version_out)
         self.assertIn(f"Source commit: {self.sha}", version_out)
+
+    def test_ci_identity_packages_release_fallback_without_installing(self) -> None:
+        self.install_root.mkdir(parents=True)
+        (self.install_root / "current").symlink_to("previous-tag")
+
+        result, cargo_log = self._run_local_install("--ci-identity", "287.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        expected = subprocess.check_output(
+            [
+                "python3",
+                str(IDENTITY_HELPER),
+                "allocate",
+                "--repo-root",
+                str(self.repo),
+                "--sha",
+                self.sha,
+                "--version",
+                "0.163.0",
+                "--kind",
+                "ci",
+                "--run-number",
+                "287",
+                "--run-attempt",
+                "2",
+            ],
+            text=True,
+        )
+        tag = next(
+            line.removeprefix("release_tag=")
+            for line in expected.splitlines()
+            if line.startswith("release_tag=")
+        )
+        self.assertEqual(cargo_log.read_text(encoding="utf-8").splitlines(), [tag])
+        # Official identity: no local counter, no install, current untouched.
+        self.assertFalse(self.counter.exists())
+        self.assertEqual(os.readlink(self.install_root / "current"), "previous-tag")
+        self.assertEqual(
+            sorted(p.name for p in self.install_root.iterdir()), ["current"]
+        )
+        out = self.root / "cache" / "codex-shake-local" / self.sha[:12] / "out"
+        receipt = json.loads(
+            (out / "fork-release-receipt-aarch64-apple-darwin.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(receipt["release_tag"], tag)
+        self.assertEqual(receipt["build_revision"], "287.2")
+        self.assertEqual(receipt["source_sha"], self.sha)
+        self.assertEqual(receipt["source_head"], self.sha)
+        self.assertEqual(receipt["package_smoke"], "pass")
+        self.assertEqual(receipt["estimator_test"], "pass")
+        self.assertIn("fixture estimator test ran", result.stdout)
+        self.assertEqual(receipt["cli_version"][2], "CLI build: 287.2")
+        self.assertEqual(receipt["cli_version"][4], f"Release tag: {tag}")
+        archive = out / "codex-aarch64-apple-darwin.tar.gz"
+        self.assertEqual(
+            receipt["package_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest()
+        )
+        self.assertIn(f"fork-release-outputs={out}", result.stdout)
+
+    def test_ci_identity_rejects_malformed_identity(self) -> None:
+        result, cargo_log = self._run_local_install("--ci-identity", "287")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("RUN.ATTEMPT", result.stderr)
+        self.assertFalse(cargo_log.exists())
 
     def test_post_activation_verification_fails_on_wrong_active_binary(self) -> None:
         result, _ = self._run_local_install(wrong_activated_version=True)

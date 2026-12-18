@@ -113,7 +113,9 @@ jobs:
           persist-credentials: false
 
       - name: Test publisher artifacts offline
-        run: bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_artifacts.sh"
+        run: |
+          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_artifacts.sh"
+          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_mac_recovery.sh"
 
       # Everything else here builds the dev profile, which never compiles
       # `#[cfg(not(debug_assertions))]` code such as the fork update path
