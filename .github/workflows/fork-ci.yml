@@ -7,7 +7,7 @@ name: fork-ci
 # groups, so it can never pass here. Those workflows are disabled at the repo
 # level (`gh workflow disable`), not deleted, so upstream rebases/merges stay
 # conflict-free. This workflow replaces them for PRs with fmt + clippy + build
-# on standard GitHub-hosted Linux, macOS, and Windows runners, plus the focused
+# on standard GitHub-hosted Linux and Windows runners, plus the focused
 # issue #238 regressions and a Code Mode readiness smoke on Linux. Full workspace
 # test binaries do not fit a standard runner's disk or time budget; broader
 # baseline coverage remains tracked in #155 and #279. The build step stays so
@@ -16,12 +16,26 @@ name: fork-ci
 # for testing on a separate VM.
 # Pushes to main run the same job only to write the Cargo cache
 # that PRs restore; the release itself is fork-release.yml.
+#
+# macOS is off by default. Hosted macOS arm64 runners (macos-15) are short on
+# capacity: jobs wait 15 minutes and are then cancelled with "The job was not
+# acquired by Runner of type hosted", and a job that does get a runner takes
+# over an hour. The release build in fork-release.yml still compiles, checks
+# and packages aarch64-apple-darwin on every release, so macOS breakage still
+# blocks publishing. To run this check on macOS on demand, dispatch the
+# workflow with `macos: true` (for example
+# `gh workflow run fork-ci.yml -R epsalmond/codex --ref <branch> -f macos=true`).
 on:
   pull_request:
   push:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also run the check on macOS (off by default; see the header comment).
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -49,14 +63,18 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     strategy:
       fail-fast: false
+      # Pull requests and main pushes get Linux and Windows. The macOS entry
+      # is added only by a workflow_dispatch with `macos: true`.
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
+        include: >-
+          ${{ fromJSON(inputs.macos && '[
+            {"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
+            {"runner": "macos-15", "target": "aarch64-apple-darwin"},
+            {"runner": "windows-2025", "target": "x86_64-pc-windows-msvc"}
+          ]' || '[
+            {"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
+            {"runner": "windows-2025", "target": "x86_64-pc-windows-msvc"}
+          ]') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
