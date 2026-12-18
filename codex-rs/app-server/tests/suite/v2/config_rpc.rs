@@ -69,6 +69,52 @@ fn write_config(codex_home: &TempDir, contents: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_requirements_read_preserves_workspace_announcement_order_and_labels() -> Result<()>
+{
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("requirements.toml"),
+        r#"
+[[workspace_announcements]]
+id = "maintenance"
+message = "Scheduled maintenance on Friday."
+title = "Upcoming downtime"
+button_label = "Dismiss"
+
+[[workspace_announcements]]
+id = "access"
+message = "Review the access policy."
+"#,
+    )?;
+    let mut app_server = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let request_id = app_server.send_config_requirements_read_request().await?;
+    let response: serde_json::Value =
+        timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(request_id)).await??;
+
+    assert_eq!(
+        response["requirements"]["workspaceAnnouncements"],
+        json!([
+            {
+                "id": "maintenance",
+                "message": "Scheduled maintenance on Friday.",
+                "title": "Upcoming downtime",
+                "buttonLabel": "Dismiss"
+            },
+            {
+                "id": "access",
+                "message": "Review the access policy.",
+                "title": null,
+                "buttonLabel": null
+            },
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_requirements_read_exposes_independent_speed_policy() -> Result<()> {
     for (fast_enabled, ultrafast_enabled) in
         [(false, false), (false, true), (true, false), (true, true)]
@@ -289,6 +335,7 @@ matcher = "config-read-fixture"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "echo managed"
+includeWorkspaceRoots = true
 additionalContextLimit = 4096
 onFailure = "block"
 
@@ -299,6 +346,7 @@ tool = "scan"
 input = { path = "${tool_input.file_path}", metadata = { enabled = true, retries = 2 } }
 timeout = 30
 statusMessage = "Scanning file"
+includeWorkspaceRoots = true
 additionalContextLimit = 8000
 onFailure = "continue"
 "#,
@@ -333,6 +381,7 @@ onFailure = "continue"
                 r#async: false,
                 status_message: None,
                 on_failure: Some(codex_app_server_protocol::ConfiguredHookFailurePolicy::Block),
+                include_workspace_roots: true,
                 additional_context_limit: Some(4_096),
             },
             ConfiguredHookHandler::McpTool {
@@ -345,6 +394,7 @@ onFailure = "continue"
                 timeout_sec: Some(30),
                 status_message: Some("Scanning file".to_string()),
                 on_failure: Some(codex_app_server_protocol::ConfiguredHookFailurePolicy::Continue),
+                include_workspace_roots: true,
                 additional_context_limit: Some(8_000),
             },
         ]

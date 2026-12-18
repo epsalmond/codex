@@ -313,7 +313,6 @@ impl StatusLineItem {
 
 pub(crate) enum StatuslineProviderActions {
     Hidden,
-    Choose,
     CreateAndChoose {
         backend: Option<BackendId>,
         thread_id: Option<codex_protocol::ThreadId>,
@@ -356,18 +355,15 @@ impl StatusLineSetupView {
         list_keymap: ListKeymap,
     ) -> Self {
         let mut items = Vec::new();
-        if !matches!(providers, StatuslineProviderActions::Hidden) {
+        if let StatuslineProviderActions::CreateAndChoose { backend, thread_id } = providers {
             items.push(MultiSelectItem {
                 name: "Choose a status line provider".into(),
                 orderable: false,
-                section_break_after: matches!(providers, StatuslineProviderActions::Choose),
                 on_activate: Some(Box::new(|tx, key| {
                     tx.send(AppEvent::OpenStatuslinePicker(key))
                 })),
                 ..Default::default()
             });
-        }
-        if let StatuslineProviderActions::CreateAndChoose { backend, thread_id } = providers {
             items.push(MultiSelectItem {
                 name: "Create a custom status line".into(),
                 orderable: false,
@@ -688,7 +684,7 @@ mod tests {
                 StatuslineProviderActions::Hidden,
                 preview,
                 AppEventSender::new(tx),
-                crate::keymap::RuntimeKeymap::defaults().list,
+                crate::keymap::RuntimeKeymap::default_list(),
             );
             let output = render_lines(&view, /*width*/ 80);
             assert!(output.contains(&crate::terminal_hyperlinks::osc8_hyperlink(url, "P")));
@@ -755,7 +751,7 @@ mod tests {
                 ),
             ]),
             AppEventSender::new(tx_raw),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_snapshot!(render_lines(&view, /*width*/ 72));
@@ -782,7 +778,7 @@ mod tests {
                 ),
             ]),
             AppEventSender::new(tx_raw),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_snapshot!(render_lines(&view, /*width*/ 100));
@@ -809,7 +805,7 @@ mod tests {
                 ),
             ]),
             AppEventSender::new(tx_raw),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_snapshot!(

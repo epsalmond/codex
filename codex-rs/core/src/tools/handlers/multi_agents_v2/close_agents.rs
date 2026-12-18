@@ -33,7 +33,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
             let analytics = ToolCallAnalytics::new(&invocation, CollabAgentTool::CloseAgent);
             let result = handle_close_agents(invocation).await;
             analytics.finish(&result);
-            result.map(boxed_tool_output)
+            result.map(close_agents_output)
         })
     }
 }
@@ -74,7 +74,12 @@ async fn handle_close_agents(
 ) -> Result<CloseAgentsResult, FunctionCallError> {
     let arguments = function_arguments(invocation.payload.clone())?;
     let args: CloseAgentsArgs = parse_arguments(&arguments)?;
-    let ToolInvocation { session, turn, .. } = invocation;
+    let ToolInvocation {
+        session,
+        step_context,
+        ..
+    } = invocation;
+    let turn = step_context.turn.clone();
     if args.targets.is_empty() {
         return Err(FunctionCallError::RespondToModel(format!(
             "{CLOSE_AGENTS_TOOL_NAME} needs at least one target, or [\"{CLOSE_AGENTS_IDLE_TARGET}\"]."
@@ -272,22 +277,9 @@ fn topmost(selected: Vec<&ListedAgent>) -> Vec<&ListedAgent> {
         .collect()
 }
 
-impl ToolOutput for CloseAgentsResult {
-    fn log_output(&self) -> String {
-        tool_output_json_text(self, CLOSE_AGENTS_TOOL_NAME)
-    }
-
-    fn success_for_logging(&self) -> bool {
-        self.failed.is_empty()
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), CLOSE_AGENTS_TOOL_NAME)
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
-        tool_output_code_mode_result(self, CLOSE_AGENTS_TOOL_NAME)
-    }
+fn close_agents_output(result: CloseAgentsResult) -> Box<dyn ToolOutput> {
+    let success_for_logging = result.failed.is_empty();
+    agent_tool_output_with_logging_success(CLOSE_AGENTS_TOOL_NAME, result, success_for_logging)
 }
 
 #[cfg(test)]

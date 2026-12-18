@@ -34,14 +34,13 @@ impl App {
         root: ThreadId,
         thread_ids: Vec<ThreadId>,
     ) {
-        if self.primary_thread_id != Some(root) {
+        if self.root_thread_id() != Some(root) {
             return;
         }
         let thread_ids: Vec<_> = thread_ids
             .into_iter()
             .filter(|thread_id| {
-                self.threads
-                    .agent_navigation
+                self.agents()
                     .get(thread_id)
                     .is_some_and(|entry| !entry.is_closed)
             })
@@ -52,10 +51,7 @@ impl App {
         let thread_ids: Vec<_> = thread_ids
             .into_iter()
             .map(|thread_id| {
-                let request = self
-                    .threads
-                    .agent_navigation
-                    .begin_pending_jobs_request(thread_id);
+                let request = self.agents_mut().begin_pending_jobs_request(thread_id);
                 (thread_id, request)
             })
             .collect();
@@ -105,13 +101,12 @@ impl App {
         root: ThreadId,
         results: Vec<(ThreadId, Uuid, Result<Vec<AgentPendingJob>, String>)>,
     ) {
-        if self.primary_thread_id != Some(root) {
+        if self.root_thread_id() != Some(root) {
             return;
         }
         for (thread_id, request, result) in results {
             if !self
-                .threads
-                .agent_navigation
+                .agents()
                 .pending_jobs_request_matches(thread_id, request)
             {
                 continue;
@@ -121,9 +116,7 @@ impl App {
                     tracing::debug!(%error, %thread_id, "failed to list subagent pending jobs");
                 })
                 .ok();
-            self.threads
-                .agent_navigation
-                .set_pending_jobs(thread_id, jobs);
+            self.agents_mut().set_pending_jobs(thread_id, jobs);
         }
         self.update_agent_picker_rows_if_present();
     }

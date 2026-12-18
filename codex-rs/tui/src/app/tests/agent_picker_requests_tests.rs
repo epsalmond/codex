@@ -48,15 +48,14 @@ async fn visible_picker_retries_an_empty_preview_after_a_new_completion() -> Res
     )
     .await;
     let child_thread_id = app.chat_widget.thread_id().expect("child thread started");
-    app.primary_thread_id = Some(root_thread_id);
+    app.bind_task_root(root_thread_id);
     app.upsert_agent_picker_thread(
         child_thread_id,
         Some("worker".to_string()),
         Some("worker".to_string()),
         /*is_closed*/ false,
     );
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .start_picker_preview_generation(root_thread_id);
     let params = app.agent_picker_selection_view_params(/*selected*/ None);
     app.chat_widget.show_selection_view(params);
@@ -74,8 +73,7 @@ async fn visible_picker_retries_an_empty_preview_after_a_new_completion() -> Res
     .await??;
     Box::pin(app.handle_event(&mut tui, &mut app_server, first_preview_event)).await?;
     assert!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .picker_details(&child_thread_id)
             .is_none_or(|details| details.response_preview.is_none())
     );
@@ -150,7 +148,7 @@ async fn overlapping_preview_backfills_share_the_sixteen_request_limit() -> Resu
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let root = ThreadId::new();
     let children = (0..17).map(|_| ThreadId::new()).collect::<Vec<_>>();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     for child in &children {
         app.upsert_agent_picker_thread(
             *child,
@@ -159,9 +157,7 @@ async fn overlapping_preview_backfills_share_the_sixteen_request_limit() -> Resu
             /*is_closed*/ false,
         );
     }
-    app.threads
-        .agent_navigation
-        .start_picker_preview_generation(root);
+    app.agents_mut().start_picker_preview_generation(root);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let websocket_url = format!("ws://{}", listener.local_addr()?);
@@ -355,17 +351,14 @@ async fn close_idle_archives_only_idle_subtrees() -> Result<()> {
             /*agent_role*/ None,
             /*is_closed*/ false,
         );
-        app.threads
-            .agent_navigation
+        app.agents_mut()
             .set_agent_path(child, Some(format!("/root/{name}")));
         children.push(child);
     }
     let (idle, busy) = (children[0], children[1]);
-    app.primary_thread_id = Some(root);
-    app.threads
-        .agent_navigation
-        .set_pending_jobs(idle, Some(Vec::new()));
-    app.threads.agent_navigation.mark_running(busy);
+    app.bind_task_root(root);
+    app.agents_mut().set_pending_jobs(idle, Some(Vec::new()));
+    app.agents_mut().mark_running(busy);
     while rx.try_recv().is_ok() {}
 
     app.close_idle_agent_picker_threads(&mut tui, &mut app_server)
@@ -375,8 +368,8 @@ async fn close_idle_archives_only_idle_subtrees() -> Result<()> {
         recorded_params(&requests, "thread/archive"),
         vec![serde_json::json!({ "threadId": idle.to_string() })]
     );
-    assert!(app.threads.agent_navigation.get(&idle).unwrap().is_closed);
-    assert!(!app.threads.agent_navigation.get(&busy).unwrap().is_closed);
+    assert!(app.agents().get(&idle).unwrap().is_closed);
+    assert!(!app.agents().get(&busy).unwrap().is_closed);
     assert!(next_history_message(&mut rx).contains("Closed 1 idle subagent."));
     app_server.shutdown().await?;
     proxy.await??;
@@ -417,8 +410,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     app.close_agent_picker_thread(&mut tui, &mut app_server, missing)
         .await?;
     assert!(
-        app.threads
-            .agent_navigation
+        app.agents()
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == missing)
@@ -465,7 +457,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
         )
         .expect("grandchild rollout"),
     )?;
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.upsert_agent_picker_thread(
         root, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
@@ -545,8 +537,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     assert_eq!(recorded_params(&requests, "thread/archive").len(), 2);
     assert_eq!(app.active_thread_id(), Some(root));
     assert!(
-        !app.threads
-            .agent_navigation
+        !app.agents()
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == child)
@@ -568,8 +559,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     .await?;
     Box::pin(app.handle_event(&mut tui, &mut app_server, completion)).await?;
     assert!(
-        !app.threads
-            .agent_navigation
+        !app.agents()
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == grandchild)
@@ -595,12 +585,8 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
             .turns
             .is_empty()
     );
-    let stale_request = app
-        .threads
-        .agent_navigation
-        .begin_picker_refresh(root)
-        .unwrap();
-    let revisions = app.threads.agent_navigation.status_revision_snapshot();
+    let stale_request = app.agents_mut().begin_picker_refresh(root).unwrap();
+    let revisions = app.agents().status_revision_snapshot();
     app.handle_agent_picker_visibility_notification(
         &app_server,
         &ServerNotification::ThreadArchived(
@@ -620,8 +606,7 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
         }),
     );
     assert!(
-        !app.threads
-            .agent_navigation
+        !app.agents()
             .visible_threads()
             .iter()
             .any(|(id, _)| *id == child)

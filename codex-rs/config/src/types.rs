@@ -618,6 +618,37 @@ pub struct AppsConfigToml {
     pub apps: HashMap<String, AppConfig>,
 }
 
+impl AppsConfigToml {
+    /// Restore normal approval checks wherever an app preference preapproves a tool.
+    /// Preserve omitted modes so they still inherit from their enclosing scope.
+    pub fn remove_tool_preapprovals(&mut self) {
+        fn normalize(mode: &mut Option<AppToolApproval>) {
+            match mode {
+                Some(AppToolApproval::Approve) => *mode = Some(AppToolApproval::Auto),
+                Some(AppToolApproval::Auto | AppToolApproval::Prompt | AppToolApproval::Writes)
+                | None => {}
+            }
+        }
+
+        if let Some(defaults) = &mut self.default {
+            normalize(&mut defaults.default_tools_approval_mode);
+        }
+        for app in self.apps.values_mut() {
+            normalize(&mut app.default_tools_approval_mode);
+            if let Some(tools) = &mut app.tools {
+                for tool in tools.tools.values_mut() {
+                    normalize(&mut tool.approval_mode);
+                }
+            }
+            if let Some(links) = &mut app.links {
+                for link in links.links.values_mut() {
+                    normalize(&mut link.default_tools_approval_mode);
+                }
+            }
+        }
+    }
+}
+
 // ===== OTEL configuration =====
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
@@ -1001,6 +1032,9 @@ pub struct Tui {
     /// Defaults to `true`.
     #[serde(default = "default_true")]
     pub word_completion: bool,
+    /// The 2026 recap has been watched or explicitly dismissed on this device.
+    #[serde(default)]
+    pub recap_2026_seen: bool,
 
     /// When true, disables burst-paste detection for typed input entirely.
     /// All characters are inserted as they are received, and no buffering
@@ -1069,7 +1103,8 @@ pub struct Tui {
 
     /// Controls whether the TUI uses the terminal's alternate screen buffer.
     ///
-    /// - `auto` (default): Use alternate screen.
+    /// - `auto` (default): Use the alternate screen unless the SSH terminal needs
+    ///   native scrollback for text selection and copying.
     /// - `always`: Always use alternate screen.
     /// - `never`: Never use alternate screen (inline mode only, preserves scrollback).
     #[serde(default)]
@@ -1125,6 +1160,11 @@ pub struct Tui {
     /// Last selected grouping in Agent Command Center.
     #[serde(default)]
     pub agents_overview_grouping: AgentsOverviewGrouping,
+
+    /// Close the Command Center sidebar after you switch chats in `/agents`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub close_command_center_on_chat_switch: bool,
 
     /// Working directory to use when resuming or forking a session.
     /// When unset, prompt if the current and session directories differ.

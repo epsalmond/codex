@@ -22,7 +22,7 @@ use futures::StreamExt;
 
 impl App {
     pub(super) fn open_process_tree(&mut self, app_server: &AppServerSession) {
-        let Some(root) = self.primary_thread_id else {
+        let Some(root) = self.root_thread_id() else {
             self.chat_widget.add_ps_output();
             return;
         };
@@ -31,8 +31,7 @@ impl App {
         );
         let mut owners = vec![(root, root_name)];
         owners.extend(
-            self.threads
-                .agent_navigation
+            self.agents()
                 .ordered_threads()
                 .into_iter()
                 .filter(|(thread_id, entry)| *thread_id != root && !entry.is_closed)
@@ -115,7 +114,7 @@ impl App {
         entries: Vec<ProcessTreeEntry>,
         failed_owners: Vec<String>,
     ) {
-        if self.primary_thread_id != Some(root) {
+        if self.root_thread_id() != Some(root) {
             return;
         }
         if !failed_owners.is_empty() {

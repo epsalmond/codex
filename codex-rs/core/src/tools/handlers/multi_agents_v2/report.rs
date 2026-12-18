@@ -74,10 +74,11 @@ async fn handle_report(
     let message = message_content(args.message)?;
     let ToolInvocation {
         session,
-        turn,
+        step_context,
         source,
         ..
     } = invocation;
+    let turn = step_context.turn.clone();
     let Some(agent_path) = typed_report_agent_path(&turn) else {
         return Err(FunctionCallError::RespondToModel(format!(
             "{REPORT_TOOL_NAME} is only available to subagents with typed reports enabled."

@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::super::shell_spec::ShellToolContext;
 use super::super::shell_spec::create_write_stdin_tool;
 use super::post_unified_exec_tool_use_payload;
 
@@ -71,7 +72,10 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_write_stdin_tool(/*automatic_completion*/ false)
+        create_write_stdin_tool(
+            ShellToolContext::Direct,
+            /*automatic_completion*/ false,
+        )
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -90,7 +94,6 @@ impl WriteStdinHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let ToolInvocation {
             session,
-            turn,
             step_context,
             cancellation_token,
             call_id,
@@ -99,6 +102,7 @@ impl WriteStdinHandler {
             environments,
             ..
         } = invocation;
+        let turn = step_context.turn.clone();
 
         let ToolEnvironments::Terminal(terminal) = environments else {
             return Err(FunctionCallError::Fatal(
@@ -178,6 +182,13 @@ fn automatic_completion_poll_refusal(session_id: i32) -> String {
 }
 
 impl CoreToolRuntime for WriteStdinHandler {
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        Some(create_write_stdin_tool(
+            ShellToolContext::CodeMode,
+            /*automatic_completion*/ false,
+        ))
+    }
+
     fn live_environment_resolver(&self) -> Option<LiveEnvironmentResolver> {
         Some(super::terminal_session_for_input)
     }
@@ -187,8 +198,9 @@ impl CoreToolRuntime for WriteStdinHandler {
     }
 
     fn model_visible_spec(&self) -> Option<ToolSpec> {
-        self.automatic_completion
-            .then(|| create_write_stdin_tool(/*automatic_completion*/ true))
+        self.automatic_completion.then(|| {
+            create_write_stdin_tool(ShellToolContext::Direct, /*automatic_completion*/ true)
+        })
     }
 
     fn pre_tool_use_payload(&self, _invocation: &ToolInvocation) -> Option<PreToolUsePayload> {

@@ -426,6 +426,8 @@ pub struct ConfigRequirements {
     pub cli_auth_credentials_store: Option<CliAuthCredentialsStoreMode>,
     pub chatgpt_base_url: Option<String>,
     pub additional_developer_instructions: Option<String>,
+    /// Managed workspace announcements in display order.
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncement>>,
     #[experimental(nested)]
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
     #[experimental("configRequirements/read.allowedApprovalsReviewers")]
@@ -477,6 +479,16 @@ pub enum CliAuthCredentialsStoreMode {
     Keyring,
     Auto,
     Ephemeral,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct WorkspaceAnnouncement {
+    pub id: String,
+    pub message: String,
+    pub title: Option<String>,
+    pub button_label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -776,6 +788,14 @@ pub enum ConfiguredHookHandler {
         #[serde(rename = "onFailure")]
         #[ts(rename = "onFailure")]
         on_failure: Option<ConfiguredHookFailurePolicy>,
+        /// Request authoritative workspace roots in supported hook events.
+        #[serde(
+            default,
+            rename = "includeWorkspaceRoots",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        #[ts(rename = "includeWorkspaceRoots")]
+        include_workspace_roots: bool,
         /// Approximate token threshold for spilling this hook's `additionalContext` to disk.
         /// `null` uses 2,500 tokens; `0` disables spilling for this hook. The threshold is
         /// evaluated against the original context; a spilled preview also includes recovery
@@ -799,6 +819,14 @@ pub enum ConfiguredHookHandler {
         #[serde(rename = "onFailure")]
         #[ts(rename = "onFailure")]
         on_failure: Option<ConfiguredHookFailurePolicy>,
+        /// Request authoritative workspace roots in supported hook events.
+        #[serde(
+            default,
+            rename = "includeWorkspaceRoots",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        #[ts(rename = "includeWorkspaceRoots")]
+        include_workspace_roots: bool,
         /// Approximate token threshold for spilling plaintext `additionalContext` to disk.
         /// Defaults to 2,500. For MCP hooks, `0` and values above 10,000
         /// trigger a warning and use 10,000. Command hooks can disable spilling

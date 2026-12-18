@@ -106,6 +106,7 @@ pub(crate) struct CodeModeService {
     shutdown_token: CancellationToken,
     startups: tokio_util::task::TaskTracker,
     unavailable_warning_emitted: AtomicBool,
+    executed: AtomicBool,
 }
 
 impl CodeModeService {
@@ -127,7 +128,13 @@ impl CodeModeService {
             shutdown_token: CancellationToken::new(),
             startups: tokio_util::task::TaskTracker::new(),
             unavailable_warning_emitted: AtomicBool::new(false),
+            executed: AtomicBool::new(false),
         }
+    }
+
+    /// Prewarming alone creates no state. An executed cell can leave store() values behind.
+    pub(crate) fn has_executed(&self) -> bool {
+        self.executed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_available(&self) -> bool {
@@ -205,6 +212,7 @@ impl CodeModeService {
             .get_or_insert(self.default_exec_yield_time_ms);
         let preempt = step_context.preempt.clone();
         let provider = self.session().await?;
+        self.executed.store(true, Ordering::Relaxed);
         let broker = Arc::clone(&self.dispatch_broker);
         let shutdown = self.shutdown_token.clone();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
@@ -371,13 +379,15 @@ impl CodeModeService {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_cell_ready_for_dispatch(
         &self,
         cell_id: &codex_code_mode::CellId,
         originating_call: Option<crate::tools::context::ToolCallOrigin>,
     ) {
         self.dispatch_broker
-            .mark_cell_ready_for_dispatch(cell_id, originating_call);
+            .mark_cell_ready_for_dispatch(cell_id, originating_call)
+            .keep_ready();
     }
 
     pub(crate) fn work_registration(&self, cell_id: &CellId) -> Option<OwnedWorkRegistration> {

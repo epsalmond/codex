@@ -342,7 +342,6 @@ async fn failure_captures_grandchild_before_committed_spawn_cleanup_detaches_it(
         )
         .handle(ToolInvocation {
             session: Arc::clone(&root.session),
-            turn: Arc::clone(&context),
             step_context: StepContext::for_test(Arc::clone(&context)),
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),

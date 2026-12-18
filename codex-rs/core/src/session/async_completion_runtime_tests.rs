@@ -53,7 +53,6 @@ async fn native_admission_rejects_before_side_effects(rejection: Rejection) {
     let result = ExecCommandHandler::default()
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn),
             step_context: crate::session::step_context::StepContext::for_test(Arc::clone(&turn)),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(

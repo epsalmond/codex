@@ -97,7 +97,7 @@ fn recent_output_keeps_newest_nonempty_lines() {
 async fn late_process_tree_listing_does_not_cover_other_views_or_hide_failures() {
     let mut app = make_test_app().await;
     let root = ThreadId::from_u128(/*value*/ 1);
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
 
     // Every listing failed: report it instead of claiming nothing is running.
     app.show_process_tree(root, Vec::new(), vec!["Main [default]".to_string()]);
