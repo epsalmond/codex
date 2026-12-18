@@ -270,7 +270,7 @@ async fn shortcut_guide_yields_modifier_input_after_paste() -> Result<()> {
     insta::assert_snapshot!(normalize_snapshot_paths(composer), @"
     › draft
 
-      gpt-test default · /tmp/project
+      gpt-test · /tmp/project
     ");
     let modifier = TuiEvent::Key(KeyEvent::new(
         KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
