@@ -618,13 +618,17 @@ class LogTests(unittest.TestCase):
         self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
         self.assertTrue(result["context_truncated"])
 
-    def test_keep_going_release_check_reports_every_failing_crate(self):
-        # Shaped like the rust-v0.179.0 candidates, which failed one crate at a
-        # time; with --keep-going one log carries all of them.
+    def test_keep_going_release_check_reports_independent_failing_crates(self):
+        # Cargo never checks a crate whose dependency failed, even with
+        # --keep-going, so only crates with no dependency path between them can
+        # fail together in one log. These three workspace crates are mutually
+        # independent and all built by the release binaries. (The rust-v0.179.0
+        # failures were a chain: codex-tui -> codex-app-server ->
+        # codex-utils-image, which one run cannot report together.)
         crates = {
             "codex-utils-image": ("utils/image/src/lib.rs", 3),
-            "codex-app-server": ("app-server/src/message_processor.rs", 5),
-            "codex-tui": ("tui/src/bottom_pane/chat_composer.rs", 8),
+            "codex-ansi-escape": ("ansi-escape/src/lib.rs", 5),
+            "codex-keyring-store": ("keyring-store/src/lib.rs", 8),
         }
         log = ["2026-12-18T01:28:00.0000000Z    Checking codex-core v0.0.0\n"]
         for crate, (path, count) in crates.items():
