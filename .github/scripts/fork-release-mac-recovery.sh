@@ -106,9 +106,12 @@ check_run() {
     die "run $run attempt $attempt does not have successful prepare, validate and Linux builds and a skipped publish"
   # Only a job that never got a runner may be replaced. A macOS build that ran
   # and failed (version check, estimator test, compile) must be fixed instead.
-  jq -e '[.jobs[] | select(.name == "Build - aarch64-apple-darwin")][0]
-    | .conclusion == "cancelled" and (.steps | length) == 0
-      and ((.runner_name // "") == "") and ((.runner_id // 0) == 0)' \
+  # Exactly one macOS job, from this attempt, like the other jobs above.
+  jq -e --argjson run "$run" --argjson attempt "$attempt" '
+    [.jobs[] | select(.name == "Build - aarch64-apple-darwin"
+      and .run_id == $run and .run_attempt == $attempt)]
+    | length == 1 and (.[0] | .conclusion == "cancelled" and (.steps | length) == 0
+      and ((.runner_name // "") == "") and ((.runner_id // 0) == 0))' \
     <<< "$jobs_json" >/dev/null ||
     die "the macOS job of run $run attempt $attempt actually ran (or did not end waiting for a runner); fix that failure instead of publishing around it"
 

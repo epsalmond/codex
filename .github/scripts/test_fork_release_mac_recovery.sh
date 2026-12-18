@@ -322,6 +322,9 @@ edit_mac_job '.runner_name = "GitHub Actions 1000" | .runner_id = 1000'
 expect_failure "actually ran" check_run
 edit_mac_job '.steps = [{name: "Set up job", conclusion: "cancelled"}]'
 expect_failure "actually ran" check_run
+# A no-runner macOS job reported for an earlier attempt does not count.
+edit_mac_job '.run_attempt = 1'
+expect_failure "actually ran" check_run
 
 write_run_fixtures
 jq '(.jobs[] | select(.name == "Publish release") | .conclusion) = "failure"' \
