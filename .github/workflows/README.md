@@ -241,3 +241,54 @@ Preserve historical candidates, PRs, worktrees, and budgets. Roll back the v3
 producer first; stop or forward-fix the processor rather than resetting upgraded
 state or budgets. Component installation and full GitOps convergence are separate
 gates; unrelated host capacity admission is not a reason to clean storage.
+
+## macOS release fallback
+
+`fork-release.yml` builds the macOS archive on a hosted `macos-15` runner. When
+GitHub cannot provide one, the job is cancelled after 15 minutes ("The job was
+not acquired by Runner of type hosted"), the attempt fails, and nothing is
+published. Re-run all jobs first; a release attempt needs every target from the
+same attempt, so a single failed job cannot be re-run alone. If the macOS job
+still gets no runner, finish the failed attempt with a build from a maintainer
+Mac (default ssh host `mbp`), within 7 days of the run (the Linux artifacts
+expire after that):
+
+```bash
+scripts/fork-release-mac-fallback.sh --run-id <run id> [--attempt N] [--dispatch]
+```
+
+The script, run from any machine with `gh` access to the fork:
+
+1. Checks that the attempt is the run's latest, completed fork-release attempt
+   on `main`, with successful prepare, validate and Linux builds, an
+   unsuccessful macOS build, and a skipped publish job.
+2. Resolves that attempt's identity with `fork-release-metadata.sh` (same
+   version, lineage and CI tag as the run, so the tag sorts above local builds).
+3. Runs `scripts/shake-local-install.sh --host <mac> --ci-identity RUN.ATTEMPT`,
+   which builds the exact commit with `fork-release-build.sh` (version stamp,
+   rusty_v8, `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`, verify-version,
+   strip script, package layout), installs nothing, and writes
+   `fork-release-receipt-aarch64-apple-darwin.json`.
+4. Verifies the archive with the workflow's checker, uploads the archive,
+   symbols and receipt to a draft release `staging-mac-<tag>` (visible to
+   collaborators only), reads them back, and prints (or with `--dispatch` runs)
+   the recovery dispatch with `release_sha`, `recover_mac_run_id`,
+   `recover_mac_run_attempt` and `mac_receipt_sha256`.
+
+The dispatch skips validate and build, and publishes as usual after:
+
+- prepare re-checks the failed attempt and recomputes its identity;
+- the staged files match GitHub's asset digests and the dispatched receipt hash;
+- the failed attempt's own `release-<target>` Linux artifacts match their
+  digests, and the x86_64 `codex --version` reports the exact commit and tag;
+- `fork-release-mac-verify.py` checks the receipt against the release commit
+  (version output, CI tag, rustc from `codex-rs/rust-toolchain.toml`, only the
+  version stamp changed, package smoke), the archive and symbol hashes, that
+  both binaries are arm64 Mach-O executables whose UUIDs match their dSYMs, and
+  that `bin/codex` embeds the tag and commit.
+
+The workflow does not sign or notarize macOS binaries on either path. The
+release notes record the provenance, and the staging draft is deleted after
+publishing. What the checks cannot prove is that the Mac's compiler produced
+the binary from that commit; the receipt reports it, as the hosted runner's
+log does for the normal path.

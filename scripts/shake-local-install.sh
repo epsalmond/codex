@@ -31,6 +31,13 @@ Options:
                      relative to $HOME.
   --dry-run          Resolve the commit, version, tag, Python, and bwrap
                      source, print the plan, and exit without building.
+  --ci-identity RUN.ATTEMPT
+                     macOS release fallback (scripts/fork-release-mac-fallback.sh):
+                     stamp the CI build identity of fork-release run number
+                     RUN, attempt ATTEMPT, instead of a local one. Builds and
+                     packages only; nothing is installed, the local build
+                     counter is untouched, and the outputs directory gets
+                     fork-release-receipt-<target>.json for fork-release.yml.
   -h, --help         Show this help.
 
 Environment:
@@ -93,7 +100,7 @@ verify_activated_current() {
 }
 
 commitish="" version="" repo="" work_dir="" keep_worktree=false activate=true
-host="" remote_repo="" dry_run=false
+host="" remote_repo="" dry_run=false ci_identity=""
 while (($# > 0)); do
   case "$1" in
     --version) version=${2:?--version requires a value}; shift 2 ;;
@@ -104,6 +111,7 @@ while (($# > 0)); do
     --host) host=${2:?--host requires a value}; shift 2 ;;
     --remote-repo) remote_repo=${2:?--remote-repo requires a value}; shift 2 ;;
     --dry-run) dry_run=true; shift ;;
+    --ci-identity) ci_identity=${2:?--ci-identity requires RUN.ATTEMPT}; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; die "unknown option: $1" ;;
     *)
@@ -114,6 +122,14 @@ while (($# > 0)); do
   esac
 done
 [[ -n "$commitish" ]] || { usage >&2; exit 2; }
+ci_run="" ci_attempt=""
+if [[ -n "$ci_identity" ]]; then
+  [[ "$ci_identity" =~ ^([1-9][0-9]*)\.([1-9][0-9]*)$ ]] ||
+    die "--ci-identity must be RUN.ATTEMPT (for example 287.2)"
+  ci_run=${BASH_REMATCH[1]} ci_attempt=${BASH_REMATCH[2]}
+  # An official identity is published by fork-release.yml, never installed here.
+  activate=false
+fi
 
 script_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 own_helper="$script_root/.github/scripts/fork-release-build.sh"
@@ -143,6 +159,7 @@ if [[ -n "$host" ]]; then
   $keep_worktree && forward+=(--keep-worktree)
   $activate || forward+=(--no-activate)
   $dry_run && forward+=(--dry-run)
+  [[ -n "$ci_identity" ]] && forward+=(--ci-identity "$ci_identity")
   forward+=("$sha")
   remote_args=""
   for arg in "${forward[@]}"; do
@@ -226,6 +243,9 @@ case "$target" in
   *-unknown-linux-gnu) split_debuginfo=off ;;
   *) die "unsupported host target $target (fork releases cover Linux glibc and macOS)" ;;
 esac
+if [[ -n "$ci_identity" && "$target" != *-apple-darwin ]]; then
+  die "--ci-identity builds the macOS release fallback; $target is published by the hosted runners"
+fi
 
 # ---- Python (the rusty_v8 resolver needs tomllib, so 3.11+) ------------------
 python=""
@@ -243,9 +263,16 @@ done
 
 # Allocate once per invocation, under a process lock. A dry run only previews
 # the next counter; it never reserves an identity or touches the install root.
-identity_args=(--repo-root "$repo" --sha "$sha" --version "$version" --kind local
-  --counter-file "${CODEX_SHAKE_BUILD_COUNTER:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-shake/local-build-counter}")
-$dry_run && identity_args+=(--preview)
+identity_args=(--repo-root "$repo" --sha "$sha" --version "$version")
+if [[ -n "$ci_identity" ]]; then
+  # The failed fork-release attempt's identity: the official tag sorts above
+  # local builds of the same commit, and the release publishes it.
+  identity_args+=(--kind ci --run-number "$ci_run" --run-attempt "$ci_attempt")
+else
+  identity_args+=(--kind local
+    --counter-file "${CODEX_SHAKE_BUILD_COUNTER:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-shake/local-build-counter}")
+  $dry_run && identity_args+=(--preview)
+fi
 identity=$("$python" "$script_root/.github/scripts/fork-build-identity.py" allocate "${identity_args[@]}")
 tag=$(sed -n 's/^release_tag=//p' <<< "$identity")
 build_revision=$(sed -n 's/^build_revision=//p' <<< "$identity")
@@ -289,7 +316,9 @@ install_dir="$home_dir/$tag"
 bins=(--bin codex --bin codex-code-mode-host)
 [[ "$bwrap_mode" == build ]] && bins+=(--bin bwrap)
 install_note=""
-if [[ -x "$install_dir/codex" && -x "$install_dir/codex-code-mode-host" ]]; then
+if [[ -n "$ci_identity" ]]; then
+  install_note=" (not installed; --ci-identity)"
+elif [[ -x "$install_dir/codex" && -x "$install_dir/codex-code-mode-host" ]]; then
   install_note=" (already present; reused)"
 elif [[ -e "$install_dir" ]]; then
   install_note=" (incomplete; replaced)"
@@ -318,7 +347,7 @@ EOF
 if $dry_run; then
   exit 0
 fi
-[[ ! -e "$install_dir" ]] ||
+[[ -n "$ci_identity" || ! -e "$install_dir" ]] ||
   die "allocated install path $install_dir already exists; preserve the persistent build counter"
 
 # ---- build -------------------------------------------------------------------
@@ -464,6 +493,85 @@ esac
 rm -rf "$out/codex-package-$target"
 CODEX_REPO_ROOT="$wt" bash "$helper" package-archive "${package_args[@]}"
 archive="$out/codex-$target.tar.gz"
+
+# ---- --ci-identity: receipt for fork-release.yml, no install -----------------
+if [[ -n "$ci_identity" ]]; then
+  rm -f "$out/fork-release-receipt-$target.json"
+  smoke_dir="$out/package-smoke"
+  rm -rf "$smoke_dir"
+  mkdir -p "$smoke_dir"
+  tar -xzf "$archive" -C "$smoke_dir"
+  "$python" - "$out/fork-release-receipt-$target.json" "$archive" \
+    "$out/codex-symbols-$target.tar.gz" "$smoke_dir" "$sha" "$tag" "$build_revision" \
+    "$version" "$target" "$split_debuginfo" "$wt" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+(receipt, archive, symbols, smoke, sha, tag, build_revision, version, target,
+ split_debuginfo, worktree) = sys.argv[1:]
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def run(*cmd, cwd=None):
+    return subprocess.check_output(cmd, cwd=cwd, text=True).strip()
+
+
+# The binary below was built in this worktree and stripped by the release
+# script; the unpacked package must report the same identity.
+cli_version = run(f"{worktree}/codex-rs/target/release/codex", "--version").splitlines()
+smoke_version = run(f"{smoke}/bin/codex", "--version").splitlines()
+smoke_short = run(f"{smoke}/bin/codex", "-V")
+data = {
+    "schema": 1,
+    "source_sha": sha,
+    "release_tag": tag,
+    "build_revision": build_revision,
+    "source_version": version,
+    "target": target,
+    "build_profile": "release",
+    "split_debuginfo": split_debuginfo,
+    "source_head": run("git", "-C", worktree, "rev-parse", "HEAD"),
+    "source_worktree_changes": [
+        line for line in subprocess.check_output(
+            ["git", "-C", worktree, "status", "--porcelain"], text=True
+        ).splitlines() if line
+    ],
+    "rustc": run("rustc", "-V", cwd=f"{worktree}/codex-rs"),
+    "cargo": run("cargo", "-V", cwd=f"{worktree}/codex-rs"),
+    "build_host": f"macOS {platform.mac_ver()[0]} {platform.machine()}",
+    "cli_version": cli_version,
+    "cli_short_version": smoke_short,
+    "package_smoke": "pass" if smoke_version == cli_version else "fail",
+    "package_sha256": digest(archive),
+    "symbols_sha256": digest(symbols),
+    "codex_sha256": digest(f"{smoke}/bin/codex"),
+    "codex_code_mode_host_sha256": digest(f"{smoke}/bin/codex-code-mode-host"),
+}
+if data["source_head"] != sha:
+    sys.exit(f"build worktree is at {data['source_head']}, not {sha}")
+if data["package_smoke"] != "pass":
+    sys.exit("unpacked package reports a different version than the build")
+Path(receipt).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+  rm -rf "$smoke_dir"
+  cd "$repo"
+  rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim"
+  if $keep_worktree; then
+    say "kept worktree $wt"
+  else
+    git -C "$repo" worktree remove --force "$wt"
+  fi
+  say "done: $tag (archive, symbols, receipt, and build.log in $out)"
+  printf 'fork-release-outputs=%s\n' "$out"
+  exit 0
+fi
 
 # ---- install like install.sh -------------------------------------------------
 if [[ -x "$install_dir/codex" && -x "$install_dir/codex-code-mode-host" ]]; then
