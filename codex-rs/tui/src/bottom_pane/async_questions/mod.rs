@@ -1,6 +1,7 @@
 //! Inline editing for asynchronous questions. Legacy request_user_input keeps its own overlay.
 //! Local submissions and committed desktop replies remove questions; arrival never steals focus.
-//! Live turn completion recovers unsent typed drafts before removing pending questions.
+//! Successful turns preserve pending questions and drafts. Failed or interrupted turns recover
+//! typed answers into the main composer before closing the editor.
 
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::CancellationEvent;
@@ -25,7 +26,6 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use std::collections::HashSet;
 use std::time::Duration;
-use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 mod input;
@@ -45,7 +45,6 @@ struct PendingQuestion {
     question: AsyncUserInputQuestion,
     options_state: ScrollState,
     draft: ComposerDraft,
-    expires_at: Option<Instant>,
 }
 
 /// Locally retained async questions; replayed message IDs cannot resurrect handled answers.

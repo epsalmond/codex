@@ -2065,7 +2065,6 @@ impl BottomPane {
     }
 
     /// Include requests behind a picker or delayed while the user is typing.
-    /// Async questions only block once the agent is no longer running.
     pub(crate) fn program_status_blocked_kind(&self) -> Option<ProgramStatusKind> {
         self.view_stack
             .iter()
@@ -2081,14 +2080,6 @@ impl BottomPane {
                 self.delayed_approval_requests
                     .front()
                     .map(|delayed| delayed.request.program_status_blocked_kind())
-            })
-            .or_else(|| {
-                (!self.is_task_running()
-                    && self
-                        .questions
-                        .as_ref()
-                        .is_some_and(|questions| questions.unanswered_count() > 0))
-                .then_some(ProgramStatusKind::Question)
             })
     }
 
@@ -2855,7 +2846,7 @@ impl BottomPane {
             {
                 flex.push(/*flex*/ 0, RenderableItem::Owned("".into()));
             }
-            let question_summary = self.question_summary(Instant::now());
+            let question_summary = self.question_summary();
             // History overlays must not clear the status and previews above this composer.
             if options.command_popup_placement == CommandPopupPlacement::Overlay
                 && (has_status_or_footer

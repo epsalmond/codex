@@ -53,6 +53,45 @@ die() { say "$*"; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
 quote() { printf '%q' "$1"; }
 
+require_symlink_or_absent_current() {
+  local current_path="$home_dir/current"
+  if [[ -e "$current_path" && ! -L "$current_path" ]]; then
+    die "$current_path exists and is not a symlink; move or remove it before activating (or pass --no-activate)"
+  fi
+}
+
+activate_current() {
+  local current_path="$home_dir/current"
+  local tmp_link="$home_dir/.current.tmp.$$"
+  require_symlink_or_absent_current
+  rm -f "$tmp_link"
+  ln -s "$tag" "$tmp_link"
+  if mv -Tf "$tmp_link" "$current_path" 2>/dev/null; then
+    :
+  elif mv -hf "$tmp_link" "$current_path" 2>/dev/null; then
+    :
+  else
+    rm -f "$tmp_link"
+    require_symlink_or_absent_current
+    ln -sfn "$tag" "$current_path"
+  fi
+  rm -f "$tmp_link"
+}
+
+verify_activated_current() {
+  local current_path="$home_dir/current"
+  local activated_target=""
+  [[ -L "$current_path" ]] ||
+    die "activation failed: $current_path is not a symlink"
+  activated_target=$(readlink "$current_path" 2>/dev/null || true)
+  [[ "$activated_target" == "$tag" ]] ||
+    die "activation failed: $current_path points to '${activated_target:-<none>}', expected '$tag'"
+  [[ -x "$current_path/codex" ]] ||
+    die "activation failed: $current_path/codex is not executable"
+  CODEX_VERSION_BINARY="$current_path/codex" bash "$helper" verify-version "$version" "$tag" "$sha" ||
+    die "activation failed: $current_path/codex did not match version $version ($tag)"
+}
+
 commitish="" version="" repo="" work_dir="" keep_worktree=false activate=true
 host="" remote_repo="" dry_run=false
 while (($# > 0)); do
@@ -138,12 +177,16 @@ for dir in /opt/homebrew/bin "$HOME/.cargo/bin"; do
   fi
 done
 export PATH
-need git; need rustc; need curl; need tar
+need git; need rustc; need curl; need tar; need readlink
 $dry_run || need cargo
 
 repo=$(cd "$repo" 2>/dev/null && git rev-parse --show-toplevel) || die "$repo is not a git checkout"
 home_dir="${CODEX_SHAKE_HOME:-$HOME/.local/share/codex-shake}"
 bin_dir="${CODEX_SHAKE_BIN_DIR:-$HOME/.local/bin}"
+
+if $activate; then
+  require_symlink_or_absent_current
+fi
 
 # ---- resolve commit, version, and tag ----------------------------------------
 if ! sha=$(git -C "$repo" rev-parse --verify --quiet "$commitish^{commit}"); then
@@ -252,6 +295,11 @@ elif [[ -e "$install_dir" ]]; then
   install_note=" (incomplete; replaced)"
 fi
 
+current_display="${current_tag:-<none>}"
+if [[ -e "$home_dir/current" && ! -L "$home_dir/current" ]]; then
+  current_display="<non-symlink>"
+fi
+
 cat <<EOF
 commit        $sha
 version       $version ($version_source)
@@ -265,7 +313,7 @@ outputs       $out
 cargo         CODEX_FORK_RELEASE_TAG=$tag CODEX_FORK_SOURCE_SHA=$sha cargo build --release ${bins[*]}
 bwrap         ${bwrap_note:-not packaged on $target}
 install       $install_dir$install_note
-current       ${current_tag:-<none>}$($activate && printf ' -> %s' "$tag" || printf ' (unchanged; --no-activate)')
+current       ${current_display}$($activate && printf ' -> %s' "$tag" || printf ' (unchanged; --no-activate)')
 EOF
 if $dry_run; then
   exit 0
@@ -436,7 +484,8 @@ fi
 "$install_dir/codex" --version
 
 if $activate; then
-  ln -sfn "$tag" "$home_dir/current"
+  activate_current
+  verify_activated_current
   printf '{\n  "oldTarget": "%s",\n  "newTarget": "%s",\n  "sourceCommit": "%s",\n  "activatedAtUtc": "%s"\n}\n' \
     "$current_tag" "$tag" "$sha12" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$home_dir/last-local-deploy.json"
   say "current: ${current_tag:-<none>} -> $(readlink "$home_dir/current")"

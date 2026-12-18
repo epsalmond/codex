@@ -479,6 +479,25 @@ impl ChatWidget {
                     ThreadItemPayload::Reasoning { id, .. } => Some(id.clone()),
                     _ => None,
                 });
+            // A question missed during the outage can still be answered if it came from
+            // the attached turn and no later ordinary prompt superseded it.
+            let recover_completed_questions = self.thread_stream_disconnected
+                && status == TurnStatus::Completed
+                && latest_turn_id.as_ref() == Some(&turn_id)
+                && (admitted
+                    || recovery.as_ref().is_some_and(|recovery| {
+                        recovery.active_turn == Some(turn_id.as_str())
+                            || recovery.corrected.previously_running.as_deref()
+                                == Some(turn_id.as_str())
+                    }));
+            let last_ordinary_prompt = recover_completed_questions
+                .then(|| {
+                    items.iter().rposition(|entry| {
+                        matches!(&entry.payload, ThreadItemPayload::UserMessage { content, .. }
+                            if crate::async_question_reply::parse_input(content).is_none())
+                    })
+                })
+                .flatten();
             let mut replaying_delegation = false;
             for (item_index, entry) in items.into_iter().enumerate() {
                 let item = entry.payload;
@@ -512,8 +531,11 @@ impl ChatWidget {
                         .insert((turn_id.clone(), item.id().to_owned()));
                 }
                 if self.thread_stream_disconnected
-                    && (entry.completed_at_ms.is_some() || entry.started_at_ms.is_none())
-                    && status == TurnStatus::InProgress
+                    && ((status == TurnStatus::InProgress
+                        && (entry.completed_at_ms.is_some() || entry.started_at_ms.is_none()))
+                        || (recover_completed_questions
+                            && finished
+                            && last_ordinary_prompt.is_none_or(|prompt| item_index > prompt)))
                     && let ThreadItemPayload::AgentMessage {
                         id,
                         questions: Some(questions),
@@ -751,6 +773,9 @@ impl ChatWidget {
                         .into_iter()
                         .map(|reply| reply.question_item_id)
                         .collect::<Vec<_>>();
+                    if self.thread_stream_disconnected {
+                        self.recover_answered_question_drafts(&ids);
+                    }
                     let displayed_answer_changed =
                         self.bottom_pane.question_editor().resolve_answers(&ids);
                     if held {

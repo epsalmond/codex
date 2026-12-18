@@ -906,7 +906,7 @@ async fn picker_height_stays_fixed_while_selection_moves_through_many_agents() -
                 expected,
                 "picker moved at width {width} after {step} key presses:\n{screen}"
             );
-            saw_overflow |= screen.contains("› 30. • Agent 29") && screen.contains("+8 more jobs");
+            saw_overflow |= screen.contains("›     • Agent 29") && screen.contains("+8 more jobs");
             if step == 29 && width == WIDTH {
                 snapshot = Some(screen);
             }

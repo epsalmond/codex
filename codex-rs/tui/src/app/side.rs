@@ -936,6 +936,15 @@ impl App {
                             .is_some_and(|side| side.storage == SideChatStorage::Temporary)))
         });
         if let Some(side_thread_id) = existing {
+            if self.threads.agent_navigation.get(&side_thread_id).is_none() {
+                self.upsert_agent_picker_thread(
+                    side_thread_id,
+                    /*agent_nickname*/ None,
+                    /*agent_role*/ None,
+                    /*is_closed*/ false,
+                );
+                self.sync_agent_picker_thread(side_thread_id);
+            }
             self.select_agent_thread(tui, app_server, side_thread_id)
                 .await?;
             if self.active_thread_id() == Some(side_thread_id) {

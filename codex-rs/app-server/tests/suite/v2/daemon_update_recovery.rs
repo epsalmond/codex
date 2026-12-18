@@ -614,6 +614,206 @@ async fn managed_restart_preserves_child_result_received_during_drain() -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
+#[test_case::test_case(false, false; "finite_job")]
+#[test_case::test_case(true, false; "service")]
+#[test_case::test_case(false, true; "force_finite_job")]
+#[tokio::test]
+async fn managed_shutdown_handles_idle_process_owner(service: bool, force: bool) -> Result<()> {
+    use core_test_support::responses;
+    use std::io::Write;
+
+    let home = TempDir::new()?;
+    let fifo = home.path().join("process-release");
+    assert!(StdCommand::new("mkfifo").arg(&fifo).status()?.success());
+    let mut release_command = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)?;
+
+    let (accept_completion, completion_gate) = oneshot::channel();
+    let (finish_wake, wake_gate) = oneshot::channel();
+    let (mock, _completions) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_function_call(
+                    "owned-native-job",
+                    "exec_command",
+                    &json!({
+                        "cmd": "read -r line < process-release && printf 'terminal result: %s\\n' \"$line\"",
+                        "yield_time_ms": 250,
+                        "work_kind": if service { "service" } else { "task" },
+                    })
+                    .to_string(),
+                ),
+                responses::ev_completed("launch"),
+            ]),
+        }],
+        vec![stream_chunk(/*gate*/ None, "Initial turn is done.")?],
+        vec![
+            StreamingSseChunk {
+                gate: Some(completion_gate),
+                body: responses::sse(vec![
+                    responses::ev_response_created("owned-completion"),
+                    responses::ev_assistant_message("result", "The job finished."),
+                ]),
+            },
+            StreamingSseChunk {
+                gate: Some(wake_gate),
+                body: responses::sse(vec![responses::ev_completed("owned-completion")]),
+            },
+        ],
+    ])
+    .await;
+    create_config_toml(home.path(), mock.uri(), "never")?;
+    let config_path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(
+        config_path,
+        format!(
+            "{config}\n[features]\nasync_process_completion = true\ncode_mode = false\ncode_mode_only = false\n"
+        ),
+    )?;
+    let socket = home.path().join("control/server.sock");
+    let mut server = spawn_server(home.path(), &socket)?;
+    let mut client = connect_daemon_client(
+        &socket,
+        InitializeCapabilities {
+            experimental_api: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let thread = start_thread(
+        &mut client,
+        /*id*/ 2,
+        json!({"cwd":home.path(),"sandbox":"danger-full-access"}),
+    )
+    .await?
+    .thread
+    .id;
+    start_turn(&mut client, /*id*/ 3, &thread).await?;
+    wait_for_turn_completion(&mut client, &thread).await?;
+
+    let result = request(
+        &mut client,
+        /*id*/ 4,
+        "thread/pendingCompletions/list",
+        json!({"threadId":thread}),
+    )
+    .await?;
+    let pending = result["data"].as_array().context("pending completions")?;
+    assert_eq!(
+        pending.len(),
+        1,
+        "exec must yield before shutdown: {result}"
+    );
+    assert_eq!(pending[0]["status"], "running");
+    assert_eq!(pending[0]["isFinite"], !service);
+
+    request_shutdown(&server, &socket).await?;
+    if service {
+        wait_success(&mut server).await?;
+        assert_eq!(mock.requests().await.len(), 2);
+        return Ok(());
+    }
+
+    assert_still_running(
+        &mut server,
+        "the idle owner's finite process keeps drain open",
+    )
+    .await;
+    assert!(
+        request(&mut client, /*id*/ 5, "thread/start", json!({}))
+            .await
+            .expect_err("new work is rejected during the drain")
+            .to_string()
+            .contains("Server is draining")
+    );
+    if force {
+        request_shutdown(&server, &socket).await?;
+        wait_success(&mut server).await?;
+        assert_eq!(mock.requests().await.len(), 2);
+        return Ok(());
+    }
+
+    writeln!(release_command, "from-fifo")?;
+    wait_for_requests(&mock, /*count*/ 3).await?;
+    let requests = mock.requests().await;
+    let wake: serde_json::Value = serde_json::from_slice(&requests[2])?;
+    assert!(
+        wake["input"]
+            .to_string()
+            .contains("terminal result: from-fifo"),
+        "{wake}"
+    );
+    let result = request(
+        &mut client,
+        /*id*/ 6,
+        "thread/pendingCompletions/list",
+        json!({"threadId":thread}),
+    )
+    .await?;
+    assert_eq!(result["data"][0]["status"], "ready");
+    assert_still_running(
+        &mut server,
+        "the retained result keeps drain open until accepted",
+    )
+    .await;
+    accept_completion.send(()).expect("completion gate");
+    // The stream emits this item after processing response.created, which accepts the result.
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let frame = client.next().await.context("socket closed")??;
+            let Message::Text(text) = frame else { continue };
+            let message: serde_json::Value = serde_json::from_str(&text)?;
+            if message["method"] == "item/completed"
+                && message["params"]["threadId"] == thread
+                && message["params"]["item"]["text"] == "The job finished."
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("wake did not process model acceptance")??;
+    let result = request(
+        &mut client,
+        /*id*/ 7,
+        "thread/pendingCompletions/list",
+        json!({"threadId":thread}),
+    )
+    .await?;
+    assert_eq!(result["data"], json!([]), "the model accepted the result");
+    assert_still_running(
+        &mut server,
+        "the wake turn keeps drain open after acceptance",
+    )
+    .await;
+    finish_wake.send(()).expect("wake gate");
+    wait_success(&mut server).await
+}
+
+#[cfg(unix)]
+async fn wait_for_turn_completion(
+    websocket: &mut WebSocketStream<UnixStream>,
+    thread: &str,
+) -> Result<()> {
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let frame = websocket.next().await.context("socket closed")??;
+            let Message::Text(text) = frame else { continue };
+            let message: serde_json::Value = serde_json::from_str(&text)?;
+            if message["method"] == "turn/completed" && message["params"]["threadId"] == thread {
+                assert_eq!(message["params"]["turn"]["status"], "completed");
+                return Ok(());
+            }
+        }
+    })
+    .await?
+}
+
 async fn wait_success(server: &mut Child) -> Result<()> {
     anyhow::ensure!(
         timeout(Duration::from_secs(10), server.wait())

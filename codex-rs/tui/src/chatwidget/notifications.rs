@@ -20,7 +20,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn maybe_post_pending_notification(&mut self, tui: &mut crate::tui::Tui) {
-        if let Some(notif) = self.pending_notification.take() {
+        if let Some(notif) = self.pending_notification.take()
+            && (!matches!(notif, Notification::AsyncQuestion { .. })
+                || self.has_actionable_async_questions())
+        {
             tui.notify(notif.display());
         }
     }

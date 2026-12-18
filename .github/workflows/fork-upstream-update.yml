@@ -101,18 +101,29 @@ jobs:
           set -euo pipefail
           deployments=$(mktemp)
           gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/deployments?environment=upstream-release&per_page=100" \
-            --jq ".[] | select(.payload.schema_version == 2 and .payload.recovery_kind == \"merge_conflict\" and .payload.upstream_sha == \"$UPSTREAM_SHA\" and .payload.fork_sha == \"$FORK_SHA\") | .id" \
-            > "$deployments"
+            "repos/${GITHUB_REPOSITORY}/deployments?environment=upstream-release&sha=${FORK_SHA}&per_page=100" \
+            | jq -r --arg upstream_sha "$UPSTREAM_SHA" --arg fork_sha "$FORK_SHA" '
+                .[]
+                | select(
+                    (.payload | type) == "object"
+                    and .payload.upstream_sha == $upstream_sha
+                    and .payload.fork_sha == $fork_sha
+                    and (
+                      (.payload.schema_version == 2 and .payload.recovery_kind == "merge_conflict")
+                      or (.payload.schema_version == 3 and .payload.recovery_kind == "validation_failure")
+                    )
+                  )
+                | .id
+              ' > "$deployments"
           if [[ -s "$deployments" ]]; then
             deployment_id=$(sort -n "$deployments" | tail -n 1)
-            echo "conflict handoff already exists for $UPSTREAM_TAG at $FORK_SHA: $deployment_id"
+            echo "recovery handoff already exists for $UPSTREAM_TAG at $FORK_SHA: $deployment_id"
             # Red when the local processor reported failure or never finished,
             # so a stuck sync surfaces as failed scheduled runs.
             gh api "repos/${GITHUB_REPOSITORY}/deployments/$deployment_id" \
               > "$RUNNER_TEMP/handoff-deployment.json"
-            gh api "repos/${GITHUB_REPOSITORY}/deployments/$deployment_id/statuses?per_page=100" \
-              > "$RUNNER_TEMP/handoff-statuses.json"
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/deployments/$deployment_id/statuses?per_page=100" \
+              | jq -s 'add // []' > "$RUNNER_TEMP/handoff-statuses.json"
             bash .github/scripts/fork-recovery-handoff-status.sh \
               --deployment "$RUNNER_TEMP/handoff-deployment.json" \
               --statuses "$RUNNER_TEMP/handoff-statuses.json"

@@ -3028,9 +3028,11 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         }
 
         // Cold-resume the persisted V2 root so its children are registered before selection.
+        // Disable the fork's default MultiAgentV2 override so the persisted V1 child stays V1.
+        app.config.features.disable(Feature::MultiAgentV2)?;
         std::fs::write(
             app.config.codex_home.join("config.toml"),
-            "thread_unload_delay_secs = 0\n",
+            "thread_unload_delay_secs = 0\n[features]\nmulti_agent_v2 = false\n",
         )?;
         let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(
             &app.config,
@@ -4146,7 +4148,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     // Both pane footers should fit the same way on Unix and Windows.
     std::fs::write(
         &app.local_settings.user_config_path,
-        "[tui]\nstatus_line = ['model-with-reasoning', 'thread-name']\n",
+        "[tui]\nresume_cwd = 'session'\nstatus_line = ['model-with-reasoning', 'thread-name']\n",
     )?;
     let config = app.chat_widget.config_ref().clone();
     let model =
@@ -4155,7 +4157,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         config.codex_home.join("config.toml"),
         // Each thread reloads this footer. Omit the platform-specific working directory.
         format!(
-            "openai_base_url = '{}/v1'\ndefault_permissions = ':workspace'\n[permissions.side-reader]\nextends = ':read-only'\n[tui]\nstatus_line = ['model-with-reasoning']",
+            "openai_base_url = '{}/v1'\ndefault_permissions = ':workspace'\n[permissions.side-reader]\nextends = ':read-only'\n[tui]\nresume_cwd = 'session'\nstatus_line = ['model-with-reasoning']",
             model.uri()
         ),
     )?;

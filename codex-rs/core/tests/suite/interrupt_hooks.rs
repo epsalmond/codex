@@ -89,6 +89,7 @@ fn read_interrupt_hook_inputs(home: &Path) -> Result<Vec<Value>> {
 async fn build_test(server: &MockServer, system_message: Option<&str>) -> Result<TestCodex> {
     let system_message = system_message.map(str::to_string);
     test_codex()
+        .keep_polling_tools()
         .with_model("gpt-5.4")
         .with_pre_build_hook(move |home| {
             write_interrupt_hook(home, system_message.as_deref())

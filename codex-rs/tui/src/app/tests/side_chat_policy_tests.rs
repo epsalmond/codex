@@ -667,7 +667,7 @@ async fn pending_scrollback_switch_keeps_pasted_input_in_the_source_draft() -> R
     insta::assert_snapshot!(normalize_snapshot_paths(attaching.trim()), @"
     › Check the build
 
-      gpt-test default · /tmp/project
+      gpt-test · /tmp/project
       Switching chats… · esc to cancel
     ");
 

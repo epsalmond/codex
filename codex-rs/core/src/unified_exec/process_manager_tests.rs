@@ -1171,3 +1171,44 @@ async fn service_and_task_polling_capabilities_preserve_tty_and_compatibility_ex
         }
     }
 }
+
+#[tokio::test]
+async fn open_session_with_sandbox_aborts_cancelled_resumable_start_before_launch() {
+    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let session = Arc::new(session);
+    let turn = Arc::new(turn);
+    let cancellation_token = CancellationToken::new();
+    cancellation_token.cancel();
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        crate::session::step_context::StepContext::for_test(Arc::clone(&turn)),
+        cancellation_token,
+        "call-cancelled-before-launch".to_string(),
+    );
+    let environment = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .expect("default environment");
+    let prepared = ParsedExecCommand::parse(
+        r#"{"cmd":"echo should-not-run"}"#,
+        &session,
+        &context.step_context,
+        environment,
+    )
+    .expect("parse command")
+    .prepare(ExecCommandLifetime::Interactive)
+    .expect("prepare command");
+    let manager = &session.services.unified_exec_manager;
+    let process_id = manager.allocate_process_id().await;
+    let request = ExecCommandRequest {
+        title: None,
+        work_kind: crate::unified_exec::NativeWorkKind::Task,
+        prepared,
+        process_id,
+        network: None,
+    };
+
+    let result = manager.open_session_with_sandbox(&request, &context).await;
+    manager.release_process_id(process_id).await;
+    assert!(matches!(result, Err(UnifiedExecError::Cancelled)));
+}

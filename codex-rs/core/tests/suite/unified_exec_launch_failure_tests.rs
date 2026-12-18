@@ -121,6 +121,7 @@ async fn interrupt_during_decline_stops_running_sibling_and_preserves_completed_
     extensions.turn_lifecycle_contributor(gate.clone());
     extensions.tool_lifecycle_contributor(results.clone());
     let test = test_codex()
+        .keep_polling_tools()
         .with_extensions(Arc::new(extensions.build()))
         .with_cloud_config_bundle(
             CloudConfigBundleFixture::loader_with_enterprise_requirement(

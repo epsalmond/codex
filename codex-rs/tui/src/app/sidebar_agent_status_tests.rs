@@ -955,3 +955,86 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_agent_picker_refresh_preserves_pending_link_for_follow_up_and_confirmed_agents()
+-> color_eyre::Result<()> {
+    use crate::app::owned_transcript::tests::attach_thread;
+    use crate::app::sidebar_subagents::PendingLink;
+    use crate::app::tests::make_test_app_with_channels;
+
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let config = app.chat_widget.config_ref().clone();
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    let backend = server.backend_id();
+    let root = ThreadId::new();
+    let unconfirmed = ThreadId::new();
+    let confirmed = ThreadId::new();
+    attach_thread(&mut app, root);
+    app.primary_thread_id = Some(root);
+
+    // 1. An unconfirmed link waits for a queued follow-up refresh even if the first refresh errors.
+    let request = app
+        .threads
+        .agent_navigation
+        .begin_picker_refresh(root)
+        .expect("start discovery");
+    assert!(app.threads.agent_navigation.queue_picker_refresh(root));
+    app.sidebar_mut().agents.pending_link = Some(PendingLink {
+        backend,
+        source: root,
+        agent: unconfirmed,
+    });
+    let resolved = app.apply_agent_picker_thread_refresh(
+        &server,
+        root,
+        request,
+        app.threads.agent_navigation.status_revision_snapshot(),
+        Err("transient thread/list failure".into()),
+    );
+    assert!(resolved.is_none());
+    assert_eq!(
+        app.sidebar()
+            .expect("sidebar")
+            .agents
+            .pending_link
+            .as_ref()
+            .map(|link| link.agent),
+        Some(unconfirmed),
+        "failed refresh must preserve unconfirmed pending_link when follow-up is queued"
+    );
+
+    // 2. An already-confirmed link still resolves even if the refresh errors.
+    app.confirm_sidebar_agent(root, confirmed);
+    let follow_up = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let crate::app_event::AppEvent::AgentPickerThreadsLoaded { request_id, .. } =
+                events.recv().await.expect("app event channel")
+            {
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("follow-up refresh completes");
+    app.sidebar_mut().agents.pending_link = Some(PendingLink {
+        backend,
+        source: root,
+        agent: confirmed,
+    });
+    let resolved = app.apply_agent_picker_thread_refresh(
+        &server,
+        root,
+        follow_up,
+        app.threads.agent_navigation.status_revision_snapshot(),
+        Err("transient thread/list failure".into()),
+    );
+    assert_eq!(
+        resolved.as_ref().map(|link| link.agent),
+        Some(confirmed),
+        "failed refresh must still return an already-confirmed pending_link"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}

@@ -1,4 +1,6 @@
 mod completion_delivery;
+mod finite_work;
+pub(crate) use finite_work::FiniteWorkHold;
 mod managed;
 pub use completion_delivery::CompletionDeliveryInhibition;
 mod model_catalog;
@@ -695,6 +697,7 @@ pub(crate) struct ThreadManagerState {
     pub(crate) threads: Arc<ThreadRegistry>,
     guardian_policy_loader: Option<Arc<dyn GuardianPolicyLoader>>,
     pub(crate) completion_delivery: completion_delivery::CompletionDeliveryGates,
+    pub(crate) finite_work_count: tokio::sync::watch::Sender<usize>,
     shared_thread_instructions: shared_instructions::SharedThreadInstructionsProviders,
     thread_created_tx: broadcast::Sender<ThreadId>,
     thread_id_generator: ThreadIdGenerator,
@@ -834,6 +837,7 @@ impl ThreadManager {
                 threads: Arc::new(ThreadRegistry::default()),
                 guardian_policy_loader: None,
                 completion_delivery: Default::default(),
+                finite_work_count: Default::default(),
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),
@@ -1084,6 +1088,7 @@ impl ThreadManager {
                 threads: Arc::new(ThreadRegistry::default()),
                 guardian_policy_loader: None,
                 completion_delivery: Default::default(),
+                finite_work_count: Default::default(),
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),

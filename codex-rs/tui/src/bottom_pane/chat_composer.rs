@@ -5823,6 +5823,7 @@ mod tests {
                     "PR #20252".to_string(),
                 )],
                 /*use_theme_colors*/ false,
+                /*compact*/ false,
                 /*thread_id*/ None,
                 Some(url),
             )

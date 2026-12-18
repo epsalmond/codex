@@ -12920,7 +12920,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             image: ImageReference::Inline {
                 image_url: image_url.clone(),
             },
-            detail: Some(ImageDetail::High),
+            detail: Some(ImageDetail::Low),
         },
     ];
     let submission = submit_steer_only(
@@ -12956,7 +12956,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
                 image: ImageReference::Inline {
                     image_url: image_url.clone(),
                 },
-                detail: Some(ImageDetail::Original),
+                detail: Some(ImageDetail::High),
             },
         ],
         phase: None,

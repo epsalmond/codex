@@ -508,22 +508,18 @@ pub(crate) fn resize_image(
         return Ok(None);
     }
 
-    let (effective_detail, image_mode) = if mode.unified_budget {
-        (
+    let (effective_detail, image_mode) = match detail {
+        None | Some(ImageDetail::Auto | ImageDetail::High) => {
+            (ImageDetailSetting::High, PromptImageMode::HIGH_DETAIL)
+        }
+        Some(ImageDetail::Original) => (
             ImageDetailSetting::Original,
             PromptImageMode::ORIGINAL_DETAIL,
-        )
-    } else {
-        match detail {
-            None | Some(ImageDetail::Auto | ImageDetail::High) => {
-                (ImageDetailSetting::High, PromptImageMode::HIGH_DETAIL)
-            }
-            Some(ImageDetail::Original) => (
-                ImageDetailSetting::Original,
-                PromptImageMode::ORIGINAL_DETAIL,
-            ),
-            Some(ImageDetail::Low) => return Err(ImagePreparationError::UnsupportedLowDetail),
+        ),
+        Some(ImageDetail::Low) if mode.unified_budget => {
+            (ImageDetailSetting::High, PromptImageMode::HIGH_DETAIL)
         }
+        Some(ImageDetail::Low) => return Err(ImagePreparationError::UnsupportedLowDetail),
     };
     let encoded = load_data_url_for_prompt(image_url, image_mode, mode.decoder)?;
     let resize = ((encoded.source_width, encoded.source_height) != (encoded.width, encoded.height))
@@ -536,7 +532,10 @@ pub(crate) fn resize_image(
     if mode.unified_budget {
         // Preserve accurate context-window accounting while older transports still require an
         // image detail field. Responses Lite removes this compatibility hint before sending.
-        *detail = Some(ImageDetail::Original);
+        *detail = Some(match effective_detail {
+            ImageDetailSetting::Original => ImageDetail::Original,
+            ImageDetailSetting::High => ImageDetail::High,
+        });
     }
     Ok(Some(PreparedInlineImage {
         encoded,

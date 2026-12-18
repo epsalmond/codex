@@ -37,14 +37,64 @@ shell_quote() {
   escaped=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
   printf "'%s'" "$escaped"
 }
-need curl; need tar
+need curl; need tar; need readlink
+
+require_symlink_or_absent_current() {
+  current_path="$home_dir/current"
+  if [ -e "$current_path" ] && [ ! -L "$current_path" ]; then
+    die "$current_path exists and is not a symlink; move or remove it before installing"
+  fi
+}
+
+activate_current() {
+  current_path="$home_dir/current"
+  tmp_link="$home_dir/.current.tmp.$$"
+  require_symlink_or_absent_current
+  rm -f "$tmp_link"
+  ln -s "$tag" "$tmp_link"
+  if mv -Tf "$tmp_link" "$current_path" 2>/dev/null; then
+    :
+  elif mv -hf "$tmp_link" "$current_path" 2>/dev/null; then
+    :
+  else
+    rm -f "$tmp_link"
+    require_symlink_or_absent_current
+    ln -sfn "$tag" "$current_path"
+  fi
+  rm -f "$tmp_link"
+}
+
+verify_activated_current() {
+  current_path="$home_dir/current"
+  [ -L "$current_path" ] ||
+    die "activation failed: $current_path is not a symlink"
+  activated_target=$(readlink "$current_path" 2>/dev/null || true)
+  [ "$activated_target" = "$tag" ] ||
+    die "activation failed: $current_path points to '${activated_target:-<none>}', expected '$tag'"
+  [ -x "$current_path/codex" ] ||
+    die "activation failed: $current_path/codex is not executable"
+  if ! activated_version=$("$current_path/codex" --version 2>/dev/null) ||
+    [ -z "$activated_version" ]; then
+    die "activation failed: $current_path/codex --version failed"
+  fi
+  if [ -n "$version" ] && [ "$activated_version" != "$version" ]; then
+    die "activation failed: $current_path/codex reported '$activated_version', expected '$version'"
+  fi
+  activated_tag=$(printf '%s\n' "$activated_version" | awk '/^Release tag: / { print substr($0, 14); exit }')
+  if [ -n "$activated_tag" ] && [ "$activated_tag" != "$tag" ]; then
+    die "activation failed: $current_path/codex reported release tag '$activated_tag', expected '$tag'"
+  fi
+  version=$activated_version
+}
+
+require_symlink_or_absent_current
 
 # Capture the installed baseline before current is repointed. The symlink is
 # installer-owned. Read the executable's embedded build identity now, while it
 # still names the previous package (never a running session's version).
 previous_tag=""
 previous_version=""
-if [ -x "$home_dir/current/codex" ] && command -v readlink >/dev/null 2>&1; then
+if [ -L "$home_dir/current" ] && [ -x "$home_dir/current/codex" ]; then
   previous_target=$(readlink "$home_dir/current" 2>/dev/null || true)
   previous_tag=${previous_target##*/}
   previous_version=$("$home_dir/current/codex" --version 2>/dev/null || true)
@@ -346,8 +396,8 @@ fi
 version=$("$install_dir/codex" --version 2>/dev/null || true)
 
 # ---- point current + wrapper at it ------------------------------------------
-# -n replaces an existing symlink instead of descending into its target.
-ln -sfn "$tag" "$home_dir/current"
+activate_current
+verify_activated_current
 
 mkdir -p "$bin_dir"
 wrapper="$bin_dir/codex-shake"

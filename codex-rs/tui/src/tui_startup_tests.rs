@@ -68,17 +68,31 @@ fn startup_preserves_typeahead_and_discards_buffered_action_key_after_first_draw
     let boundary_consumed = signals.path().join("boundary-consumed");
     let control_ready = signals.path().join("control-ready");
     let control_queued = signals.path().join("control-queued");
-    let mut child = Command::new(std::env::current_exe().expect("current test binary"))
-        .arg("--exact")
-        .arg(STARTUP_INPUT_CHILD_TEST)
-        .arg("--ignored")
-        .arg("--nocapture")
-        .env("CODEX_TUI_STARTUP_INPUT_PTY_DIR", signals.path())
-        .stdin(Stdio::from(slave.try_clone().expect("clone pty slave")))
-        .stdout(Stdio::from(slave))
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn startup input pty child");
+    use std::os::unix::process::CommandExt;
+
+    let mut child = {
+        let mut command = Command::new(std::env::current_exe().expect("current test binary"));
+        command
+            .arg("--exact")
+            .arg(STARTUP_INPUT_CHILD_TEST)
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("CODEX_TUI_STARTUP_INPUT_PTY_DIR", signals.path())
+            .stdin(Stdio::from(slave.try_clone().expect("clone pty slave")))
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::piped());
+        // Detach any inherited controlling terminal so crossterm reads the test PTY's size.
+        // Safety: `setsid` is async-signal-safe in the pre-exec child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().expect("spawn startup input pty child")
+    };
     let mut output = master.try_clone().expect("clone pty output reader");
     let output_reader = std::thread::spawn(move || {
         let mut captured = Vec::new();

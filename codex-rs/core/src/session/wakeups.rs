@@ -78,6 +78,9 @@ impl Session {
     }
 
     pub(crate) async fn emit_agent_wakeups_updated(&self) {
+        self.services
+            .async_completions
+            .release_ready_root_drain_holds_if_paused(self);
         let paused = self.input_queue.wakeups_paused();
         let queued_results = if paused {
             self.input_queue.trigger_turn_mailbox_count().await

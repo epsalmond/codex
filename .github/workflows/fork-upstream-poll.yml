@@ -5,6 +5,11 @@ name: fork-upstream-poll
 # signal consumed by the management-plane webhook forwarder. See
 # epsalmond/management-plane#999.
 #
+# After any dispatch, this workflow also inspects upstream-release deployments
+# for current main via .github/scripts/fork-recovery-handoff-status.sh so
+# failed or stalled v2/v3 recovery handoffs turn the poll red instead of
+# silently staying green (epsalmond/management-plane#1865).
+#
 # IMPORTANT (delivery path): routine updates use `workflow_dispatch` because
 # pushes and deployments made with GITHUB_TOKEN do not start Actions runs.
 # On an actual merge conflict, the updater creates a `deployment` event with
@@ -37,6 +42,7 @@ env:
 permissions:
   actions: write
   contents: read
+  deployments: read
 
 jobs:
   poll:
@@ -159,3 +165,55 @@ jobs:
             --field "upstream_sha=$UPSTREAM_SHA" \
             --field "fork_sha=$FORK_SHA"
           echo "dispatched upstream merge for $UPSTREAM_TAG ($UPSTREAM_SHA) from $FORK_SHA; poll run: $run_url"
+
+      - name: Check out recovery handoff status helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            .github/scripts
+          persist-credentials: false
+
+      - name: Check recovery handoffs for current main
+        shell: bash
+        env:
+          FORK_SHA: ${{ steps.fork.outputs.sha }}
+        run: |
+          set -euo pipefail
+          deployments_file="$RUNNER_TEMP/fork-deployments.json"
+          selected_file="$RUNNER_TEMP/selected-deployments.json"
+          entries_file="$RUNNER_TEMP/handoff-entries.ndjson"
+          handoffs_file="$RUNNER_TEMP/fork-handoffs.json"
+
+          gh api --paginate \
+            "repos/${FORK_REPO}/deployments?environment=upstream-release&sha=${FORK_SHA}&per_page=100" \
+            | jq -s 'add // []' > "$deployments_file"
+
+          jq --arg fork_sha "$FORK_SHA" '
+            [
+              .[]
+              | select((.payload | type) == "object" and .payload.fork_sha == $fork_sha)
+            ]
+            | group_by([(.payload.upstream_sha // ""), .payload.fork_sha])
+            | map(max_by(.id))
+          ' "$deployments_file" > "$selected_file"
+
+          : > "$entries_file"
+          while IFS= read -r deployment_json; do
+            [[ -n "$deployment_json" ]] || continue
+            deployment_id=$(jq -r '.id' <<<"$deployment_json")
+            dep_file="$RUNNER_TEMP/handoff-deployment.json"
+            stat_file="$RUNNER_TEMP/handoff-statuses.json"
+            printf '%s\n' "$deployment_json" > "$dep_file"
+            gh api --paginate \
+              "repos/${FORK_REPO}/deployments/${deployment_id}/statuses?per_page=100" \
+              | jq -s 'add // []' > "$stat_file"
+            jq -n --slurpfile d "$dep_file" --slurpfile s "$stat_file" \
+              '{deployment: $d[0], statuses: $s[0]}' >> "$entries_file"
+          done < <(jq -c '.[]' "$selected_file")
+
+          jq -s '.' "$entries_file" > "$handoffs_file"
+
+          bash .github/scripts/fork-recovery-handoff-status.sh \
+            --fork-sha "$FORK_SHA" \
+            --handoffs "$handoffs_file"

@@ -334,6 +334,290 @@ async fn pending_work_inspection_excludes_service_records(ready: bool) {
     store.retire();
 }
 
+#[test_case::test_case(true; "rejected_start")]
+#[test_case::test_case(false; "publication_after_interrupt")]
+#[tokio::test]
+async fn paused_root_completion_releases_daemon_drain_hold(reject_start: bool) {
+    use crate::agent::control::WorkKind;
+    use crate::session::async_completion::CompletionStatus;
+
+    let (home, mut config) = test_config().await;
+    config.features.enable(Feature::MultiAgentV2).unwrap();
+    config
+        .features
+        .enable(Feature::AsyncProcessCompletion)
+        .unwrap();
+    config.multi_agent_v2.agent_polling = AgentPolling::Disabled;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    let (root_id, root) = harness.start_thread().await;
+    let session = &root.session;
+    let runtime = &session.services.local_agent_runtime;
+    runtime.enable_wake_mode();
+    let turn = session.new_default_turn().await;
+    assert_eq!(turn.multi_agent_version, MultiAgentVersion::V2);
+    assert!(turn.agent_assignment.get().is_none());
+
+    let mut finite_work = harness.manager.subscribe_finite_work_count();
+    let work = runtime
+        .reserve_owned_work(session, &turn, "native", WorkKind::Task, None)
+        .expect("reserve finite work");
+    work.mark_started();
+    work.mark_yielded(true);
+    let store = &session.services.async_completions;
+    let mut reservation = store
+        .reserve_with_lifecycle(root_id, &turn, "native", 42, None, &work)
+        .expect("reserve async completion");
+    let publisher = reservation.register();
+    drop(reservation);
+    assert_eq!(*finite_work.borrow_and_update(), 1);
+
+    if !reject_start {
+        session.pause_wakeups_for_interrupt().await;
+        assert!(session.input_queue.wakeups_paused());
+        assert_eq!(*finite_work.borrow_and_update(), 1);
+    }
+    publisher.publish(
+        CompletionStatus::Exited(0),
+        b"retained",
+        /*omitted_bytes*/ 0,
+    );
+    work.mark_terminal();
+    timeout(
+        Duration::from_secs(5),
+        finite_work.wait_for(|count| *count == 0),
+    )
+    .await
+    .expect("an explicit-only result releases the daemon drain hold")
+    .expect("manager keeps the count available");
+    assert!(session.input_queue.wakeups_paused());
+    assert_eq!(
+        session.input_queue.automatic_starts_suppressed(),
+        reject_start
+    );
+    assert!(store.has_ready(root_id, None));
+    assert_eq!(store.published_texts().len(), 1);
+}
+
+#[tokio::test]
+async fn interrupted_wake_child_retires_finished_command_after_report_acceptance() {
+    use crate::agent::control::AssignmentPhase;
+    use crate::agent::control::TurnEndDisposition;
+    use crate::agent::control::WorkKind;
+    use crate::session::async_completion::CompletionDrain;
+    use crate::session::async_completion::CompletionStatus;
+    use codex_protocol::protocol::TurnAbortReason;
+
+    let (home, mut config) = test_config().await;
+    config.features.enable(Feature::MultiAgentV2).unwrap();
+    config
+        .features
+        .enable(Feature::AsyncProcessCompletion)
+        .unwrap();
+    config.multi_agent_v2.agent_polling = AgentPolling::Disabled;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    let (_, root) = harness.start_thread().await;
+    let runtime = root.session.services.local_agent_runtime.clone();
+    runtime.enable_wake_mode();
+    let parent_turn = root.session.new_default_turn().await;
+    let parent_assignment = runtime
+        .begin_wake_assignment_for_turn(
+            root.session.thread_id(),
+            &root.session_source,
+            &parent_turn.sub_id,
+            /*allow_new_generation*/ true,
+        )
+        .expect("root wake assignment starts")
+        .expect("wake mode binds root");
+    let control = runtime.control(root.session.session_id());
+
+    let child_source = thread_spawn_source(
+        root.session.thread_id,
+        &root.session_source,
+        next_thread_spawn_depth(&root.session_source),
+        /*agent_role*/ None,
+        Some("interrupted_cmd".to_string()),
+    )
+    .expect("child source");
+    let child = control
+        .spawn_agent_with_metadata(
+            harness.config.clone(),
+            text_input("hello child"),
+            child_source,
+            SpawnAgentOptions {
+                request_country: root.config_snapshot().await.request_country,
+                parent_thread_id: Some(root.session.thread_id),
+                parent_turn_id: Some(parent_turn.sub_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn wake child");
+    let child_thread = harness.manager.get_thread(child.thread_id).await.unwrap();
+    // Stop the fixture's unmocked initial turn so this test drives one deterministic assignment.
+    child_thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    if let Some(initial) = runtime.current_wake_assignment(child.thread_id) {
+        runtime.wake_coordinator.cancel_assignment(&initial);
+    }
+    let child_turn = child_thread.session.new_default_turn().await;
+    let child_assignment = runtime
+        .begin_wake_assignment_for_turn(
+            child.thread_id,
+            &child_thread.session_source,
+            &child_turn.sub_id,
+            /*allow_new_generation*/ true,
+        )
+        .expect("child wake assignment starts")
+        .expect("wake mode binds child");
+    child_turn
+        .agent_assignment
+        .set(child_assignment.clone())
+        .expect("bind child assignment to turn");
+
+    let mut finite_work_count = harness.manager.subscribe_finite_work_count();
+    assert_eq!(*finite_work_count.borrow_and_update(), 0);
+
+    // Reserve and yield a finite background command under the child's wake assignment.
+    let work = runtime
+        .reserve_owned_work(
+            &child_thread.session,
+            &child_turn,
+            "sleep-cmd",
+            WorkKind::Task,
+            None,
+        )
+        .expect("reserve finite work");
+    work.mark_started();
+    work.mark_yielded(true);
+    let store = &child_thread.session.services.async_completions;
+    let mut reservation = store
+        .reserve_with_lifecycle(child.thread_id, &child_turn, "sleep-cmd", 42, None, &work)
+        .expect("reserve async completion");
+    reservation.set_command("sleep 12 && printf 'done\\n'");
+    let publisher = reservation.register();
+    drop(reservation);
+
+    assert!(finite_work_count.has_changed().unwrap());
+    assert_eq!(*finite_work_count.borrow_and_update(), 1);
+
+    // Interrupt the child while the yielded command is still running and accept the report.
+    assert_eq!(
+        runtime
+            .classify_wake_turn_end(
+                &child_assignment,
+                &child_turn.sub_id,
+                TurnEndDisposition::Interrupted,
+            )
+            .await,
+        Ok(AssignmentPhase::Interrupted)
+    );
+    child_thread.session.mark_interrupted();
+    *child_thread.session.active_turn.lock().await = None;
+    assert!(runtime.publish_interrupted_assignment(
+        &child_assignment,
+        &child_turn.sub_id,
+        child.metadata.agent_path.clone().expect("child agent path"),
+        /*note*/ None,
+    ));
+
+    let report = runtime
+        .claim_next_report_for_delivery(&parent_assignment)
+        .expect("interruption report published to parent");
+    assert!(
+        report
+            .communication
+            .content
+            .to_lowercase()
+            .contains("interrupted")
+    );
+    let report_id = report.id.clone();
+    assert!(report.mark_enqueued());
+    assert!(
+        runtime.acknowledge_terminal_report_mailbox_delivery(&report_id, root.session.thread_id())
+    );
+    assert!(runtime.mark_wake_report_recorded(&report_id));
+    assert_eq!(
+        runtime.accept_wake_reports(&parent_assignment, &[report_id]),
+        1
+    );
+    assert_eq!(runtime.current_wake_assignment(child.thread_id), None);
+
+    assert_eq!(*finite_work_count.borrow_and_update(), 1);
+
+    // While the command is still running, preserve it in pending_work and block idle close.
+    let summary = runtime.agent_pending_work(child.thread_id).await.unwrap();
+    assert_eq!(summary.count, 1);
+    assert_eq!(
+        summary.jobs[0].command.as_deref(),
+        Some("sleep 12 && printf 'done\\n'")
+    );
+    assert!(!summary.jobs[0].ready);
+    let pending = child_thread.list_pending_completions().await;
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].ready);
+    assert!(!pending[0].wakes_owner);
+    assert!(!runtime.agent_is_idle_for_close(child.thread_id).await);
+    let closed = close_idle(&root).await;
+    assert_eq!(closed["closed"], serde_json::json!([]));
+
+    // Let the running command finish: no eligible turn can consume it, so it retires cleanly
+    // and notifies status subscribers.
+    let mut pending_changes = child_thread.subscribe_pending_completions();
+    pending_changes.borrow_and_update();
+    publisher.publish(CompletionStatus::Exited(0), b"done\n", 0);
+    work.mark_terminal();
+    drop(work);
+
+    assert!(pending_changes.has_changed().unwrap());
+    assert!(finite_work_count.has_changed().unwrap());
+    assert_eq!(*finite_work_count.borrow_and_update(), 0);
+    let summary = runtime.agent_pending_work(child.thread_id).await.unwrap();
+    assert_eq!(summary.count, 0);
+    assert!(summary.jobs.is_empty());
+    assert!(child_thread.list_pending_completions().await.is_empty());
+    assert!(!runtime.has_live_owned_work(child.thread_id));
+    assert!(runtime.agent_is_idle_for_close(child.thread_id).await);
+
+    // A later assignment on the same child cannot see the retired old result.
+    let followup_turn = child_thread.session.new_default_turn().await;
+    let followup_assignment = runtime
+        .begin_wake_assignment_for_turn(
+            child.thread_id,
+            &child_thread.session_source,
+            &followup_turn.sub_id,
+            /*allow_new_generation*/ true,
+        )
+        .expect("followup child assignment starts")
+        .expect("wake mode binds followup child");
+    followup_turn
+        .agent_assignment
+        .set(followup_assignment.clone())
+        .expect("bind followup assignment");
+    assert_eq!(
+        CompletionDrain::for_original_input(&child_thread.session_source, &[]),
+        CompletionDrain::ExactAssignment
+    );
+    assert!(store.published_texts().is_empty());
+    assert_eq!(
+        runtime
+            .classify_wake_turn_end(
+                &followup_assignment,
+                &followup_turn.sub_id,
+                TurnEndDisposition::Succeeded,
+            )
+            .await,
+        Ok(AssignmentPhase::Completed)
+    );
+
+    // Idle cleanup now closes the interrupted child cleanly.
+    let closed = close_idle(&root).await;
+    assert_eq!(closed["closed"][0]["agent_name"], "/root/interrupted_cmd");
+    assert_eq!(closed["failed"], serde_json::json!([]));
+    assert_thread_not_loaded(&harness.manager, child.thread_id).await;
+}
+
 async fn close_idle(root: &CodexThread) -> serde_json::Value {
     use crate::tools::context::ToolCallSource;
     use crate::tools::context::ToolInvocation;

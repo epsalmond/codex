@@ -77,9 +77,10 @@ impl StatusLineAccent {
             | StatusLineItem::SessionId
             | StatusLineItem::LastResponseClock
             | StatusLineItem::Profile => Self::Metadata,
-            StatusLineItem::FastMode | StatusLineItem::Daybreak | StatusLineItem::RawOutput => {
-                Self::Mode
-            }
+            StatusLineItem::FastMode
+            | StatusLineItem::Daybreak
+            | StatusLineItem::RawOutput
+            | StatusLineItem::Compact => Self::Mode,
             StatusLineItem::Permissions => Self::Mode,
             StatusLineItem::ApprovalMode => Self::Mode,
             StatusLineItem::ThreadName
@@ -117,6 +118,7 @@ impl StatusLineAccent {
 pub(crate) fn status_line_from_segments<I>(
     segments: I,
     use_theme_colors: bool,
+    compact: bool,
     thread_id: Option<ThreadId>,
     pull_request_url: Option<&str>,
 ) -> Option<HyperlinkLine>
@@ -126,6 +128,7 @@ where
     status_line_from_segments_with_resolver(
         segments,
         use_theme_colors,
+        compact,
         thread_id,
         pull_request_url,
         |accent| foreground_style_for_scopes(accent.scopes()),
@@ -135,6 +138,7 @@ where
 fn status_line_from_segments_with_resolver<I, F>(
     segments: I,
     use_theme_colors: bool,
+    compact: bool,
     thread_id: Option<ThreadId>,
     pull_request_url: Option<&str>,
     theme_style_for_accent: F,
@@ -144,12 +148,13 @@ where
     F: Fn(StatusLineAccent) -> Option<Style>,
 {
     let mut line = HyperlinkLine::default();
+    let separator = if compact { " " } else { STATUS_LINE_SEPARATOR };
     for (item, mut text) in segments {
         // Paragraph skips control characters, so they must not enter this single row's link offsets.
         text.retain(|ch| !ch.is_control());
         if !line.line.spans.is_empty() {
             line.line
-                .push_span(STATUS_LINE_SEPARATOR.set_style(secondary_text_style()));
+                .push_span(separator.set_style(secondary_text_style()));
         }
         let style = if use_theme_colors
             && matches!(
@@ -266,6 +271,7 @@ mod tests {
                 (StatusLineItem::GitBranch, "main".to_string()),
             ],
             /*use_theme_colors*/ true,
+            /*compact*/ false,
             /*thread_id*/ None,
             /*pull_request_url*/ None,
             |_| None,
@@ -290,6 +296,7 @@ mod tests {
                 (StatusLineItem::ContextUsed, "Context 12% used".to_string()),
             ],
             /*use_theme_colors*/ true,
+            /*compact*/ false,
             /*thread_id*/ None,
             /*pull_request_url*/ None,
             |accent| match accent {
@@ -315,6 +322,7 @@ mod tests {
                 (StatusLineItem::EstimatedThreadCost, "~$0.21".to_string()),
             ],
             /*use_theme_colors*/ true,
+            /*compact*/ false,
             /*thread_id*/ None,
             /*pull_request_url*/ None,
             |_| None,
@@ -338,6 +346,7 @@ mod tests {
             let line = status_line_from_segments_with_resolver(
                 [(StatusLineItem::ModelName, "gpt-5".to_string())],
                 /*use_theme_colors*/ true,
+                /*compact*/ false,
                 /*thread_id*/ None,
                 /*pull_request_url*/ None,
                 |_| Some(Style::default().fg(Color::Rgb(255, 0, 0))),
@@ -364,6 +373,7 @@ mod tests {
                 (StatusLineItem::ContextUsed, "Context 12% used".to_string()),
             ],
             /*use_theme_colors*/ false,
+            /*compact*/ false,
             /*thread_id*/ None,
             /*pull_request_url*/ None,
             |_| Some(Style::default().red()),
@@ -382,6 +392,7 @@ mod tests {
         let line = status_line_from_segments_with_resolver(
             [(StatusLineItem::PullRequestNumber, "PR #20252".to_string())],
             /*use_theme_colors*/ false,
+            /*compact*/ false,
             /*thread_id*/ None,
             /*pull_request_url*/ None,
             |_| None,
@@ -398,6 +409,7 @@ mod tests {
             status_line_from_segments_with_resolver(
                 Vec::<(StatusLineItem, String)>::new(),
                 /*use_theme_colors*/ true,
+                /*compact*/ false,
                 /*thread_id*/ None,
                 /*pull_request_url*/ None,
                 |_| None,
@@ -427,6 +439,7 @@ mod tests {
                     ),
                 ],
                 /*use_theme_colors*/ true,
+                /*compact*/ false,
                 /*thread_id*/ None,
                 /*pull_request_url*/ None,
                 |accent| {
@@ -489,6 +502,7 @@ mod tests {
                 (StatusLineItem::UsedTokens, "12k tokens".to_string()),
             ],
             /*use_theme_colors*/ true,
+            /*compact*/ false,
             /*thread_id*/ None,
             /*pull_request_url*/ None,
         )

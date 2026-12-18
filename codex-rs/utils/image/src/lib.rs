@@ -19,6 +19,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
 
 const DATA_URL_PREFIX: &str = "data:";
 pub const PROMPT_IMAGE_PATCH_SIZE: u32 = 32;
@@ -38,6 +39,7 @@ pub mod error;
 mod sanitizer;
 
 pub use crate::error::ImageProcessingError;
+pub use crate::sanitizer::MAX_BOUNDED_PROMPT_IMAGE_BYTES;
 
 #[derive(Debug, Clone)]
 pub struct EncodedImage {
@@ -217,6 +219,7 @@ fn prepare_for_prompt(
     let mut decoder = ImageReader::with_format(Cursor::new(file_bytes), guessed_format)
         .into_decoder()
         .map_err(|source| ImageProcessingError::decode_error(path, source))?;
+    let orientation = decoder.orientation().ok();
     // Preserve the metadata most important for rendering prompt images faithfully: the color
     // profile and EXIF data, including orientation. Other format-specific metadata is
     // intentionally not copied.
@@ -235,10 +238,12 @@ fn prepare_for_prompt(
         .map_err(|source| ImageProcessingError::decode_error(path, source))?;
 
     let (width, height) = dynamic.dimensions();
+    let bound_bytes = sanitizer::should_bound_encoded_bytes(mode);
 
     let resized = resize_for_prompt(&dynamic, mode);
     let target_format = if can_preserve_source_bytes(guessed_format) {
-        if resized.is_none() {
+        if resized.is_none() && (!bound_bytes || file_bytes.len() <= MAX_BOUNDED_PROMPT_IMAGE_BYTES)
+        {
             return Ok(PreparedImage::Source {
                 bytes: Weak::new(),
                 format: guessed_format,
@@ -252,15 +257,98 @@ fn prepare_for_prompt(
         ImageFormat::Png
     };
     let output = resized.as_ref().unwrap_or(&dynamic);
-    let (bytes, output_format) = encode_image(output, target_format, metadata)?;
+
+    if bound_bytes
+        && resized.is_none()
+        && can_preserve_source_bytes(guessed_format)
+        && file_bytes.len() > MAX_BOUNDED_PROMPT_IMAGE_BYTES
+    {
+        let (bounded_bytes, source_width, source_height, final_width, final_height) =
+            encode_legacy_bounded_jpeg(
+                output,
+                orientation,
+                metadata.icc_profile.as_deref(),
+                width,
+                height,
+            )?;
+        if bounded_bytes.len() < file_bytes.len() {
+            return Ok(PreparedImage::Encoded(EncodedImage {
+                bytes: Arc::new(bounded_bytes),
+                mime: format_to_mime(ImageFormat::Jpeg),
+                source_width,
+                source_height,
+                width: final_width,
+                height: final_height,
+            }));
+        }
+        return Ok(PreparedImage::Source {
+            bytes: Weak::new(),
+            format: guessed_format,
+            width,
+            height,
+            encoded_len: file_bytes.len(),
+        });
+    }
+
+    let bounded_icc = bound_bytes.then(|| metadata.icc_profile.clone()).flatten();
+    let (mut bytes, mut output_format) = encode_image(output, target_format, metadata)?;
+    let (mut source_width, mut source_height) = (width, height);
+    let (mut final_width, mut final_height) = (output.width(), output.height());
+    if bound_bytes && bytes.len() > MAX_BOUNDED_PROMPT_IMAGE_BYTES {
+        let (bounded_bytes, bounded_src_w, bounded_src_h, bounded_w, bounded_h) =
+            encode_legacy_bounded_jpeg(output, orientation, bounded_icc.as_deref(), width, height)?;
+        if bounded_bytes.len() < bytes.len() {
+            bytes = bounded_bytes;
+            output_format = ImageFormat::Jpeg;
+            source_width = bounded_src_w;
+            source_height = bounded_src_h;
+            final_width = bounded_w;
+            final_height = bounded_h;
+        }
+    }
     Ok(PreparedImage::Encoded(EncodedImage {
         bytes: Arc::new(bytes),
         mime: format_to_mime(output_format),
-        source_width: width,
-        source_height: height,
-        width: output.width(),
-        height: output.height(),
+        source_width,
+        source_height,
+        width: final_width,
+        height: final_height,
     }))
+}
+
+fn encode_legacy_bounded_jpeg(
+    output: &DynamicImage,
+    orientation: Option<Orientation>,
+    icc_profile: Option<&[u8]>,
+    source_width: u32,
+    source_height: u32,
+) -> Result<(Vec<u8>, u32, u32, u32, u32), ImageProcessingError> {
+    let mut prepared = output.clone();
+    let (source_width, source_height) = match orientation {
+        Some(orient) if orient != Orientation::NoTransforms => {
+            prepared.apply_orientation(orient);
+            if matches!(
+                orient,
+                Orientation::Rotate90
+                    | Orientation::Rotate270
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH
+            ) {
+                (source_height, source_width)
+            } else {
+                (source_width, source_height)
+            }
+        }
+        _ => (source_width, source_height),
+    };
+    if let Some(icc_profile) = icc_profile
+        && let Some(converted) = sanitizer::convert_color_profile(&prepared, icc_profile)
+    {
+        prepared = converted;
+    }
+    let (bytes, width, height) =
+        sanitizer::encode_bounded_jpeg(&prepared, MAX_BOUNDED_PROMPT_IMAGE_BYTES)?;
+    Ok((bytes, source_width, source_height, width, height))
 }
 
 fn cache_image(

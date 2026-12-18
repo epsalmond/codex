@@ -34,6 +34,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -298,65 +299,20 @@ impl Broker {
             .iter()
             .enumerate()
             .filter_map(|(position, workspace)| {
-                let (checkout, identity, anchor) = if let Some(anchors) =
-                    &self.inner.checkout_anchors[position]
-                {
-                    let checkout = nearest_checkout?;
-                    if workspace.language == "swift"
-                        && (checkout != workspace.checkout
-                            || !cwd_reaches_project(
-                                &request.cwd,
-                                &checkout.join(&workspace.project),
-                            ))
-                    {
-                        return None;
-                    }
-                    if checkout != workspace.checkout
-                        && live_workspace.is_some_and(|live| {
-                            live.root.starts_with(checkout) && live.language == workspace.language
-                        })
-                    {
-                        return None;
-                    }
-                    let (anchor, identity) = anchors.resolve(Some(&workspace.id), checkout)?;
-                    (checkout, identity, Some(anchor))
-                } else {
-                    (
-                        workspace.checkout.as_path(),
-                        self.inner.index_identities[position].clone(),
-                        None,
-                    )
-                };
-                let cwd = request.cwd.strip_prefix(checkout).ok()?;
-                let from_checkout = workspace.matches_path(&request.path);
-                let from_cwd = (workspace.valid_source_path(&request.path)
-                    && !cwd.as_os_str().is_empty())
-                .then(|| cwd.join(&request.path));
-                let from_cwd = from_cwd
-                    .as_deref()
-                    .and_then(Path::to_str)
-                    .filter(|path| workspace.matches_path(path));
-                let path = if from_checkout
-                    && (from_cwd.is_none()
-                        || index::IndexConfig::has_source(checkout, &request.path)
-                        || from_cwd
-                            .is_some_and(|path| !index::IndexConfig::has_source(checkout, path)))
-                {
-                    &request.path
-                } else {
-                    from_cwd?
-                };
-                Some(IndexRoute {
+                if let Some(route) = self.direct_indexed_route(
                     position,
                     workspace,
-                    checkout,
-                    identity,
-                    anchor,
-                    path: path.to_owned(),
-                })
+                    request,
+                    nearest_checkout,
+                    live_workspace,
+                ) {
+                    return Some(route);
+                }
+                self.ancestor_indexed_route(position, workspace, request)
             })
             .max_by_key(|route| {
                 (
+                    !route.via_ancestor_cwd,
                     route.checkout.components().count(),
                     Path::new(&route.path).starts_with(&route.workspace.project),
                     request
@@ -367,6 +323,113 @@ impl Broker {
                     route.checkout == route.workspace.checkout,
                 )
             })
+    }
+
+    fn direct_indexed_route<'a>(
+        &'a self,
+        position: usize,
+        workspace: &'a index::IndexConfig,
+        request: &'a NavigationRequest,
+        nearest_checkout: Option<&'a Path>,
+        live_workspace: Option<&Arc<crate::config::WorkspaceConfig>>,
+    ) -> Option<IndexRoute<'a>> {
+        let (checkout, identity, anchor) =
+            if let Some(anchors) = &self.inner.checkout_anchors[position] {
+                let checkout = nearest_checkout?;
+                if workspace.language == "swift"
+                    && (checkout != workspace.checkout
+                        || !cwd_reaches_project(&request.cwd, &checkout.join(&workspace.project)))
+                {
+                    return None;
+                }
+                if checkout != workspace.checkout
+                    && live_workspace.is_some_and(|live| {
+                        live.root.starts_with(checkout) && live.language == workspace.language
+                    })
+                {
+                    return None;
+                }
+                let (anchor, identity) = anchors.resolve(Some(&workspace.id), checkout)?;
+                (checkout, identity, Some(anchor))
+            } else {
+                (
+                    workspace.checkout.as_path(),
+                    self.inner.index_identities[position].clone(),
+                    None,
+                )
+            };
+        let cwd = request.cwd.strip_prefix(checkout).ok()?;
+        let from_checkout = workspace.matches_path(&request.path);
+        let from_cwd = (workspace.valid_source_path(&request.path) && !cwd.as_os_str().is_empty())
+            .then(|| cwd.join(&request.path));
+        let from_cwd = from_cwd
+            .as_deref()
+            .and_then(Path::to_str)
+            .filter(|path| workspace.matches_path(path));
+        let path = if from_checkout
+            && (from_cwd.is_none()
+                || index::IndexConfig::has_source(checkout, &request.path)
+                || from_cwd.is_some_and(|path| !index::IndexConfig::has_source(checkout, path)))
+        {
+            &request.path
+        } else {
+            from_cwd?
+        };
+        Some(IndexRoute {
+            position,
+            workspace,
+            checkout,
+            identity,
+            anchor,
+            path: path.to_owned(),
+            via_ancestor_cwd: false,
+            location_prefix: None,
+        })
+    }
+
+    fn ancestor_indexed_route<'a>(
+        &'a self,
+        position: usize,
+        workspace: &'a index::IndexConfig,
+        request: &'a NavigationRequest,
+    ) -> Option<IndexRoute<'a>> {
+        if !is_normal_relative_path(&request.path)
+            || !is_eligible_ancestor(&request.cwd, &workspace.checkout)
+        {
+            return None;
+        }
+        let checkout_prefix = workspace.checkout.strip_prefix(&request.cwd).ok()?;
+        let checkout_prefix_str = checkout_prefix.to_str()?;
+        let path = Path::new(&request.path)
+            .strip_prefix(checkout_prefix)
+            .ok()?
+            .to_str()?;
+        if !workspace.matches_path(path) {
+            return None;
+        }
+        if RootIdentity::read(&workspace.checkout.join(&workspace.project)).is_err() {
+            return None;
+        }
+        let (identity, anchor) = if let Some(anchors) = &self.inner.checkout_anchors[position] {
+            let (anchor, identity) = anchors.resolve(Some(&workspace.id), &workspace.checkout)?;
+            (identity, Some(anchor))
+        } else {
+            let identity = RootIdentity::read(&workspace.checkout).ok()?;
+            if identity != self.inner.index_identities[position] {
+                return None;
+            }
+            (identity, None)
+        };
+        Some(IndexRoute {
+            position,
+            workspace,
+            checkout: workspace.checkout.as_path(),
+            identity,
+            anchor,
+            path: path.to_owned(),
+            via_ancestor_cwd: true,
+            location_prefix: Some(checkout_prefix_str.to_owned()),
+        })
     }
 
     fn workspace_eligible(&self, request: &WorkspaceEligibilityRequest) -> bool {
@@ -381,23 +444,25 @@ impl Broker {
             return false;
         }
 
-        if let Some((position, workspace)) = self
+        if self
             .inner
             .config
             .workspaces
             .iter()
             .enumerate()
-            .find(|(_, workspace)| cwd.starts_with(&workspace.root))
+            .any(|(position, workspace)| {
+                if self.synthetic_workspace_ids.contains(&workspace.id) {
+                    return false;
+                }
+                let direct = cwd.starts_with(&workspace.root)
+                    && !crosses_checkout_boundary(&workspace.root, cwd);
+                let ancestor = is_eligible_ancestor(cwd, &workspace.root);
+                (direct || ancestor)
+                    && RootIdentity::read(&workspace.root).ok().as_ref()
+                        == Some(&self.inner.identities[position])
+            })
         {
-            if self.synthetic_workspace_ids.contains(&workspace.id) {
-                return false;
-            }
-            if RootIdentity::read(&workspace.root).ok().as_ref()
-                == Some(&self.inner.identities[position])
-                && !crosses_checkout_boundary(&workspace.root, cwd)
-            {
-                return true;
-            }
+            return true;
         }
 
         let nearest_checkout = self
@@ -417,17 +482,30 @@ impl Broker {
                     return false;
                 }
                 if let Some(anchors) = &self.inner.checkout_anchors[position] {
-                    nearest_checkout.is_some_and(|checkout| {
+                    let direct = nearest_checkout.is_some_and(|checkout| {
                         (workspace.language != "swift" || checkout == workspace.checkout)
                             && cwd_reaches_project(cwd, &checkout.join(&workspace.project))
                             && anchors.resolve(None, checkout).is_some()
-                    })
+                    });
+                    if direct {
+                        return true;
+                    }
+                    is_eligible_ancestor(cwd, &workspace.checkout)
+                        && RootIdentity::read(&workspace.checkout.join(&workspace.project)).is_ok()
+                        && anchors.resolve(None, &workspace.checkout).is_some()
                 } else {
-                    cwd.starts_with(&workspace.checkout)
+                    let direct = cwd.starts_with(&workspace.checkout)
                         && cwd_reaches_project(cwd, &workspace.checkout.join(&workspace.project))
                         && RootIdentity::read(&workspace.checkout).ok().as_ref()
                             == Some(&self.inner.index_identities[position])
-                        && !crosses_checkout_boundary(&workspace.checkout, cwd)
+                        && !crosses_checkout_boundary(&workspace.checkout, cwd);
+                    if direct {
+                        return true;
+                    }
+                    is_eligible_ancestor(cwd, &workspace.checkout)
+                        && RootIdentity::read(&workspace.checkout.join(&workspace.project)).is_ok()
+                        && RootIdentity::read(&workspace.checkout).ok().as_ref()
+                            == Some(&self.inner.index_identities[position])
                 }
             })
     }
@@ -463,7 +541,11 @@ impl Broker {
             if !fs::canonicalize(&request.cwd).is_ok_and(|cwd| cwd == request.cwd && cwd.is_dir()) {
                 return status(Status::InvalidRequest, "invalid_cwd");
             }
-            if crosses_checkout_boundary(route.checkout, &request.cwd) {
+            if route.via_ancestor_cwd {
+                if crosses_nested_checkout_boundary(route.checkout, Path::new(&route.path)) {
+                    return status(Status::Unavailable, "unregistered_workspace");
+                }
+            } else if crosses_checkout_boundary(route.checkout, &request.cwd) {
                 return status(Status::Unavailable, "unregistered_workspace");
             }
             if cfg!(target_os = "linux")
@@ -471,36 +553,47 @@ impl Broker {
             {
                 return status(Status::Unavailable, "resource_limit_unavailable");
             }
-            let workspace = route.index_config();
-            let mut request = request.clone();
-            request.path = route.path;
-            let response = index::query(
-                &workspace,
-                &route.identity,
-                &request,
-                deadline,
-                cancel,
-                permit,
-            )
-            .await;
-            if response.status == Status::Ok
-                && route.anchor.is_some_and(|anchor| {
-                    linked_checkout::nearest_checkout(&request.cwd) != Some(route.checkout)
-                        || anchor.resolve(route.checkout).ok().as_ref() != Some(&route.identity)
-                })
-            {
-                return status(Status::Stale, "index_checkout_changed");
-            }
-            return response;
+            return self
+                .execute_indexed_route(&route, &request, deadline, cancel, permit)
+                .await;
         }
-        let Some((index, workspace)) = self
-            .inner
-            .config
-            .workspaces
-            .iter()
-            .enumerate()
-            .find(|(_, w)| request.cwd.starts_with(&w.root))
-        else {
+        let live_route =
+            self.inner
+                .config
+                .workspaces
+                .iter()
+                .enumerate()
+                .find_map(|(index, workspace)| {
+                    request
+                        .cwd
+                        .starts_with(&workspace.root)
+                        .then(|| (index, workspace, request.path.clone(), None::<String>))
+                })
+                .or_else(|| {
+                    if !is_normal_relative_path(&request.path) {
+                        return None;
+                    }
+                    self.inner.config.workspaces.iter().enumerate().find_map(
+                        |(index, workspace)| {
+                            if !is_eligible_ancestor(&request.cwd, &workspace.root) {
+                                return None;
+                            }
+                            let root_prefix = workspace.root.strip_prefix(&request.cwd).ok()?;
+                            let root_prefix_str = root_prefix.to_str()?;
+                            let relative = Path::new(&request.path)
+                                .strip_prefix(root_prefix)
+                                .ok()?
+                                .to_str()?;
+                            Some((
+                                index,
+                                workspace,
+                                relative.to_owned(),
+                                Some(root_prefix_str.to_owned()),
+                            ))
+                        },
+                    )
+                });
+        let Some((index, workspace, source_path, location_prefix)) = live_route else {
             return status(Status::Unavailable, "unregistered_workspace");
         };
         if let Some(label) = workspace_label {
@@ -518,7 +611,12 @@ impl Broker {
             Ok(cwd) if cwd == request.cwd && cwd.is_dir() => {}
             _ => return status(Status::InvalidRequest, "invalid_cwd"),
         }
-        let path = match workspace.resolve_source(&request.path) {
+        if location_prefix.is_some()
+            && crosses_nested_checkout_boundary(&workspace.root, Path::new(&source_path))
+        {
+            return status(Status::Unavailable, "unregistered_workspace");
+        }
+        let path = match workspace.resolve_source(&source_path) {
             Ok(path) => path,
             Err(_) => return status(Status::InvalidRequest, "invalid_source_path"),
         };
@@ -552,7 +650,7 @@ impl Broker {
             _ = tokio::time::sleep_until(deadline)=>return status(Status::Timeout,"deadline_exceeded"),
             result = &mut submitted=>match result {Ok(receiver)=>receiver,Err(response)=>return response},
         };
-        let response = await_response(receiver, deadline, cancel).await;
+        let mut response = await_response(receiver, deadline, cancel).await;
         if RootIdentity::read(&workspace.root).ok().as_ref() != Some(&self.inner.identities[index])
         {
             self.inner
@@ -560,6 +658,52 @@ impl Broker {
                 .invalidate(&workspace.key(&self.inner.identities[index]))
                 .await;
             return status(Status::Unavailable, "workspace_identity_changed");
+        }
+        if response.status == Status::Ok
+            && let Some(prefix) = &location_prefix
+        {
+            prefix_locations(&mut response.locations, prefix);
+        }
+        response
+    }
+
+    async fn execute_indexed_route(
+        &self,
+        route: &IndexRoute<'_>,
+        request: &NavigationRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> NavigationResponse {
+        let workspace = route.index_config();
+        let mut query_request = request.clone();
+        query_request.path.clone_from(&route.path);
+        let mut response = index::query(
+            &workspace,
+            &route.identity,
+            &query_request,
+            deadline,
+            cancel,
+            permit,
+        )
+        .await;
+        if response.status == Status::Ok
+            && route.anchor.is_some_and(|anchor| {
+                let checkout_probe = if route.via_ancestor_cwd {
+                    route.checkout
+                } else {
+                    &request.cwd
+                };
+                linked_checkout::nearest_checkout(checkout_probe) != Some(route.checkout)
+                    || anchor.resolve(route.checkout).ok().as_ref() != Some(&route.identity)
+            })
+        {
+            return status(Status::Stale, "index_checkout_changed");
+        }
+        if response.status == Status::Ok
+            && let Some(prefix) = &route.location_prefix
+        {
+            prefix_locations(&mut response.locations, prefix);
         }
         response
     }
@@ -713,6 +857,8 @@ struct IndexRoute<'a> {
     identity: RootIdentity,
     anchor: Option<&'a CheckoutAnchor>,
     path: String,
+    via_ancestor_cwd: bool,
+    location_prefix: Option<String>,
 }
 
 impl IndexRoute<'_> {
@@ -724,6 +870,60 @@ impl IndexRoute<'_> {
         }
         workspace
     }
+}
+
+const MAX_ANCESTOR_CWD_DEPTH: usize = 4;
+
+fn is_normal_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.chars().any(char::is_control)
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn is_excluded_ancestor_root(path: &Path) -> bool {
+    if path == Path::new("/") || path == Path::new("/tmp") || path == Path::new("/private/tmp") {
+        return true;
+    }
+    let temp = std::env::temp_dir();
+    if path == temp || fs::canonicalize(&temp).is_ok_and(|canonical| path == canonical) {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if path == home || fs::canonicalize(&home).is_ok_and(|canonical| path == canonical) {
+            return true;
+        }
+    }
+    false
+}
+
+/// An ancestor `cwd` qualifies only when it is inside an operator-owned parent Git
+/// checkout (excluding `/`, `$HOME`, and temp roots) within a small bounded depth
+/// above an explicitly enrolled checkout or workspace root.
+fn is_eligible_ancestor(cwd: &Path, target: &Path) -> bool {
+    let Ok(relative) = target.strip_prefix(cwd) else {
+        return false;
+    };
+    let depth = relative.components().count();
+    if depth == 0 || depth > MAX_ANCESTOR_CWD_DEPTH {
+        return false;
+    }
+    if is_excluded_ancestor_root(cwd) {
+        return false;
+    }
+    let Some(parent_checkout) = linked_checkout::nearest_checkout(cwd) else {
+        return false;
+    };
+    if is_excluded_ancestor_root(parent_checkout)
+        || linked_checkout::owned_directory(parent_checkout).is_err()
+    {
+        return false;
+    }
+    fs::symlink_metadata(parent_checkout.join(".git")).is_ok_and(|metadata| {
+        (metadata.is_dir() || metadata.is_file()) && linked_checkout::is_owned(&metadata)
+    })
 }
 
 fn cwd_reaches_project(cwd: &Path, project: &Path) -> bool {
@@ -739,6 +939,29 @@ fn crosses_checkout_boundary(checkout: &Path, cwd: &Path) -> bool {
                 Err(error) => error.kind() != io::ErrorKind::NotFound,
             },
         )
+}
+
+fn crosses_nested_checkout_boundary(checkout: &Path, relative_file: &Path) -> bool {
+    let Some(parent) = relative_file.parent() else {
+        return false;
+    };
+    let mut current = checkout.to_path_buf();
+    for component in parent.components() {
+        current.push(component);
+        match fs::symlink_metadata(current.join(".git")) {
+            Ok(_) => return true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => break,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn prefix_locations(locations: &mut [codex_lsp_protocol::Location], prefix: &str) {
+    for location in locations {
+        location.path = format!("{prefix}/{}", location.path);
+    }
 }
 
 pub(crate) async fn await_response(
@@ -1873,5 +2096,371 @@ mod tests {
         drop(listener);
         drop(guard);
         assert!(!config.socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn parent_checkout_cwd_routes_enrolled_indexed_and_live_workspaces_safely() {
+        let temp = tempfile::tempdir().expect("temp");
+        let container = temp.path().canonicalize().expect("canonical temp");
+
+        // Parent workspace checkout (mirrors /home/eric/arcade with its own .git).
+        let arcade = container.join("arcade");
+        fs::create_dir(&arcade).expect("arcade");
+        linked_checkout::tests::git(&arcade, &[OsStr::new("init")]);
+
+        // Enrolled monorepo with a prepared catalog + fixed fallback database.
+        let git_dir = arcade.join("git");
+        fs::create_dir(&git_dir).expect("arcade/git");
+        let monorepo = git_dir.join("monorepo");
+        fs::create_dir(&monorepo).expect("monorepo");
+        linked_checkout::tests::git(&monorepo, &[OsStr::new("init")]);
+        let studio = monorepo.join("apps/project");
+        fs::create_dir_all(&studio).expect("studio");
+        fs::write(studio.join("importer.py"), "from origin import value\n").expect("importer");
+        fs::write(studio.join("origin.py"), "value = 1\n").expect("origin");
+
+        // Enrolled sibling backend checkout (static database only).
+        let backend = git_dir.join("backend");
+        fs::create_dir(&backend).expect("backend");
+        linked_checkout::tests::git(&backend, &[OsStr::new("init")]);
+        let backend_app = backend.join("apps/project");
+        fs::create_dir_all(&backend_app).expect("backend app");
+        fs::write(
+            backend_app.join("importer.py"),
+            "from origin import value\n",
+        )
+        .expect("backend imp");
+        fs::write(backend_app.join("origin.py"), "value = 2\n").expect("backend def");
+
+        // Unregistered sibling repo under arcade/git.
+        let unregistered = git_dir.join("unregistered");
+        fs::create_dir(&unregistered).expect("unregistered");
+        linked_checkout::tests::git(&unregistered, &[OsStr::new("init")]);
+        fs::write(
+            unregistered.join("importer.py"),
+            "from origin import value\n",
+        )
+        .expect("unreg");
+
+        // Unrelated sibling directory under arcade (not an ancestor of any enrolled checkout).
+        let unrelated_subdir = arcade.join("docs");
+        fs::create_dir(&unrelated_subdir).expect("docs");
+
+        // Deeply nested checkout beyond MAX_ANCESTOR_CWD_DEPTH (5 levels below arcade).
+        let too_deep = arcade.join("a/b/c/d/deep-repo");
+        fs::create_dir_all(&too_deep).expect("too deep");
+        linked_checkout::tests::git(&too_deep, &[OsStr::new("init")]);
+
+        // Live workspace under its own parent git checkout (mirrors /home/eric/git/nenpi/src).
+        let nenpi = container.join("nenpi");
+        let nenpi_src = nenpi.join("src");
+        fs::create_dir_all(&nenpi_src).expect("nenpi/src");
+        linked_checkout::tests::git(&nenpi, &[OsStr::new("init")]);
+        fs::write(nenpi_src.join("source.py"), "value = 1\n").expect("nenpi source");
+
+        // Synthetic workspace inside a git parent must NOT make its parent eligible.
+        let canary_parent = container.join("canary-parent");
+        let canary_root = canary_parent.join("python");
+        fs::create_dir_all(&canary_root).expect("canary");
+        linked_checkout::tests::git(&canary_parent, &[OsStr::new("init")]);
+        fs::write(canary_root.join("source.py"), "value = 1\n").expect("canary source");
+
+        // Private index catalog outside checkouts.
+        let catalog = container.join("catalog");
+        fs::create_dir(&catalog).expect("catalog");
+        fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).expect("catalog mode");
+        let studio_db = catalog.join("studio.sqlite3");
+        let backend_db = catalog.join("backend.sqlite3");
+        let deep_db = catalog.join("deep.sqlite3");
+
+        let studio_workspace = index::IndexConfig {
+            id: "studio".into(),
+            checkout: monorepo.clone(),
+            project: PathBuf::from("apps/project"),
+            language: "python".into(),
+            database: Some(studio_db.clone()),
+            prepared: Some(index::PreparedIndex {
+                catalog: catalog.clone(),
+                publisher_checkout: container.join("publisher-monorepo"),
+            }),
+            inputs: vec![PathBuf::from("apps/project")],
+            generated_dirs: Vec::new(),
+        };
+        let backend_workspace = index::IndexConfig {
+            id: "backend".into(),
+            checkout: backend.clone(),
+            project: PathBuf::new(),
+            language: "python".into(),
+            database: Some(backend_db.clone()),
+            prepared: None,
+            inputs: vec![PathBuf::new()],
+            generated_dirs: Vec::new(),
+        };
+        let deep_workspace = index::IndexConfig {
+            id: "deep".into(),
+            checkout: too_deep.clone(),
+            project: PathBuf::new(),
+            language: "python".into(),
+            database: Some(deep_db),
+            prepared: None,
+            inputs: vec![PathBuf::new()],
+            generated_dirs: Vec::new(),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let studio_manifest = studio_workspace
+            .manifest(deadline)
+            .expect("studio manifest");
+        index::tests::build_database(&studio_db, "studio", &monorepo, &studio_manifest).await;
+        fs::set_permissions(&studio_db, fs::Permissions::from_mode(0o600)).expect("studio db");
+        let backend_manifest = backend_workspace
+            .manifest(deadline)
+            .expect("backend manifest");
+        index::tests::build_database(&backend_db, "backend", &backend, &backend_manifest).await;
+        fs::set_permissions(&backend_db, fs::Permissions::from_mode(0o600)).expect("backend db");
+
+        let directory = codex_uds::shared_daemon_socket_directory().expect("directory");
+        let executable = container.join("missing-pyrefly");
+        let make_live = |id: &str, root: PathBuf| {
+            Arc::new(WorkspaceConfig {
+                id: id.into(),
+                root,
+                language: "python".into(),
+                executable: executable.clone(),
+                args: ["lsp", "--indexing-mode", "lazy-blocking", "--threads", "1"]
+                    .map(String::from)
+                    .to_vec(),
+                source_extensions: vec!["py".into()],
+                exclude_dirs: vec![".git".into()],
+                readiness: Readiness::PyreflyLazyBlocking,
+                typescript_tsserver: None,
+                rustc: None,
+            })
+        };
+        let config = BrokerConfig {
+            socket_path: directory.join(format!("parent-cwd-test-{}.sock", std::process::id())),
+            workspaces: vec![
+                make_live("nenpi-source", nenpi_src.clone()),
+                make_live("canary-python", canary_root.clone()),
+            ],
+            indexed_workspaces: vec![studio_workspace, backend_workspace, deep_workspace],
+            limits: PoolLimits::default(),
+        };
+        let broker = Broker::new(config.clone())
+            .expect("broker")
+            .with_metrics(
+                container.join("parent-cwd.prom"),
+                vec!["canary-python".to_owned()],
+            )
+            .expect("metrics");
+        let eligible = |cwd: &Path| {
+            broker.workspace_eligible(&WorkspaceEligibilityRequest {
+                version: PROTOCOL_VERSION,
+                kind: WorkspaceEligibilityKind::WorkspaceEligibility,
+                cwd: cwd.to_owned(),
+            })
+        };
+
+        // 1. Eligibility: parent checkouts and intermediate subdirs qualify; unrelated/system/home/non-git/synthetic do not.
+        for cwd in [
+            arcade.as_path(),
+            git_dir.as_path(),
+            monorepo.as_path(),
+            backend.as_path(),
+            nenpi.as_path(),
+            nenpi_src.as_path(),
+        ] {
+            assert!(eligible(cwd), "expected eligible: {cwd:?}");
+        }
+        let mut ineligible = vec![
+            PathBuf::from("/"),
+            std::env::temp_dir(),
+            container.clone(), // non-git container directory above arcade/nenpi
+            unregistered.clone(),
+            unrelated_subdir.clone(),
+            canary_parent.clone(),
+            canary_root.clone(),
+        ];
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(canonical_home) = fs::canonicalize(PathBuf::from(home))
+        {
+            ineligible.push(canonical_home);
+        }
+        for cwd in &ineligible {
+            assert!(!eligible(cwd), "expected ineligible: {cwd:?}");
+        }
+        // Depth > MAX_ANCESTOR_CWD_DEPTH does not qualify via too_deep alone.
+        assert!(!is_eligible_ancestor(&arcade, &too_deep));
+        // World-writable parent checkout is rejected.
+        let arcade_mode = fs::metadata(&arcade).expect("arcade meta").permissions();
+        fs::set_permissions(&arcade, fs::Permissions::from_mode(0o777)).expect("chmod 777");
+        assert!(!eligible(&arcade));
+        fs::set_permissions(&arcade, arcade_mode).expect("restore mode");
+        assert!(eligible(&arcade));
+
+        // 2. Indexed queries from parent CWD route to the right checkout, preserve post-query anchor check, and prefix returned locations.
+        let mut req = NavigationRequest {
+            version: PROTOCOL_VERSION,
+            cwd: arcade.clone(),
+            path: "git/monorepo/apps/project/importer.py".into(),
+            operation: Operation::Definition,
+            position: Position {
+                line: 1,
+                column: 20,
+            },
+            max_results: MAX_RESULTS,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            timeout_ms: 1000,
+        };
+        let route = broker
+            .indexed_workspace(&req)
+            .expect("ancestor route to studio");
+        assert!(route.via_ancestor_cwd);
+        assert_eq!(route.checkout, monorepo.as_path());
+        assert_eq!(route.path, "apps/project/importer.py");
+        assert_eq!(route.location_prefix.as_deref(), Some("git/monorepo"));
+        assert!(!crosses_nested_checkout_boundary(
+            route.checkout,
+            Path::new(&route.path)
+        ));
+        let permit = broker
+            .inner
+            .queries
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit");
+        let response = broker
+            .execute_indexed_route(&route, &req, deadline, CancellationToken::new(), permit)
+            .await;
+        assert_eq!(response.status, Status::Ok);
+        assert_eq!(response.locations.len(), 1);
+        assert_eq!(
+            response.locations[0].path,
+            "git/monorepo/apps/project/origin.py"
+        );
+
+        // Static-database sibling checkout also routes cleanly from parent CWD.
+        req.path = "git/backend/apps/project/importer.py".into();
+        let backend_route = broker
+            .indexed_workspace(&req)
+            .expect("ancestor route to backend");
+        assert_eq!(backend_route.checkout, backend.as_path());
+        assert_eq!(backend_route.path, "apps/project/importer.py");
+        assert_eq!(
+            backend_route.location_prefix.as_deref(),
+            Some("git/backend")
+        );
+        let permit = broker
+            .inner
+            .queries
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit");
+        let response = broker
+            .execute_indexed_route(
+                &backend_route,
+                &req,
+                deadline,
+                CancellationToken::new(),
+                permit,
+            )
+            .await;
+        assert_eq!(response.status, Status::Ok);
+        assert_eq!(
+            response.locations[0].path,
+            "git/backend/apps/project/origin.py"
+        );
+
+        // Intermediate subdir cwd (/arcade/git) strips only the checkout name.
+        req.cwd = git_dir.clone();
+        req.path = "monorepo/apps/project/importer.py".into();
+        let intermediate_route = broker
+            .indexed_workspace(&req)
+            .expect("intermediate ancestor route");
+        assert_eq!(
+            intermediate_route.location_prefix.as_deref(),
+            Some("monorepo")
+        );
+        assert_eq!(intermediate_route.path, "apps/project/importer.py");
+
+        // 3. Security invariants: unregistered sibling, traversal, symlink escape, and nested .git inside checkout are rejected.
+        req.cwd = arcade.clone();
+        for bad_path in [
+            "git/unregistered/importer.py",
+            "git/monorepo/../unregistered/importer.py",
+            "apps/project/importer.py",
+            "git/monorepo-extra/apps/project/importer.py",
+        ] {
+            req.path = bad_path.into();
+            let response = broker.query(req.clone(), CancellationToken::new()).await;
+            assert_eq!(
+                response.reason.as_deref(),
+                Some("unregistered_workspace"),
+                "path={bad_path}"
+            );
+        }
+
+        // Symlink inside enrolled checkout pointing outside is rejected by index lookup.
+        let escape_link = studio.join("escape.py");
+        std::os::unix::fs::symlink(unregistered.join("importer.py"), &escape_link)
+            .expect("symlink escape");
+        req.path = "git/monorepo/apps/project/escape.py".into();
+        let escape_route = broker
+            .indexed_workspace(&req)
+            .expect("route matches path policy before symlink check");
+        let permit = broker
+            .inner
+            .queries
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit");
+        let escape_resp = broker
+            .execute_indexed_route(
+                &escape_route,
+                &req,
+                deadline,
+                CancellationToken::new(),
+                permit,
+            )
+            .await;
+        assert_ne!(escape_resp.status, Status::Ok);
+        fs::remove_file(&escape_link).expect("remove escape link");
+
+        // Nested .git inside enrolled checkout is rejected as unregistered_workspace.
+        let nested_repo = studio.join("nested");
+        fs::create_dir_all(nested_repo.join(".git")).expect("nested git");
+        fs::write(nested_repo.join("inner.py"), "x = 1\n").expect("nested source");
+        req.path = "git/monorepo/apps/project/nested/inner.py".into();
+        let nested_resp = broker.query(req.clone(), CancellationToken::new()).await;
+        assert_eq!(
+            nested_resp.reason.as_deref(),
+            Some("unregistered_workspace")
+        );
+        fs::remove_dir_all(&nested_repo).expect("cleanup nested");
+
+        // 4. Live workspace ancestor routing (nenpi -> nenpi/src): reaches server check for src/source.py, rejects outside src/.
+        req.cwd = nenpi.clone();
+        req.path = "src/source.py".into();
+        let live_resp = broker.query(req.clone(), CancellationToken::new()).await;
+        assert_eq!(live_resp.reason.as_deref(), Some("server_unavailable"));
+        req.path = "other/source.py".into();
+        let live_unreg = broker.query(req.clone(), CancellationToken::new()).await;
+        assert_eq!(live_unreg.reason.as_deref(), Some("unregistered_workspace"));
+
+        // 5. Replacing an enrolled checkout invalidates its RootIdentity for ancestor eligibility and routing.
+        let moved_backend = git_dir.join("backend-moved");
+        fs::rename(&backend, &moved_backend).expect("move backend");
+        fs::create_dir_all(backend.join(".git")).expect("replace backend");
+        req.cwd = arcade.clone();
+        req.path = "git/backend/apps/project/importer.py".into();
+        assert!(broker.indexed_workspace(&req).is_none());
+        let replaced_resp = broker.query(req, CancellationToken::new()).await;
+        assert_eq!(
+            replaced_resp.reason.as_deref(),
+            Some("unregistered_workspace")
+        );
     }
 }

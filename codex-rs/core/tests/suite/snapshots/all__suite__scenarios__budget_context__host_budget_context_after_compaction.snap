@@ -6,8 +6,8 @@ Scenario: Core renders the host's roster with native World State cadence. Compac
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -64,8 +64,8 @@ Scenario: Core renders the host's roster with native World State cadence. Compac
 
 ## Window 2 (after request 4: input diverged at item 02)
 -- request 5 (turn) --
-00:additional_tools/developer (2; hash=076484e16a7f399e):
-        - namespace/functions; hash=8d0425055657aa97
+00:additional_tools/developer (2; hash=3499e3cfb649318d):
+        - namespace/functions; hash=6ccc2eb89945e81c
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async

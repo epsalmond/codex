@@ -178,6 +178,9 @@ pub(crate) enum StatusLineItem {
     /// Model provider ID for the active thread.
     #[strum(to_string = "provider", serialize = "model-provider")]
     Provider,
+
+    /// Use shorter labels and spacing for the selected fields.
+    Compact,
 }
 
 impl serde::Serialize for StatusLineItem {
@@ -208,6 +211,7 @@ impl StatusLineItem {
             StatusLineItem::BranchChanges => {
                 "Committed branch changes against the default branch (omitted when unavailable)"
             }
+            StatusLineItem::Compact => "Shorten labels and spacing for the selected fields",
             StatusLineItem::Status => "Compact session run-state text (Ready, Working, Thinking)",
             StatusLineItem::Permissions => "Active permission profile or sandbox mode",
             StatusLineItem::ApprovalMode => "Active command approval mode",
@@ -263,8 +267,9 @@ impl StatusLineItem {
         }
     }
 
-    pub(crate) fn preview_item(self) -> StatusSurfacePreviewItem {
-        match self {
+    pub(crate) fn preview_item(self) -> Option<StatusSurfacePreviewItem> {
+        Some(match self {
+            StatusLineItem::Compact => return None,
             StatusLineItem::ModelName => StatusSurfacePreviewItem::Model,
             StatusLineItem::ModelWithReasoning => StatusSurfacePreviewItem::ModelWithReasoning,
             StatusLineItem::Reasoning => StatusSurfacePreviewItem::Reasoning,
@@ -302,7 +307,7 @@ impl StatusLineItem {
             StatusLineItem::ActiveSubagents => StatusSurfacePreviewItem::ActiveSubagents,
             StatusLineItem::WorkspaceHeadline => StatusSurfacePreviewItem::WorkspaceHeadline,
             StatusLineItem::TaskProgress => StatusSurfacePreviewItem::TaskProgress,
-        }
+        })
     }
 }
 
@@ -383,15 +388,29 @@ impl StatusLineSetupView {
             description: Some("Apply colors from the active /theme".to_string()),
             enabled: use_theme_colors,
             orderable: false,
+            ..Default::default()
+        });
+        let compact_id = StatusLineItem::Compact.to_string();
+        items.push(MultiSelectItem {
+            enabled: status_line_items.is_some_and(|ids| ids.contains(&compact_id)),
+            id: compact_id.clone(),
+            name: "Compact formatting".to_string(),
+            description: Some(StatusLineItem::Compact.description().to_string()),
+            orderable: false,
             section_break_after: true,
-            on_activate: None,
+            ..Default::default()
         });
 
-        items.extend(preview_data.picker_items(
-            status_line_items,
-            StatusLineItem::description,
-            |item| Some(item.preview_item()),
-        ));
+        items.extend(
+            preview_data
+                .picker_items(
+                    status_line_items,
+                    StatusLineItem::description,
+                    StatusLineItem::preview_item,
+                )
+                .into_iter()
+                .filter(|item| item.id != compact_id),
+        );
 
         Self {
             picker: MultiSelectPicker::builder(
@@ -500,7 +519,7 @@ mod tests {
         let rows = StatusSurfacePreviewData::default().picker_items(
             Some(&configured),
             StatusLineItem::description,
-            |item| Some(item.preview_item()),
+            StatusLineItem::preview_item,
         );
         let enabled = rows
             .iter()
@@ -631,11 +650,11 @@ mod tests {
     fn preview_fills_missing_runtime_values_with_placeholders() {
         let preview_data = StatusSurfacePreviewData::from_iter([
             (
-                StatusLineItem::ModelName.preview_item(),
+                StatusLineItem::ModelName.preview_item().unwrap(),
                 "gpt-5".to_string(),
             ),
             (
-                StatusLineItem::ThreadTitle.preview_item(),
+                StatusLineItem::ThreadTitle.preview_item().unwrap(),
                 "Roadmap cleanup".to_string(),
             ),
         ]);
@@ -659,7 +678,7 @@ mod tests {
         for use_theme_colors in [false, true] {
             let (tx, mut rx) = unbounded_channel();
             let mut preview = StatusSurfacePreviewData::from_iter([(
-                StatusLineItem::PullRequestNumber.preview_item(),
+                StatusLineItem::PullRequestNumber.preview_item().unwrap(),
                 "PR #42",
             )]);
             preview.pull_request_url = Some(url.to_owned());
@@ -682,6 +701,31 @@ mod tests {
     }
 
     #[test]
+    fn picker_toggles_compact_formatting_for_the_selected_fields() {
+        use crossterm::event::KeyCode;
+
+        let (tx, mut rx) = unbounded_channel();
+        let mut view = StatusLineSetupView::new(
+            Some(&["model".to_string(), "active-subagents".to_string()]),
+            /*use_theme_colors*/ false,
+            StatuslineProviderActions::Hidden,
+            StatusSurfacePreviewData::default(),
+            AppEventSender::new(tx),
+            crate::keymap::RuntimeKeymap::defaults().list,
+        );
+        assert!(render_lines(&view, /*width*/ 80).contains("gpt-5.2-codex · SubAgents: 2/4"));
+        view.handle_key_event(KeyCode::Down.into());
+        view.handle_key_event(KeyCode::Char(' ').into());
+        assert!(render_lines(&view, /*width*/ 80).contains("gpt-5.2-codex 2/4"));
+        view.handle_key_event(KeyCode::Enter.into());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::StatusLineSetup { items, use_theme_colors: false })
+                if items == [StatusLineItem::Compact, StatusLineItem::ModelName, StatusLineItem::ActiveSubagents]
+        ));
+    }
+
+    #[test]
     fn setup_view_snapshot_uses_runtime_preview_values() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let view = StatusLineSetupView::new(
@@ -694,19 +738,19 @@ mod tests {
             StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::from_iter([
                 (
-                    StatusLineItem::ModelName.preview_item(),
+                    StatusLineItem::ModelName.preview_item().unwrap(),
                     "gpt-5-codex".to_string(),
                 ),
                 (
-                    StatusLineItem::CurrentDir.preview_item(),
+                    StatusLineItem::CurrentDir.preview_item().unwrap(),
                     "~/codex-rs".to_string(),
                 ),
                 (
-                    StatusLineItem::GitBranch.preview_item(),
+                    StatusLineItem::GitBranch.preview_item().unwrap(),
                     "jif/statusline-preview".to_string(),
                 ),
                 (
-                    StatusLineItem::WeeklyLimit.preview_item(),
+                    StatusLineItem::WeeklyLimit.preview_item().unwrap(),
                     "weekly 82% left".to_string(),
                 ),
             ]),
@@ -729,11 +773,11 @@ mod tests {
             StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::from_iter([
                 (
-                    StatusLineItem::ThreadCredits.preview_item(),
+                    StatusLineItem::ThreadCredits.preview_item().unwrap(),
                     "5.2 credits".to_string(),
                 ),
                 (
-                    StatusLineItem::EstimatedThreadCost.preview_item(),
+                    StatusLineItem::EstimatedThreadCost.preview_item().unwrap(),
                     "~$1.82".to_string(),
                 ),
             ]),
@@ -756,11 +800,11 @@ mod tests {
             StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::from_iter([
                 (
-                    StatusLineItem::Hostname.preview_item(),
+                    StatusLineItem::Hostname.preview_item().unwrap(),
                     "ssh-build-01.example.com".to_string(),
                 ),
                 (
-                    StatusLineItem::CurrentDir.preview_item(),
+                    StatusLineItem::CurrentDir.preview_item().unwrap(),
                     "~/codex-rs".to_string(),
                 ),
             ]),

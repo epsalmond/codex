@@ -178,7 +178,9 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                         Some(json!({"result": result}))
                     }
                     "thread/read" => Some(json!({"result": {"thread": thread}})),
-                    "thread/list" | "thread/loaded/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
+                    "thread/list" | "thread/loaded/list" | "thread/pendingCompletions/list" => {
+                        Some(json!({"result": {"data": [], "nextCursor": null}}))
+                    }
                     "thread/goal/get" => Some(json!({"result": {"goal": null}})),
                     "turn/start" => {
                         assert!(!edit_offline);
@@ -473,17 +475,20 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 )
                 .is_some()
         );
-        assert!(
-            app.threads
-                .agent_navigation
-                .begin_picker_refresh(id)
-                .is_some()
-        );
+        // Reconnect clears the stale picker refresh and starts a fresh one for the reconnected root.
+        assert!(app.threads.agent_navigation.picker_refresh.is_some());
         assert!(
             app.threads
                 .agent_navigation
                 .finish_picker_refresh(id, stale_picker_refresh)
                 .is_none()
+        );
+        app.threads.agent_navigation.picker_refresh = None;
+        assert!(
+            app.threads
+                .agent_navigation
+                .begin_picker_refresh(id)
+                .is_some()
         );
         // Let the rebound timer become due without depending on machine uptime.
         tokio::time::pause();
@@ -682,7 +687,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
                     assert_eq!(params["sandboxPolicy"], json!(null));
                     json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}})
                 }
-                "thread/list" | "thread/loaded/list" =>
+                "thread/list" | "thread/loaded/list" | "thread/pendingCompletions/list" =>
                     json!({"result": {"data": [], "nextCursor": null}}),
                 "thread/goal/get" => json!({"result": {"goal": null}}),
                 method => panic!("unexpected reconnect request: {method}"),

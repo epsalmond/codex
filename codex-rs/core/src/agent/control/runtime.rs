@@ -361,6 +361,13 @@ impl LocalAgentRuntime {
         }
     }
 
+    pub(crate) fn hold_finite_work(&self) -> Option<Arc<crate::thread_manager::FiniteWorkHold>> {
+        let manager = self.manager.upgrade()?;
+        Some(crate::thread_manager::FiniteWorkHold::new(
+            &manager.finite_work_count,
+        ))
+    }
+
     pub(crate) fn work_observation(&self) -> WorkObservation {
         self.work_lifecycle.observation()
     }
@@ -829,6 +836,13 @@ impl LocalAgentRuntime {
         self.wake_coordinator.current_assignment(thread_id)
     }
 
+    pub(crate) fn current_open_wake_assignment(
+        &self,
+        thread_id: ThreadId,
+    ) -> Option<AgentAssignmentId> {
+        self.wake_coordinator.current_open_assignment(thread_id)
+    }
+
     /// Named work holding `assignment` open, with children labelled by agent path, from one
     /// coordinator snapshot; `None` when `assignment` is not current.
     pub(crate) fn named_pending_work(
@@ -923,12 +937,35 @@ impl LocalAgentRuntime {
             .admit_owned_completion(assignment, turn_id, store, admit)
     }
 
+    #[cfg(test)]
     pub(crate) fn accept_wake_reports(
         &self,
         assignment: &AgentAssignmentId,
         report_ids: &[ResponseItemId],
     ) -> usize {
         self.wake_coordinator.accept_reports(assignment, report_ids)
+    }
+
+    pub(crate) fn accept_wake_reports_for_turn(
+        &self,
+        assignment: &AgentAssignmentId,
+        report_ids: &[ResponseItemId],
+        turn: &crate::session::turn_context::TurnContext,
+    ) {
+        self.wake_coordinator
+            .accept_reports_for_turn(assignment, report_ids, Some(turn));
+    }
+
+    pub(crate) fn hold_report_during_drain(
+        &self,
+        turn: &crate::session::turn_context::TurnContext,
+    ) -> Option<super::coordinator::ReportingDrainHold> {
+        let assignment = turn.agent_assignment.get()?;
+        let hold = crate::thread_manager::FiniteWorkHold::for_turn(turn)?;
+        Some(
+            self.wake_coordinator
+                .hold_report_during_drain(assignment, hold),
+        )
     }
 
     pub(crate) fn mark_wake_report_recorded(&self, report_id: &ResponseItemId) -> bool {

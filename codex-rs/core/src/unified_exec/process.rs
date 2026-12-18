@@ -256,7 +256,7 @@ impl UnifiedExecProcess {
         self.termination_requested.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn terminate_gracefully(self: &Arc<Self>) {
         if !self.has_exited() {
             self.termination_requested.store(true, Ordering::Release);
@@ -312,6 +312,10 @@ impl UnifiedExecProcess {
 
     pub(super) fn abandon_start(&self) {
         if self.startup_handoff.set(StartupHandoff::Abandoned).is_err() {
+            return;
+        }
+        if self.termination_settled.swap(true, Ordering::AcqRel) {
+            self.finish_termination();
             return;
         }
         match &self.process_handle {

@@ -83,7 +83,7 @@ impl Session {
         if let Some(assignment) = turn_context.agent_assignment.get() {
             self.services
                 .local_agent_runtime
-                .accept_wake_reports(assignment, report_candidates);
+                .accept_wake_reports_for_turn(assignment, report_candidates, turn_context);
         }
     }
 }

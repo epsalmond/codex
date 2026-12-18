@@ -170,6 +170,34 @@ number of working descendants of the displayed thread. Add optional items via
 `/statusline`, or set your own list in `tui.status_line` in
 `~/.codex/config.toml`.
 
+Enable **Compact formatting** in `/statusline` to shorten labels and spacing
+for the selected fields. This TOML example enables it for eleven fields.
+
+```toml
+[tui]
+status_line = [
+  "compact",
+  "run-state",
+  "active-subagents",
+  "model",
+  "project-name",
+  "used-tokens",
+  "total-input-tokens",
+  "weekly-limit",
+  "weekly-reset",
+  "last-response-clock",
+  "context-used",
+  "fast-mode",
+]
+```
+
+With compact formatting, `0/0` shows running and total open subagents.
+`3+2w/8` means three are working and two are waiting out of eight open
+subagents. The weekly percentage shows remaining usage, `ctx` marks context
+used, and `↻` and `⏱` mark the local reset and last response times in 24-hour
+format. An unlabelled token count shows non-cached input plus output, and `in`
+marks total input tokens.
+
 ### Identifying Shake feature support
 
 Run `codex-shake --version` to see both the upstream

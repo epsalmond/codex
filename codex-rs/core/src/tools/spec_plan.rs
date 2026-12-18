@@ -230,6 +230,7 @@ pub(crate) fn build_tool_router(
         turn_context,
         model_info,
         suppress_native,
+        tool_environment_mode(environments).has_environment(),
         extension_tool_executors(session, step_store),
         &mut registry,
     );
@@ -447,6 +448,7 @@ pub(crate) fn append_source_tools(
         turn_context,
         model_info,
         suppress_native,
+        /*has_environment*/ true,
         extension_tool_executors,
         registry,
     );
@@ -1019,14 +1021,7 @@ fn required_child_management_tool_names(
 }
 
 fn child_report_mode(turn_context: &TurnContext) -> ChildReportMode {
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-        return ChildReportMode::WaitAgent;
-    }
-    ChildReportMode::for_thread(
-        &turn_context.config.multi_agent_v2,
-        &turn_context.session_source,
-        turn_context.wake_mode_active,
-    )
+    turn_context.child_report_mode()
 }
 
 fn image_generation_available(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
@@ -2091,6 +2086,7 @@ fn append_extension_tool_executors(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
     suppress_native: bool,
+    has_environment: bool,
     executors: impl IntoIterator<Item = Arc<dyn ToolExecutor>>,
     registry: &mut ToolRegistry,
 ) -> Option<ToolName> {
@@ -2108,6 +2104,9 @@ fn append_extension_tool_executors(
         if tool_name == ToolName::namespaced(ImageGenerationSettings::NAMESPACE, IMAGEGEN_TOOL_NAME)
             && !image_generation_available(turn_context, model_info)
         {
+            continue;
+        }
+        if tool_name == ToolName::plain("semantic_navigation") && !has_environment {
             continue;
         }
         let runtime = Arc::new(ExtensionToolAdapter::new(executor));

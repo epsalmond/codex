@@ -5,7 +5,7 @@ expression: popup
       Include logs and session history?
 › As
       Saving a ZIP does not submit feedback to OpenAI.
-  GP  Files may contain prompts, commands, and tool output:
+  so  Files may contain prompts, commands, and tool output:
         • codex-logs.log
         • client-logs.txt (if available)
         • codex-doctor-report.json

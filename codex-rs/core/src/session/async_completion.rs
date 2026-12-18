@@ -14,6 +14,7 @@ use crate::context::ContextualUserFragment;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::thread_manager::FiniteWorkHold;
 use codex_history::ResponseItemEnvelope;
 use codex_history::UserInputOrigin;
 use codex_protocol::ResponseItemId;
@@ -99,6 +100,7 @@ struct CompletionState {
 
 struct Record {
     lifecycle: Option<OwnedWorkRegistration>,
+    drain_hold: Option<Arc<FiniteWorkHold>>,
     work_kind: WorkKind,
     owner: ThreadId,
     turn_id: String,
@@ -119,6 +121,12 @@ struct Record {
     command: Option<String>,
     /// Optional display-only title supplied when the producer starts.
     title: Option<String>,
+    /// Root owners can still recover finished records from ended assignments via
+    /// [`CompletionDrain::ExplicitRootRecovery`]; non-root agents use exact-assignment matching.
+    allows_root_recovery: bool,
+    /// This assignment can no longer consume its result. An explicit root turn can still
+    /// recover the payload, but the daemon does not wait for an explicit turn during drain.
+    assignment_ended: bool,
 }
 
 /// Bounds the display-only command kept with each record for status views.
@@ -272,7 +280,7 @@ impl AsyncCompletions {
             owner
                 .services
                 .local_agent_runtime
-                .current_wake_assignment(owner.thread_id())
+                .current_open_wake_assignment(owner.thread_id())
         });
         let root_owner = self.root_owner.get() == Some(&true);
         self.state()
@@ -280,10 +288,11 @@ impl AsyncCompletions {
             .iter()
             .filter(|(_, record)| record.yielded || record.cell_yielded_for_visibility)
             .map(|(id, record)| {
-                let wakes_owner = match &wake_assignment {
-                    Some(assignment) => record.assignment.as_ref() == Some(assignment),
-                    None => root_owner && record.assignment.is_none(),
-                };
+                let wakes_owner = !record.assignment_ended
+                    && match &wake_assignment {
+                        Some(assignment) => record.assignment.as_ref() == Some(assignment),
+                        None => root_owner && record.assignment.is_none(),
+                    };
                 record.pending(id, wakes_owner)
             })
             .collect()
@@ -339,12 +348,33 @@ impl AsyncCompletions {
         })
     }
 
+    /// Paused root completions are still available to an explicit turn. During a graceful drain
+    /// only running producers need to hold the daemon when their results cannot start a wake.
+    pub(crate) fn release_ready_root_drain_holds_if_paused(&self, owner: &Session) {
+        if self.root_owner.get() != Some(&true) {
+            return;
+        }
+        let mut state = self.state();
+        if !owner.input_queue.wakeups_paused() {
+            return;
+        }
+        let released = state
+            .records
+            .values_mut()
+            .filter(|record| record.assignment.is_none() && record.terminal.is_some())
+            .filter_map(|record| record.drain_hold.take())
+            .collect::<Vec<_>>();
+        drop(state);
+        drop(released);
+    }
+
     // Never acquire the coordinator or start a turn while holding the record mutex.
     fn changed(self: &Arc<Self>) {
         self.pending_updates.send_replace(());
         let Some(owner) = self.owner.get().and_then(Weak::upgrade) else {
             return;
         };
+        self.release_ready_root_drain_holds_if_paused(&owner);
         let runtime = &owner.services.local_agent_runtime;
         if let Some(assignment) = runtime.current_wake_assignment(owner.thread_id()) {
             runtime.observe_owned_completions(&assignment, self);
@@ -487,6 +517,20 @@ impl AsyncCompletions {
         {
             return Err("async completion identifiers exceed the bounded record limit");
         }
+        // A held record can outlive the calling turn, from launch through publication and
+        // acceptance. Cells, services, and manually observed native commands have their own
+        // lifecycles outside this automatic native completion path.
+        let drain_hold = if matches!(producer, Producer::Process { .. })
+            && lifecycle.is_some_and(|registration| registration.kind() == WorkKind::Task)
+            && (turn.agent_assignment.get().is_some() || self.root_owner.get() == Some(&true))
+        {
+            self.owner
+                .get()
+                .and_then(Weak::upgrade)
+                .and_then(|session| session.services.local_agent_runtime.hold_finite_work())
+        } else {
+            None
+        };
         let admit = || {
             let mut state = self.state();
             if state.closed {
@@ -504,6 +548,7 @@ impl AsyncCompletions {
             );
             let mut record = Record {
                 lifecycle: None,
+                drain_hold,
                 work_kind: lifecycle.map_or(WorkKind::Task, OwnedWorkRegistration::kind),
                 owner,
                 turn_id: turn.sub_id.clone(),
@@ -519,6 +564,12 @@ impl AsyncCompletions {
                 recorded: false,
                 command: None,
                 title: None,
+                allows_root_recovery: self
+                    .root_owner
+                    .get()
+                    .copied()
+                    .unwrap_or(!turn.session_source.is_non_root_agent()),
+                assignment_ended: false,
             };
             // Preserve every identifier; reject before launch if escaped metadata cannot fit.
             if !record.metadata_fits(&id) {
@@ -635,13 +686,27 @@ impl AsyncCompletions {
             .collect()
     }
 
-    pub(super) fn accept(self: &Arc<Self>, ids: &[ResponseItemId]) {
+    #[cfg(test)]
+    fn accept(self: &Arc<Self>, ids: &[ResponseItemId]) {
+        self.accept_for_turn(ids, /*turn*/ None);
+    }
+
+    pub(super) fn accept_for_turn(
+        self: &Arc<Self>,
+        ids: &[ResponseItemId],
+        turn: Option<&TurnContext>,
+    ) {
         let mut state = self.state();
         let removed = ids
             .iter()
             .filter_map(|id| state.records.remove(id))
             .collect::<Vec<_>>();
         drop(state);
+        if let Some(turn) = turn
+            && let Some(hold) = removed.iter().find_map(|record| record.drain_hold.clone())
+        {
+            hold.keep_for_turn(turn);
+        }
         drop(removed);
         self.changed();
     }
@@ -655,9 +720,49 @@ impl AsyncCompletions {
         drop(removed);
         self.changed();
     }
+
+    /// Retires finished records whose assignment can no longer consume them, and marks running
+    /// records for that assignment to retire automatically once they finish.
+    pub(crate) fn mark_assignment_unconsumable(self: &Arc<Self>, assignment: &AgentAssignmentId) {
+        let mut state = self.state();
+        let mut retire_ids = Vec::new();
+        let mut released_holds = Vec::new();
+        let mut notify = false;
+        for (id, record) in &mut state.records {
+            if record.assignment.as_ref() != Some(assignment) {
+                continue;
+            }
+            if !record.assignment_ended {
+                record.assignment_ended = true;
+                notify = true;
+            }
+            if record.terminal.is_some() {
+                if record.allows_root_recovery {
+                    released_holds.extend(record.drain_hold.take());
+                } else if record.yielded {
+                    retire_ids.push(id.clone());
+                }
+            }
+        }
+        let removed = retire_ids
+            .into_iter()
+            .filter_map(|id| state.records.remove(&id))
+            .collect::<Vec<_>>();
+        let changed = notify || !removed.is_empty();
+        drop(state);
+        drop(removed);
+        drop(released_holds);
+        if changed {
+            self.changed();
+        }
+    }
 }
 
 impl Record {
+    fn retire_when_ready(&self) -> bool {
+        self.assignment_ended && !self.allows_root_recovery
+    }
+
     fn pending(&self, id: &ResponseItemId, wakes_owner: bool) -> PendingRecord {
         let (process_id, cell_id) = match &self.producer {
             Producer::Process {
@@ -830,10 +935,17 @@ impl Drop for CompletionReservation {
         let mut state = self.store.state();
         let records = &mut state.records;
         let removed = if self.registered {
-            if let Some(record) = records.get_mut(&self.id) {
-                record.yielded = true;
+            if records
+                .get(&self.id)
+                .is_some_and(|record| record.retire_when_ready() && record.terminal.is_some())
+            {
+                records.remove(&self.id)
+            } else {
+                if let Some(record) = records.get_mut(&self.id) {
+                    record.yielded = true;
+                }
+                None
             }
-            None
         } else {
             records.remove(&self.id)
         };
@@ -856,6 +968,25 @@ impl CompletionPublisher {
         // A cell publishes only after its provider-assigned ID is bound.
         if record.terminal.is_some() || matches!(record.producer, Producer::Cell { cell_id: None })
         {
+            return;
+        }
+        if record.retire_when_ready() && record.yielded {
+            let collected_cell = match &record.producer {
+                Producer::Cell {
+                    cell_id: Some(cell_id),
+                } if record.cell_identity_current => Some(cell_id.clone()),
+                _ => None,
+            };
+            let removed = state.records.remove(&self.id);
+            if let Some(cell_id) = collected_cell {
+                state.collected_cells.push_back((cell_id, self.id.clone()));
+                if state.collected_cells.len() > MAX_RESERVATIONS {
+                    state.collected_cells.pop_front();
+                }
+            }
+            drop(state);
+            drop(removed);
+            store.changed();
             return;
         }
         let status = match status {
@@ -891,6 +1022,11 @@ impl CompletionPublisher {
                 trim += ch.len_utf8();
             }
         }
+        let drain_hold = if record.assignment_ended {
+            record.drain_hold.take()
+        } else {
+            None
+        };
         if let Producer::Cell {
             cell_id: Some(cell_id),
         } = &record.producer
@@ -904,6 +1040,7 @@ impl CompletionPublisher {
         }
         drop(state);
         store.changed();
+        drop(drain_hold);
     }
 }
 

@@ -74,8 +74,8 @@ async fn initial_prompt_recall_precedes_cross_session_history() {
         if submit_follow_up {
             assert_chatwidget_snapshot!(
                 "initial_prompt_recalled_composer",
-                super::helpers::normalize_snapshot_paths(render_bottom_popup(
-                    &chat, /*width*/ 80
+                super::helpers::normalize_response_clock(super::helpers::normalize_snapshot_paths(
+                    render_bottom_popup(&chat, /*width*/ 80)
                 ))
             );
         }

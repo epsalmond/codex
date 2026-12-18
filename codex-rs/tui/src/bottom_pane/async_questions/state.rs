@@ -1,4 +1,4 @@
-//! Pending async questions retain drafts until handled locally, answered by another client, or a live turn ends.
+//! Pending async questions retain drafts across successful turns and reconcile committed answers by ID.
 //! Message IDs survive removal so replay cannot reopen an answered or skipped question.
 
 use super::*;
@@ -16,7 +16,6 @@ impl AsyncQuestions {
             return;
         }
         let was_empty = self.state.pending.is_empty();
-        let expires_at = (!self.expanded).then(|| Instant::now() + Duration::from_secs(30));
         for (index, question) in questions.iter().enumerate() {
             // Match the desktop's JSON.stringify([tool name, item id, question index]).
             let question_id =
@@ -50,7 +49,6 @@ impl AsyncQuestions {
                 question,
                 options_state,
                 draft: ComposerDraft::default(),
-                expires_at,
             });
         }
         if was_empty {
@@ -65,9 +63,6 @@ impl AsyncQuestions {
             self.option_viewport.take();
         }
         self.expanded = expanded && !self.state.pending.is_empty();
-        if self.expanded {
-            self.snooze_auto_resolution();
-        }
     }
 
     pub(crate) fn navigate(&mut self, forward: bool) -> bool {
@@ -83,27 +78,6 @@ impl AsyncQuestions {
         self.state.current_idx = next;
         self.restore_current_draft();
         true
-    }
-
-    pub(super) fn snooze_auto_resolution(&mut self) {
-        for question in &mut self.state.pending {
-            question.expires_at = None;
-        }
-    }
-
-    pub(super) fn timer_remaining(&self, now: Instant) -> Option<Duration> {
-        self.state
-            .pending
-            .iter()
-            .filter_map(|question| question.expires_at?.checked_duration_since(now))
-            .filter(|remaining| !remaining.is_zero())
-            .min()
-    }
-
-    pub(crate) fn countdown(&self, now: Instant) -> Option<String> {
-        self.timer_remaining(now)
-            .filter(|remaining| *remaining <= Duration::from_secs(20))
-            .map(|remaining| format!("{}s", remaining.as_secs_f64().ceil() as u64))
     }
 
     pub(super) fn go_next_or_submit(&mut self) {
@@ -167,11 +141,7 @@ impl AsyncQuestions {
     pub(crate) fn resolve_answers(&mut self, question_ids: &[String]) -> bool {
         // History can arrive before live questions or before restoring local drafts.
         self.state.answered_ids.extend(question_ids.iter().cloned());
-        // Older desktop replies identify the whole source message instead of one question.
-        let answered = |question: &PendingQuestion| {
-            question_ids.contains(&question.question_id)
-                || question_ids.contains(&question.message_id)
-        };
+        let answered = |question: &PendingQuestion| question.is_answered_by(question_ids);
         if !self.state.pending.iter().any(answered) {
             return false;
         }
@@ -199,6 +169,23 @@ impl AsyncQuestions {
             self.composer.reset_vim_mode();
         }
         displayed_answer_changed
+    }
+
+    /// Recover unsent drafts for questions another client answered during reconnect.
+    pub(crate) fn recover_answered_drafts(&mut self, question_ids: &[String]) -> Vec<String> {
+        if self
+            .current_answer()
+            .is_some_and(|question| question.is_answered_by(question_ids))
+        {
+            self.composer.cancel_history_search();
+            self.save_current_draft();
+        }
+        self.state
+            .pending
+            .iter()
+            .filter(|question| question.is_answered_by(question_ids))
+            .filter_map(PendingQuestion::recovered_draft)
+            .collect()
     }
 
     pub(crate) fn accept_answer(&mut self) {
@@ -257,15 +244,17 @@ impl AsyncQuestions {
         );
         self.state.seen_ids.extend(incoming.seen_ids);
         self.expanded = self.state.expanded && !self.state.pending.is_empty();
-        if self.expanded {
-            self.snooze_auto_resolution();
-        }
         self.restore_current_draft();
         self.resolve_answers(&answered_ids.into_iter().collect::<Vec<_>>());
     }
 }
 
 impl PendingQuestion {
+    fn is_answered_by(&self, ids: &[String]) -> bool {
+        // Older desktop replies identify the whole source message instead of one question.
+        ids.contains(&self.question_id) || ids.contains(&self.message_id)
+    }
+
     fn recovered_draft(&self) -> Option<String> {
         let answer = self.draft.text_with_pending();
         let answer = answer.trim();

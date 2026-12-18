@@ -21,6 +21,8 @@ use codex_tools::ToolSpec;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+const DECISION_GUIDANCE: &str = "For questions asked with this tool, give the user at least 10 minutes to respond before assuming an optional default. This minimum takes precedence over shorter optional clarification defaults. Continue independent work, and end the turn with the question pending when only dependent work remains. Required decisions and approvals need an explicit answer.";
+
 pub struct RequestUserInputAsyncHandler {
     pub(in crate::tools) namespace: AsyncUserToolNamespace,
     pub description: String,
@@ -77,9 +79,14 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
             }
         }
 
+        let description = if self.description.is_empty() {
+            DECISION_GUIDANCE.to_string()
+        } else {
+            format!("{}\n\n{DECISION_GUIDANCE}", self.description)
+        };
         self.namespace.spec(ResponsesApiTool {
             name: TOOL_NAME.to_string(),
-            description: self.description.clone(),
+            description,
             strict: false,
             defer_loading: None,
             parameters,

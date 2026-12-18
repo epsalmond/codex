@@ -23,6 +23,7 @@ pub(crate) use assignments::AssignmentReservation;
 pub(crate) use owned_work::NamedPendingWork;
 mod reports;
 pub(crate) use reports::ClaimedTerminalReport;
+pub(crate) use reports::ReportingDrainHold;
 pub(crate) use reports::TerminalReportDeliveryGuard;
 pub(crate) use reports::TerminalReportPublication;
 mod wake_queue;
@@ -201,6 +202,7 @@ struct TerminalReport {
     communication: InterAgentCommunication,
     delivery: ReportDeliveryState,
     mailbox_inserted: bool,
+    drain_hold: Option<Arc<crate::thread_manager::FiniteWorkHold>>,
 }
 
 #[derive(Default)]
@@ -208,9 +210,27 @@ pub(super) struct CoordinatorState {
     current_by_thread: HashMap<ThreadId, AgentAssignmentId>,
     assignments: HashMap<AgentAssignmentId, Assignment>,
     reports: HashMap<ResponseItemId, TerminalReport>,
+    reporting_drain_holds: HashMap<AgentAssignmentId, Arc<crate::thread_manager::FiniteWorkHold>>,
     pending_by_parent: HashMap<AgentAssignmentId, VecDeque<ResponseItemId>>,
     wake_queue: WakeQueue,
     outstanding_assignments: usize,
+    pending_unconsumable_completions: Vec<(
+        AgentAssignmentId,
+        std::sync::Weak<crate::session::async_completion::AsyncCompletions>,
+    )>,
+}
+
+impl CoordinatorState {
+    pub(super) fn note_assignment_unconsumable(
+        &mut self,
+        id: &AgentAssignmentId,
+        store: &std::sync::Weak<crate::session::async_completion::AsyncCompletions>,
+    ) {
+        if store.strong_count() > 0 {
+            self.pending_unconsumable_completions
+                .push((id.clone(), store.clone()));
+        }
+    }
 }
 
 /// The runtime shares this coordinator across every resident session in an agent tree.
@@ -230,6 +250,7 @@ impl AgentWakeCoordinator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             summary_before_mutation: None,
+            deferred_unconsumable: DeferredUnconsumableCompletions::default(),
         }
     }
 
@@ -265,6 +286,24 @@ impl AgentWakeCoordinator {
     }
 }
 
+#[derive(Default)]
+struct DeferredUnconsumableCompletions(
+    Vec<(
+        AgentAssignmentId,
+        std::sync::Weak<crate::session::async_completion::AsyncCompletions>,
+    )>,
+);
+
+impl Drop for DeferredUnconsumableCompletions {
+    fn drop(&mut self) {
+        for (assignment, store) in std::mem::take(&mut self.0) {
+            if let Some(store) = store.upgrade() {
+                store.mark_assignment_unconsumable(&assignment);
+            }
+        }
+    }
+}
+
 /// Holds the coordinator lock. The first mutable access records the tree work summary, and
 /// dropping the guard advances the event epoch, still under the lock, if that summary changed.
 /// Every summary change is therefore visible to `wait_for_wake_event_after` waiters.
@@ -272,6 +311,9 @@ pub(super) struct CoordinatorGuard<'a> {
     coordinator: &'a AgentWakeCoordinator,
     state: MutexGuard<'a, CoordinatorState>,
     summary_before_mutation: Option<TreeWorkSummary>,
+    // Declared after `state` so `MutexGuard` drops (unlocking the coordinator) before any
+    // completion store cleanup acquires locks or drops `OwnedWorkRegistration` handles.
+    deferred_unconsumable: DeferredUnconsumableCompletions,
 }
 
 impl CoordinatorGuard<'_> {
@@ -305,6 +347,8 @@ impl Drop for CoordinatorGuard<'_> {
         {
             self.coordinator.signal_wake_event_locked(&self.state);
         }
+        self.deferred_unconsumable.0 =
+            std::mem::take(&mut self.state.pending_unconsumable_completions);
     }
 }
 

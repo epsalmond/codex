@@ -395,7 +395,7 @@ async fn user_turn_unified_image_budget_enforces_dimension_and_patch_limits() ->
 
     assert_user_turn_local_image_resizes_to(
         (6401, 1),
-        (6000, 1),
+        (2048, 1),
         ImageBudgetPolicy::Unified,
         ResizeNoticeExpectation::Enabled,
     )
@@ -409,7 +409,7 @@ async fn user_turn_unified_image_budget_supports_responses_lite_without_original
 
     assert_user_turn_local_image_resizes_to(
         (2304, 864),
-        (2304, 864),
+        (2048, 768),
         ImageBudgetPolicy::UnifiedResponsesLiteWithoutOriginalSupport,
         ResizeNoticeExpectation::Disabled,
     )
@@ -992,7 +992,7 @@ async fn view_image_unified_budget_hides_detail_but_accepts_legacy_hints() -> an
         .as_array()
         .context("view_image should return image content")?;
     assert_eq!(output_items.len(), 1);
-    assert_eq!(output_items[0]["detail"], "original");
+    assert_eq!(output_items[0]["detail"], "high");
 
     let image_url = output_items[0]["image_url"]
         .as_str()
@@ -1001,7 +1001,7 @@ async fn view_image_unified_budget_hides_detail_but_accepts_legacy_hints() -> an
         .split_once(',')
         .context("view_image image_url should include a base64 payload")?;
     let image = load_from_memory(&BASE64_STANDARD.decode(payload)?)?;
-    assert_eq!(image.dimensions(), (2304, 864));
+    assert_eq!(image.dimensions(), (2048, 768));
 
     Ok(())
 }

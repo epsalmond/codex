@@ -1039,6 +1039,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
             },
         ]])
         .await;
+        app.config.features.disable(Feature::MultiAgentV2)?;
         app.config.model = Some("gpt-5.2".into());
         app.config.model_provider_id = "lifecycle-test".into();
         app.config.model_provider = ModelProviderInfo {
@@ -1052,6 +1053,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
             .with_model("gpt-5.2")
             .with_model_provider("lifecycle-test")
             .with_provider_name("Lifecycle test")
+            .with_root_config("features.multi_agent_v2 = false")
             .write(app.config.codex_home.as_path())?;
         let mut app_server =
             Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;

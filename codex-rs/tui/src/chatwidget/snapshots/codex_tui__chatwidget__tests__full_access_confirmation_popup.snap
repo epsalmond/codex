@@ -5,7 +5,7 @@ expression: popup
       Enable full access?
 › As  When Codex runs with full access, it can edit any file on your
       computer and run commands with network, without your approval.
-  GP  Exercise caution when enabling full access. This significantly
+  so  Exercise caution when enabling full access. This significantly
       increases the risk of data loss, leaks, or unexpected behavior.
 
 

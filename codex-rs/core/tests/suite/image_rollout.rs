@@ -275,7 +275,7 @@ async fn copy_paste_local_image_persists_rollout_request_shape() -> anyhow::Resu
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline { image_url },
-                detail: Some(ImageDetail::Original),
+                detail: Some(ImageDetail::High),
             },
             ContentItem::InputText {
                 text: codex_protocol::models::image_close_tag_text(),
@@ -370,7 +370,7 @@ async fn drag_drop_image_persists_rollout_request_shape() -> anyhow::Result<()> 
         content: vec![
             ContentItem::InputImage {
                 image: ImageReference::Inline { image_url },
-                detail: Some(ImageDetail::Original),
+                detail: Some(ImageDetail::High),
             },
             ContentItem::InputText {
                 text: "dropped image".to_string(),
@@ -748,7 +748,7 @@ async fn resumed_history_only_emits_resize_notices_for_new_images() -> anyhow::R
         };
         assert!(file_name.is_none());
         assert!(tags.is_empty());
-        assert_eq!(image::load_from_memory(data)?.dimensions(), (6000, 240));
+        assert_eq!(image::load_from_memory(data)?.dimensions(), (2048, 82));
     }
 
     let request = resumed_mock.single_request();
@@ -802,7 +802,7 @@ async fn resumed_history_only_emits_resize_notices_for_new_images() -> anyhow::R
 
     let expected_notice = concat!(
         "<image_resize_notice>\n",
-        "Image 1 of 1 in the preceding user message was resized from 6400x256 to 6000x240 pixels.\n",
+        "Image 1 of 1 in the preceding user message was resized from 6400x256 to 2048x82 pixels.\n",
         "</image_resize_notice>"
     );
     let resize_notices = request

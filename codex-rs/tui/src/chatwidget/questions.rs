@@ -1,5 +1,6 @@
 //! Connect the retained question editor to ordinary input delivery and queue navigation.
-//! Only an accepted local send or queue operation consumes an asynchronous answer.
+//! Successful turns leave questions open for a later answer. On failure or interruption,
+//! recover unsent answers into the composer.
 
 use super::*;
 use crate::bottom_pane::QuestionSubmission;
@@ -13,6 +14,16 @@ enum RecoveredAnswers {
 }
 
 impl ChatWidget {
+    pub(super) fn has_actionable_async_questions(&self) -> bool {
+        !self.blocks_direct_input
+            && !self.read_only_history
+            && self
+                .bottom_pane
+                .questions
+                .as_ref()
+                .is_some_and(|questions| questions.unanswered_count() > 0)
+    }
+
     pub(crate) fn mouse_capture(&self, owned_screen: bool) -> MouseCapture {
         if owned_screen
             && !self.bottom_pane.has_active_modal()
@@ -36,6 +47,20 @@ impl ChatWidget {
             self.pending_notification = None;
         }
         self.bottom_pane.take_question_drafts()
+    }
+
+    pub(super) fn supersede_pending_questions(&mut self) {
+        if let Some(drafts) = self.take_question_drafts() {
+            self.bottom_pane.append_question_drafts(&drafts);
+        }
+    }
+
+    pub(super) fn recover_answered_question_drafts(&mut self, question_ids: &[String]) {
+        let drafts = self
+            .bottom_pane
+            .question_editor()
+            .recover_answered_drafts(question_ids);
+        self.bottom_pane.append_question_drafts(&drafts);
     }
 
     pub(crate) fn needs_question_answer_history(&self) -> bool {
@@ -70,12 +95,18 @@ impl ChatWidget {
             .flatten()
             .map(|answer| answer.question_item_id)
             .collect();
-        if turns.iter().any(|turn| {
+        let abandoned = turns.iter().any(|turn| {
             Some(turn.id.as_str()) == self.last_turn_id()
-                && turn.status != codex_app_server_protocol::TurnStatus::InProgress
-        }) && let Some(drafts) = self.take_question_drafts()
-        {
-            self.bottom_pane.append_question_drafts(&drafts);
+                && matches!(
+                    turn.status,
+                    codex_app_server_protocol::TurnStatus::Interrupted
+                        | codex_app_server_protocol::TurnStatus::Failed
+                )
+        });
+        if abandoned {
+            self.supersede_pending_questions();
+        } else {
+            self.recover_answered_question_drafts(&confirmed);
         }
         self.bottom_pane
             .question_editor()
@@ -152,7 +183,7 @@ impl ChatWidget {
         let previous_count = self.bottom_pane.question_editor().unanswered_count();
         self.bottom_pane.push_async_questions(message_id, questions);
         let added_count = self.bottom_pane.question_editor().unanswered_count() - previous_count;
-        if added_count > 0 {
+        if added_count > 0 && self.has_actionable_async_questions() {
             let title = match questions {
                 [question] if !question.title.trim().is_empty() => {
                     truncate_text(question.title.trim(), /*max_graphemes*/ 30)

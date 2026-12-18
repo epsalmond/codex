@@ -1122,7 +1122,7 @@ pub(super) async fn submission_loop(
         updates.mark_changed();
     }
     loop {
-        let sub = tokio::select! {
+        let mut sub = tokio::select! {
             biased;
             _ = sess.services.local_agent_runtime.shutdown.cancelled() => {
                 if sess.services.local_agent_runtime.suspension_root().is_some() {
@@ -1217,332 +1217,17 @@ pub(super) async fn submission_loop(
             "Submission"
         );
         let dispatch_span = submission_dispatch_span(&sub);
-        let should_exit = async {
-            let op = match sub.op {
-                SubmissionOp::Answer(reply) => {reply.dispatch(&sess).await;return false;}
-                SubmissionOp::TurnInput {
-                    request,
-                    mode,
-                    reply,
-                } => {
-                    let request = WithTurnExtensionData {
-                        request: *request,
-                        turn_extension_init: sub.turn_extension_init,
-                    };
-                    // Keep the link on the dispatch even when trace-level input spans are enabled.
-                    let result = turn_input::admit(
-                        &sess,
-                        &dispatch_span,
-                        request,
-                        mode,
-                        sub.id.clone(),
-                        /*realtime_admission*/ None,
-                    )
-                    .await;
-                    let _ = reply.send(result);
-                    return false;
-                }
-                SubmissionOp::AttachEnvironment(request) => {
-                    request.apply(&sess, sub.id).await;
-                    return false;
-                }
-                SubmissionOp::StopWorker(reply) => {
-                    SamplingInterrupt::request(&sess, Some(reply)).await;
-                    return false;
-                }
-                SubmissionOp::Protocol(op) => *op,
-            };
-            match op {
-                Op::Interrupt => {
-                    interrupt(&sess).await;
-                    false
-                }
-                Op::FailTurn { turn_id, error } => {
-                    sess.fail_turn_if_active(&turn_id, error).await;
-                    false
-                }
-                Op::InterruptAgent => {
-                    SamplingInterrupt::request(&sess, /*slot_reply*/ None).await;
-                    false
-                }
-                Op::InterruptIfNoPendingInput { turn_id, reply } => {
-                    sess.interrupt_turn_if_no_pending_input(&turn_id, reply)
-                        .await;
-                    false
-                }
-                Op::CleanBackgroundTerminals => {
-                    clean_background_terminals(&sess).await;
-                    false
-                }
-                Op::RealtimeConversationStart(params) => {
-                    if let Err(err) =
-                        handle_realtime_conversation_start(&sess, sub.id.clone(), params).await
-                    {
-                        sess.send_event_raw(Event {
-                            id: sub.id.clone(),
-                            msg: EventMsg::Error(ErrorEvent {
-                                misalignment: None,
-                                message: err.to_string(),
-                                codex_error_info: Some(CodexErrorInfo::Other),
-                            }),
-                        })
-                        .await;
-                    }
-                    false
-                }
-                Op::RealtimeConversationAttach {
-                    params,
-                    options,
-                    reply,
-                } => {
-                    let result =
-                        crate::realtime_conversation::handle_attach(&sess, sub.id, params, options)
-                            .await;
-                    let _ = reply.send(result);
-                    false
-                }
-                Op::RealtimeConversationAttachStream {
-                    params,
-                    transport,
-                    reply,
-                } => {
-                    let result = crate::realtime_conversation::handle_attach_stream(
-                        &sess, sub.id, params, transport,
-                    )
-                    .await;
-                    let _ = reply.send(result);
-                    false
-                }
-                Op::RealtimeConversationEnd { realtime_session_id, reply } => {
-                    crate::realtime_conversation::handle_end(&sess, sub.id, &realtime_session_id, reply).await;
-                    false
-                }
-                Op::RealtimeConversationDetach {
-                    realtime_session_id,
-                    reply,
-                } => {
-                    crate::realtime_conversation::handle_detach(&sess, &realtime_session_id, reply)
-                        .await;
-                    false
-                }
-                Op::RealtimeConversationAudio(params) => {
-                    handle_realtime_conversation_audio(&sess, sub.id.clone(), params).await;
-                    false
-                }
-                Op::RealtimeConversationText(params) => {
-                    handle_realtime_conversation_text(&sess, sub.id.clone(), params).await;
-                    false
-                }
-                Op::RealtimeConversationSpeech(params) => {
-                    handle_realtime_conversation_speech(&sess, sub.id.clone(), params).await;
-                    false
-                }
-                Op::RealtimeConversationClose => {
-                    handle_realtime_conversation_close(&sess, sub.id.clone()).await;
-                    false
-                }
-                Op::RealtimeConversationListVoices => {
-                    realtime_conversation_list_voices(&sess, sub.id.clone()).await;
-                    false
-                }
-                Op::RecoverTurn {
-                    thread_settings,
-                    start_options,
-                    reply,
-                } => {
-                    let result = turn_input::handle_recovery(
-                        &sess,
-                        WithTurnExtensionData {
-                            request: thread_settings,
-                            turn_extension_init: sub.turn_extension_init,
-                        },
-                        start_options,
-                        sub.id.clone(),
-                    )
-                    .await;
-                    let _ = reply.send(result);
-                    false
-                }
-                Op::SuspendTurnAndShutdown { reply } => {
-                    let result =
-                        super::turn_suspension::suspend_turn_and_shutdown(&sess, sub.id.clone())
-                            .await;
-                    // Exit only after history is durable and its writer has closed; an error
-                    // must leave responsibility for the thread with the current worker.
-                    let should_exit = matches!(
-                        &result,
-                        Ok(codex_protocol::turn_input::SuspendTurnOutcome::Suspended { .. })
-                    );
-                    let _ = reply.send(result);
-                    should_exit
-                }
-                Op::ThreadSettings {
-                    thread_settings,
-                    reply,
-                } => {
-                    let _settings_guard = thread_settings::acquire_persistence_lock(&sess).await;
-                    let thread_settings = WithTurnExtensionData {
-                        request: thread_settings,
-                        turn_extension_init: sub.turn_extension_init,
-                    };
-                    match thread_settings::update(&sess, thread_settings, reply.is_some()).await {
-                        Ok(commit) => {
-                            match (reply, commit.host_acceptance) {
-                                (Some(mut reply), Some(acceptance)) => {
-                                    // Leave the submission loop free to process interrupts.
-                                    tokio::spawn(async move {
-                                        tokio::select! {
-                                            _ = reply.closed() => {}
-                                            result = acceptance => {
-                                                let result = result.map_err(|error| {
-                                                    CodexErr::from(std::io::Error::other(format!(
-                                                        "service tier committed locally; host acceptance unconfirmed: {error}"
-                                                    )))
-                                                });
-                                                let _ = reply.send(result);
-                                            }
-                                        }
-                                    });
-                                }
-                                (Some(reply), None) => {
-                                    // The caller may hold a lock its event consumer needs.
-                                    let _ = reply.send(Ok(()));
-                                }
-                                (None, _) => {}
-                            }
-                            thread_settings::emit_applied(&sess, sub.id.clone(), commit.snapshot)
-                                .await;
-                        }
-                        Err(error) => {
-                            let message = format!("invalid thread settings override: {error}");
-                            if let Some(reply) = reply {
-                                let _ = reply.send(Err(CodexErr::InvalidRequest(message)));
-                            } else {
-                                sess.send_event_raw(Event {
-                                    id: sub.id.clone(),
-                                    msg: EventMsg::Error(ErrorEvent {
-                                        misalignment: None,
-                                        message,
-                                        codex_error_info: Some(CodexErrorInfo::BadRequest),
-                                    }),
-                                })
-                                .await;
-                            }
-                        }
-                    }
-                    false
-                }
-                Op::ReplaceDynamicTools { tools, reply } => {
-                    let _ = reply.send(sess.replace_dynamic_tools(tools).await);
-                    false
-                }
-                Op::TurnSettings {
-                    turn_id,
-                    update,
-                    reply,
-                } => {
-                    let outcome = sess.apply_turn_settings(&turn_id, update).await;
-                    let _ = reply.send(outcome);
-                    false
-                }
-                Op::InterAgentCommunication {
-                    communication,
-                    start_options,
-                } => {
-                    let communication =
-                        crate::PendingAgentMessage::new(communication, sub.message_delivery);
-                    inter_agent_communication(&sess, sub.id.clone(), communication, start_options)
-                        .await;
-                    false
-                }
-                Op::ExecApproval {
-                    id: approval_id,
-                    turn_id,
-                    decision,
-                } => {
-                    sess.resolve_exec_approval(approval_id, turn_id, decision, Some(submissions.as_mut()))
-                        .await;
-                    false
-                }
-                Op::CancelPatchApproval { id, turn_id } => {
-                    cancel_patch_approval(&sess, &id, Some(&turn_id)).await;
-                    false
-                }
-                Op::PatchApproval {
-                    id,
-                    decision: ReviewDecision::Abort,
-                } => {
-                    cancel_patch_approval(&sess, &id, /*expected_turn_id*/ None).await;
-                    false
-                }
-                Op::PatchApproval { id, decision } => {
-                    sess.notify_approval(&id, decision).await;
-                    false
-                }
-                Op::DynamicToolResponse { id, response } => {
-                    dynamic_tool_response(&sess, id, DynamicToolCallResult::ContentItems(response)).await;
-                    false
-                }
-                Op::DynamicToolResult { id, response } => {
-                    dynamic_tool_response(&sess, id, response).await;
-                    false
-                }
-                Op::RefreshMcpServers => {
-                    refresh_mcp_servers(&sess);
-                    false
-                }
-                Op::ReloadUserConfig => {
-                    reload_user_config(&sess).await;
-                    false
-                }
-                Op::Compact => {
-                    compact(&sess, sub.id.clone()).await;
-                    false
-                }
-                Op::Shake {
-                    mode,
-                    expected_fingerprint,
-                } => {
-                    shake(&sess, sub.id.clone(), mode, expected_fingerprint).await;
-                    false
-                }
-                Op::SetThreadMemoryMode { mode } => {
-                    set_thread_memory_mode(&sess, sub.id.clone(), mode).await;
-                    false
-                }
-                Op::RunUserShellCommand {
-                    command,
-                    timeout_ms,
-                } => {
-                    run_user_shell_command(&sess, sub.id.clone(), command, timeout_ms).await;
-                    false
-                }
-                Op::ResolveElicitation {
-                    server_name,
-                    request_id,
-                    decision,
-                    content,
-                    meta,
-                } => {
-                    resolve_elicitation(&sess, server_name, request_id, decision, content, meta)
-                        .await;
-                    false
-                }
-                Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
-                Op::Review { review_request } => {
-                    review(&sess, &config, sub.id.clone(), review_request).await;
-                    false
-                }
-                Op::ApproveGuardianDeniedAction { event } => {
-                    approve_guardian_denied_action(&sess, event).await;
-                    false
-                }
-                _ => false, // Ignore unknown ops; enum is non_exhaustive to allow extensions.
-            }
-        }
-        .instrument(dispatch_span.clone())
+        let residency_guard = sub.residency_guard.take();
+        let should_exit = dispatch_submission(
+            &sess,
+            &config,
+            submissions.as_mut(),
+            sub,
+            dispatch_span.clone(),
+        )
+        .instrument(dispatch_span)
         .await;
-        drop(sub.residency_guard);
+        drop(residency_guard);
         if should_exit {
             shutdown_received = true;
             break;
@@ -1551,7 +1236,11 @@ pub(super) async fn submission_loop(
     // If the submission loop exits because the channel closed without an
     // explicit shutdown op, still run session teardown.
     if !shutdown_received {
-        shutdown_session_runtime(&sess).await;
+        box_submission_future(|| async {
+            shutdown_session_runtime(&sess).await;
+            false
+        })
+        .await;
         if let Some(live_thread) = sess.live_thread()
             && let Err(err) = live_thread.shutdown().await
         {
@@ -1570,6 +1259,358 @@ pub(super) async fn submission_loop(
             .record_ended(codex_rollout_trace::RolloutStatus::Aborted);
     }
     debug!("Agent loop exited");
+}
+
+/// Heap-allocates a single submission handler future outside `dispatch_submission`'s stack frame so
+/// unoptimized debug builds do not reserve stack space for every `Op` variant simultaneously.
+#[inline(never)]
+fn box_submission_future<'a, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool> + Send + 'a,
+{
+    Box::pin(make())
+}
+
+fn dispatch_submission<'a>(
+    sess: &'a Arc<Session>,
+    config: &'a Arc<Config>,
+    submissions: std::pin::Pin<&'a mut futures::stream::Peekable<Receiver<Box<Submission>>>>,
+    sub: Submission,
+    dispatch_span: tracing::Span,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    let op = match sub.op {
+        SubmissionOp::Answer(reply) => {
+            return box_submission_future(move || async move {
+                reply.dispatch(sess).await;
+                false
+            });
+        }
+        SubmissionOp::TurnInput {
+            request,
+            mode,
+            reply,
+        } => {
+            return box_submission_future(move || async move {
+                let request = WithTurnExtensionData {
+                    request: *request,
+                    turn_extension_init: sub.turn_extension_init,
+                };
+                // Keep the link on the dispatch even when trace-level input spans are enabled.
+                let result = turn_input::admit(
+                    sess,
+                    &dispatch_span,
+                    request,
+                    mode,
+                    sub.id.clone(),
+                    /*realtime_admission*/ None,
+                )
+                .await;
+                let _ = reply.send(result);
+                false
+            });
+        }
+        SubmissionOp::AttachEnvironment(request) => {
+            return box_submission_future(move || async move {
+                request.apply(sess, sub.id).await;
+                false
+            });
+        }
+        SubmissionOp::StopWorker(reply) => {
+            return box_submission_future(move || async move {
+                SamplingInterrupt::request(sess, Some(reply)).await;
+                false
+            });
+        }
+        SubmissionOp::Protocol(op) => *op,
+    };
+    match op {
+        Op::Interrupt => box_submission_future(move || async move {
+            interrupt(sess).await;
+            false
+        }),
+        Op::FailTurn { turn_id, error } => box_submission_future(move || async move {
+            sess.fail_turn_if_active(&turn_id, error).await;
+            false
+        }),
+        Op::InterruptAgent => box_submission_future(move || async move {
+            SamplingInterrupt::request(sess, /*slot_reply*/ None).await;
+            false
+        }),
+        Op::InterruptIfNoPendingInput { turn_id, reply } => {
+            box_submission_future(move || async move {
+                sess.interrupt_turn_if_no_pending_input(&turn_id, reply)
+                    .await;
+                false
+            })
+        }
+        Op::CleanBackgroundTerminals => box_submission_future(move || async move {
+            clean_background_terminals(sess).await;
+            false
+        }),
+        Op::RealtimeConversationStart(params) => box_submission_future(move || async move {
+            if let Err(err) = handle_realtime_conversation_start(sess, sub.id.clone(), params).await
+            {
+                sess.send_event_raw(Event {
+                    id: sub.id.clone(),
+                    msg: EventMsg::Error(ErrorEvent {
+                        misalignment: None,
+                        message: err.to_string(),
+                        codex_error_info: Some(CodexErrorInfo::Other),
+                    }),
+                })
+                .await;
+            }
+            false
+        }),
+        Op::RealtimeConversationAttach {
+            params,
+            options,
+            reply,
+        } => box_submission_future(move || async move {
+            let result =
+                crate::realtime_conversation::handle_attach(sess, sub.id, params, options).await;
+            let _ = reply.send(result);
+            false
+        }),
+        Op::RealtimeConversationAttachStream {
+            params,
+            transport,
+            reply,
+        } => box_submission_future(move || async move {
+            let result =
+                crate::realtime_conversation::handle_attach_stream(sess, sub.id, params, transport)
+                    .await;
+            let _ = reply.send(result);
+            false
+        }),
+        Op::RealtimeConversationEnd {
+            realtime_session_id,
+            reply,
+        } => box_submission_future(move || async move {
+            crate::realtime_conversation::handle_end(sess, sub.id, &realtime_session_id, reply)
+                .await;
+            false
+        }),
+        Op::RealtimeConversationDetach {
+            realtime_session_id,
+            reply,
+        } => box_submission_future(move || async move {
+            crate::realtime_conversation::handle_detach(sess, &realtime_session_id, reply).await;
+            false
+        }),
+        Op::RealtimeConversationAudio(params) => box_submission_future(move || async move {
+            handle_realtime_conversation_audio(sess, sub.id.clone(), params).await;
+            false
+        }),
+        Op::RealtimeConversationText(params) => box_submission_future(move || async move {
+            handle_realtime_conversation_text(sess, sub.id.clone(), params).await;
+            false
+        }),
+        Op::RealtimeConversationSpeech(params) => box_submission_future(move || async move {
+            handle_realtime_conversation_speech(sess, sub.id.clone(), params).await;
+            false
+        }),
+        Op::RealtimeConversationClose => box_submission_future(move || async move {
+            handle_realtime_conversation_close(sess, sub.id.clone()).await;
+            false
+        }),
+        Op::RealtimeConversationListVoices => box_submission_future(move || async move {
+            realtime_conversation_list_voices(sess, sub.id.clone()).await;
+            false
+        }),
+        Op::RecoverTurn {
+            thread_settings,
+            start_options,
+            reply,
+        } => box_submission_future(move || async move {
+            let result = turn_input::handle_recovery(
+                sess,
+                WithTurnExtensionData {
+                    request: thread_settings,
+                    turn_extension_init: sub.turn_extension_init,
+                },
+                start_options,
+                sub.id.clone(),
+            )
+            .await;
+            let _ = reply.send(result);
+            false
+        }),
+        Op::SuspendTurnAndShutdown { reply } => box_submission_future(move || async move {
+            let result =
+                super::turn_suspension::suspend_turn_and_shutdown(sess, sub.id.clone()).await;
+            // Exit only after history is durable and its writer has closed; an error
+            // must leave responsibility for the thread with the current worker.
+            let should_exit = matches!(
+                &result,
+                Ok(codex_protocol::turn_input::SuspendTurnOutcome::Suspended { .. })
+            );
+            let _ = reply.send(result);
+            should_exit
+        }),
+        Op::ThreadSettings {
+            thread_settings,
+            reply,
+        } => box_submission_future(move || async move {
+            let _settings_guard = thread_settings::acquire_persistence_lock(sess).await;
+            let thread_settings = WithTurnExtensionData {
+                request: thread_settings,
+                turn_extension_init: sub.turn_extension_init,
+            };
+            match thread_settings::update(sess, thread_settings, reply.is_some()).await {
+                Ok(commit) => {
+                    match (reply, commit.host_acceptance) {
+                        (Some(mut reply), Some(acceptance)) => {
+                            // Leave the submission loop free to process interrupts.
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = reply.closed() => {}
+                                    result = acceptance => {
+                                        let result = result.map_err(|error| {
+                                            CodexErr::from(std::io::Error::other(format!(
+                                                "service tier committed locally; host acceptance unconfirmed: {error}"
+                                            )))
+                                        });
+                                        let _ = reply.send(result);
+                                    }
+                                }
+                            });
+                        }
+                        (Some(reply), None) => {
+                            // The caller may hold a lock its event consumer needs.
+                            let _ = reply.send(Ok(()));
+                        }
+                        (None, _) => {}
+                    }
+                    thread_settings::emit_applied(sess, sub.id.clone(), commit.snapshot).await;
+                }
+                Err(error) => {
+                    let message = format!("invalid thread settings override: {error}");
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(CodexErr::InvalidRequest(message)));
+                    } else {
+                        sess.send_event_raw(Event {
+                            id: sub.id.clone(),
+                            msg: EventMsg::Error(ErrorEvent {
+                                misalignment: None,
+                                message,
+                                codex_error_info: Some(CodexErrorInfo::BadRequest),
+                            }),
+                        })
+                        .await;
+                    }
+                }
+            }
+            false
+        }),
+        Op::ReplaceDynamicTools { tools, reply } => box_submission_future(move || async move {
+            let _ = reply.send(sess.replace_dynamic_tools(tools).await);
+            false
+        }),
+        Op::TurnSettings {
+            turn_id,
+            update,
+            reply,
+        } => box_submission_future(move || async move {
+            let outcome = sess.apply_turn_settings(&turn_id, update).await;
+            let _ = reply.send(outcome);
+            false
+        }),
+        Op::InterAgentCommunication {
+            communication,
+            start_options,
+        } => box_submission_future(move || async move {
+            let communication =
+                crate::PendingAgentMessage::new(communication, sub.message_delivery);
+            inter_agent_communication(sess, sub.id.clone(), communication, start_options).await;
+            false
+        }),
+        Op::ExecApproval {
+            id: approval_id,
+            turn_id,
+            decision,
+        } => box_submission_future(move || async move {
+            sess.resolve_exec_approval(approval_id, turn_id, decision, Some(submissions))
+                .await;
+            false
+        }),
+        Op::CancelPatchApproval { id, turn_id } => box_submission_future(move || async move {
+            cancel_patch_approval(sess, &id, Some(&turn_id)).await;
+            false
+        }),
+        Op::PatchApproval {
+            id,
+            decision: ReviewDecision::Abort,
+        } => box_submission_future(move || async move {
+            cancel_patch_approval(sess, &id, /*expected_turn_id*/ None).await;
+            false
+        }),
+        Op::PatchApproval { id, decision } => box_submission_future(move || async move {
+            sess.notify_approval(&id, decision).await;
+            false
+        }),
+        Op::DynamicToolResponse { id, response } => box_submission_future(move || async move {
+            dynamic_tool_response(sess, id, DynamicToolCallResult::ContentItems(response)).await;
+            false
+        }),
+        Op::DynamicToolResult { id, response } => box_submission_future(move || async move {
+            dynamic_tool_response(sess, id, response).await;
+            false
+        }),
+        Op::RefreshMcpServers => {
+            refresh_mcp_servers(sess);
+            box_submission_future(|| std::future::ready(false))
+        }
+        Op::ReloadUserConfig => box_submission_future(move || async move {
+            reload_user_config(sess).await;
+            false
+        }),
+        Op::Compact => box_submission_future(move || async move {
+            compact(sess, sub.id.clone()).await;
+            false
+        }),
+        Op::Shake {
+            mode,
+            expected_fingerprint,
+        } => box_submission_future(move || async move {
+            shake(sess, sub.id.clone(), mode, expected_fingerprint).await;
+            false
+        }),
+        Op::SetThreadMemoryMode { mode } => box_submission_future(move || async move {
+            set_thread_memory_mode(sess, sub.id.clone(), mode).await;
+            false
+        }),
+        Op::RunUserShellCommand {
+            command,
+            timeout_ms,
+        } => box_submission_future(move || async move {
+            run_user_shell_command(sess, sub.id.clone(), command, timeout_ms).await;
+            false
+        }),
+        Op::ResolveElicitation {
+            server_name,
+            request_id,
+            decision,
+            content,
+            meta,
+        } => box_submission_future(move || async move {
+            resolve_elicitation(sess, server_name, request_id, decision, content, meta).await;
+            false
+        }),
+        Op::Shutdown => box_submission_future(move || shutdown(sess, sub.id)),
+        Op::Review { review_request } => box_submission_future(move || async move {
+            review(sess, config, sub.id.clone(), review_request).await;
+            false
+        }),
+        Op::ApproveGuardianDeniedAction { event } => box_submission_future(move || async move {
+            approve_guardian_denied_action(sess, event).await;
+            false
+        }),
+        _ => box_submission_future(|| std::future::ready(false)), // Ignore unknown ops; enum is non_exhaustive to allow extensions.
+    }
 }
 
 async fn approve_guardian_denied_action(sess: &Arc<Session>, event: GuardianAssessmentEvent) {

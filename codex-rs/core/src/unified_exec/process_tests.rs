@@ -32,6 +32,7 @@ struct MockExecProcess {
     write_response: WriteResponse,
     read_responses: Mutex<VecDeque<ReadResponse>>,
     terminate_error: Option<String>,
+    #[cfg(unix)]
     termination_gate: Option<Arc<TerminationGate>>,
     wake_tx: watch::Sender<u64>,
     cleanup: mpsc::UnboundedSender<Cleanup>,
@@ -56,6 +57,7 @@ impl MockExecProcess {
     }
 
     async fn terminate(&self) -> Result<(), ExecServerError> {
+        #[cfg(unix)]
         if let Some(gate) = &self.termination_gate {
             gate.called.notify_one();
             gate.acknowledged
@@ -126,6 +128,7 @@ fn remote_start(
             },
             read_responses: Mutex::new(VecDeque::new()),
             terminate_error,
+            #[cfg(unix)]
             termination_gate: None,
             wake_tx,
             cleanup,
@@ -190,6 +193,46 @@ async fn dropping_explicitly_abandoned_remote_start_does_not_clean_up_twice() {
     process.abandon_start();
     assert_eq!(observed.try_recv(), Ok(Cleanup::AbandonStart));
 
+    drop(process);
+    assert_eq!(observed.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandon_start_followed_by_terminate_confirmed_or_terminate_cleans_up_once() {
+    let (process, mut observed) = remote_process_with_cleanup(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    )
+    .await;
+    process.abandon_start();
+    assert_eq!(observed.try_recv(), Ok(Cleanup::AbandonStart));
+
+    process
+        .terminate_confirmed()
+        .await
+        .expect("abandoned process should not re-terminate");
+    process.terminate();
+    drop(process);
+    assert_eq!(observed.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandon_start_after_failed_termination_does_not_clean_up_twice() {
+    let (process, mut observed) = remote_process_with_cleanup(
+        WriteStatus::Accepted,
+        Some("terminate rejected".to_string()),
+        /*sandbox_type*/ None,
+    )
+    .await;
+    let err = process
+        .terminate_confirmed()
+        .await
+        .expect_err("expected terminate failure");
+    assert!(matches!(err, UnifiedExecError::ProcessFailed { .. }));
+    assert_eq!(observed.try_recv(), Ok(Cleanup::Terminate));
+
+    process.finish_failed_termination("terminate rejected".to_string());
     drop(process);
     assert_eq!(observed.recv().await, None);
 }
@@ -282,6 +325,7 @@ async fn remote_lifecycle_updates_preserve_recovered_exit_state(write_status: Wr
                     sandbox_denied: true,
                 }])),
                 terminate_error: None,
+                #[cfg(unix)]
                 termination_gate: None,
                 wake_tx,
                 cleanup: mpsc::unbounded_channel().0,
@@ -380,11 +424,13 @@ async fn remote_process_preserves_executor_sandbox_type() {
 
 /// Explicit remote acknowledgement gate: these tests never infer completion
 /// from a local PID disappearing or a timer elapsing.
+#[cfg(unix)]
 pub(super) struct TerminationGate {
     pub(super) called: tokio::sync::Notify,
     pub(super) acknowledged: tokio::sync::Semaphore,
 }
 
+#[cfg(unix)]
 pub(super) async fn gated_remote_process(
     terminate_error: Option<String>,
 ) -> (Arc<UnifiedExecProcess>, Arc<TerminationGate>) {

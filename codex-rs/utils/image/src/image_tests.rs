@@ -520,3 +520,178 @@ async fn cache_shares_live_source_bytes_but_only_retains_transformed_output() {
         &load(mode).bytes
     ));
 }
+
+fn noisy_rgba_image(width: u32, height: u32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    ImageBuffer::from_fn(width, height, |x, y| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407 ^ u64::from(x) ^ (u64::from(y) << 16));
+        Rgba([
+            (state >> 24) as u8,
+            (state >> 32) as u8,
+            (state >> 40) as u8,
+            255,
+        ])
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bounds_large_noisy_png_for_non_original_modes_in_both_decoders() {
+    let image = noisy_rgba_image(/*width*/ 2048, /*height*/ 1536);
+    let raw_png = image_bytes(&image, ImageFormat::Png);
+    assert!(
+        raw_png.len() > 500_000,
+        "expected raw noisy PNG > 500 KB, got {} bytes",
+        raw_png.len()
+    );
+
+    for decoder in [PromptImageDecoder::Legacy, PromptImageDecoder::Sanitizer] {
+        let processed = load_for_prompt_bytes_with_decoder(
+            Path::new("noisy-ui.png"),
+            raw_png.clone(),
+            PromptImageMode::HIGH_DETAIL,
+            decoder,
+        )
+        .expect("process large noisy PNG");
+
+        assert_eq!(processed.mime, "image/jpeg");
+        assert!(
+            processed.bytes.len() <= MAX_BOUNDED_PROMPT_IMAGE_BYTES,
+            "expected <= {MAX_BOUNDED_PROMPT_IMAGE_BYTES} bytes, got {} ({decoder:?})",
+            processed.bytes.len()
+        );
+        assert_eq!(
+            image::guess_format(&processed.bytes).expect("detect JPEG output"),
+            ImageFormat::Jpeg
+        );
+        let decoded = image::load_from_memory(&processed.bytes).expect("decode bounded JPEG");
+        assert_eq!(decoded.dimensions(), (processed.width, processed.height));
+        assert!(processed.width.max(processed.height) >= 640);
+
+        let data_url = processed.into_data_url();
+        assert!(
+            data_url.len() <= 500_000,
+            "expected data URL <= 500_000 bytes, got {} ({decoder:?})",
+            data_url.len()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preserves_large_noisy_png_for_original_detail_in_both_decoders() {
+    let image = noisy_rgba_image(/*width*/ 2048, /*height*/ 1536);
+    let raw_png = image_bytes(&image, ImageFormat::Png);
+    assert!(raw_png.len() > 500_000);
+
+    for decoder in [PromptImageDecoder::Legacy, PromptImageDecoder::Sanitizer] {
+        let processed = load_for_prompt_bytes_with_decoder(
+            Path::new("noisy-original.png"),
+            raw_png.clone(),
+            PromptImageMode::ORIGINAL_DETAIL,
+            decoder,
+        )
+        .expect("process large noisy PNG at original detail");
+
+        assert_eq!(processed.mime, "image/png");
+        assert_eq!((processed.width, processed.height), (2048, 1536));
+        assert_eq!(
+            image::guess_format(&processed.bytes).expect("detect PNG output"),
+            ImageFormat::Png
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_small_png_with_alpha_untouched_under_high_detail() {
+    let image = ImageBuffer::from_fn(128, 96, |x, y| {
+        Rgba([
+            (x * 2) as u8,
+            (y * 2) as u8,
+            180,
+            if x < 32 { 0 } else { 200 },
+        ])
+    });
+    let raw_png = image_bytes(&image, ImageFormat::Png);
+    assert!(raw_png.len() <= MAX_BOUNDED_PROMPT_IMAGE_BYTES);
+
+    let legacy = load_for_prompt_bytes_with_decoder(
+        Path::new("small-alpha.png"),
+        raw_png.clone(),
+        PromptImageMode::HIGH_DETAIL,
+        PromptImageDecoder::Legacy,
+    )
+    .expect("legacy small alpha PNG");
+    assert_eq!(legacy.mime, "image/png");
+    assert_eq!(*legacy.bytes, raw_png);
+
+    let sanitized = load_for_prompt_bytes_with_decoder(
+        Path::new("small-alpha.png"),
+        raw_png,
+        PromptImageMode::HIGH_DETAIL,
+        PromptImageDecoder::Sanitizer,
+    )
+    .expect("sanitized small alpha PNG");
+    assert_eq!(sanitized.mime, "image/png");
+    let decoded = image::load_from_memory(&sanitized.bytes).expect("decode sanitized PNG");
+    assert!(decoded.color().has_alpha());
+    assert_eq!(decoded.to_rgba8().get_pixel(4, 4).0[3], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flattens_alpha_onto_white_when_converting_oversized_transparent_png_to_jpeg() {
+    let mut image = noisy_rgba_image(/*width*/ 1600, /*height*/ 1200);
+    for y in 0..64 {
+        for x in 0..64 {
+            image.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        }
+    }
+    let raw_png = image_bytes(&image, ImageFormat::Png);
+    assert!(raw_png.len() > MAX_BOUNDED_PROMPT_IMAGE_BYTES);
+
+    for decoder in [PromptImageDecoder::Legacy, PromptImageDecoder::Sanitizer] {
+        let processed = load_for_prompt_bytes_with_decoder(
+            Path::new("oversized-alpha.png"),
+            raw_png.clone(),
+            PromptImageMode::HIGH_DETAIL,
+            decoder,
+        )
+        .expect("process oversized transparent PNG");
+
+        assert_eq!(processed.mime, "image/jpeg");
+        assert!(processed.bytes.len() <= MAX_BOUNDED_PROMPT_IMAGE_BYTES);
+        let decoded = image::load_from_memory(&processed.bytes)
+            .expect("decode JPEG")
+            .to_rgb8();
+        let [r, g, b] = decoded.get_pixel(8, 8).0;
+        assert!(
+            r > 240 && g > 240 && b > 240,
+            "expected transparent corner flattened to white, got [{r}, {g}, {b}] ({decoder:?})"
+        );
+    }
+}
+
+#[test]
+fn steps_down_dimensions_when_jpeg_quality_alone_exceeds_budget() {
+    let image =
+        DynamicImage::ImageRgba8(noisy_rgba_image(/*width*/ 1600, /*height*/ 1200));
+    let tight_budget = 150_000;
+    let (bytes, width, height) =
+        sanitizer::encode_bounded_jpeg(&image, tight_budget).expect("encode bounded JPEG");
+
+    assert!(
+        bytes.len() <= tight_budget,
+        "expected <= {tight_budget} bytes, got {}",
+        bytes.len()
+    );
+    assert!(
+        width < 1600 && height < 1200,
+        "expected dimension downscale, got {width}x{height}"
+    );
+    assert!(
+        width.max(height) >= 640,
+        "expected long edge >= 640 floor, got {width}x{height}"
+    );
+    let decoded = image::load_from_memory(&bytes).expect("decode bounded JPEG");
+    assert_eq!(decoded.dimensions(), (width, height));
+}

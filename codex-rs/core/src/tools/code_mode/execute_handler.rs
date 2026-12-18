@@ -30,6 +30,8 @@ use super::telemetry::trace_id;
 
 type CodeModeNestedTool = (Arc<ToolSpec>, Option<Arc<dyn CoreToolRuntime>>);
 
+const WAKE_MODE_CODE_MODE_TIMER_REFUSAL: &str = "Refused standalone timer wait in wake mode before starting a Code Mode cell. Do not sleep in JavaScript to wait for work; continue independent work or end your turn and resume when the native completion event or child report arrives.";
+
 pub struct CodeModeExecuteHandler {
     spec: ToolSpec,
     catalog_format: codex_code_mode::ToolCatalogFormat,
@@ -62,6 +64,13 @@ impl CodeModeExecuteHandler {
     ) -> Result<CodeModeToolOutput, FunctionCallError> {
         let args =
             codex_code_mode::parse_exec_source(&code).map_err(FunctionCallError::RespondToModel)?;
+        if step_context.turn.wake_mode_idle_delay_guard_active()
+            && codex_code_mode::is_standalone_timer_wait(&args.code)
+        {
+            return Err(FunctionCallError::RespondToModel(
+                WAKE_MODE_CODE_MODE_TIMER_REFUSAL.to_string(),
+            ));
+        }
         let exec = ExecContext {
             session,
             turn: Arc::clone(&step_context.turn),
