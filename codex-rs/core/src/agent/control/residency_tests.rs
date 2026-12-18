@@ -1,4 +1,5 @@
 use super::ThreadEvictionOutcome;
+use super::ThreadEvictionPolicy;
 use super::V2Residency;
 use super::V2ResidencySlot;
 use crate::StartThreadOptions;
@@ -114,7 +115,11 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
             .expect("dispatch the accepted prefix");
         assert_eq!(
             state
-                .try_evict_v2_thread(Arc::clone(&first.thread), &membership)
+                .try_evict_v2_thread(
+                    Arc::clone(&first.thread),
+                    &membership,
+                    ThreadEvictionPolicy::Standard
+                )
                 .await
                 .unwrap(),
             ThreadEvictionOutcome::Busy,
@@ -125,6 +130,24 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
         .update_thread_settings(ThreadSettingsOverrides::default())
         .await
         .expect("dispatch queued notice before eviction");
+
+    // Passive progress observers must not cause the session to discard a running
+    // hook. Explicit capacity pressure below still uses the standard eviction policy.
+    first
+        .thread
+        .session
+        .hooks()
+        .schedule_async_task(std::future::pending());
+    assert_eq!(
+        manager
+            .try_evict_v2_thread_with_policy(
+                Arc::clone(&first.thread),
+                ThreadEvictionPolicy::PreserveSessionState,
+            )
+            .await
+            .unwrap(),
+        ThreadEvictionOutcome::Busy,
+    );
 
     let second_slot = control
         .reserve_v2_residency_slot(&state, &config, &membership, ThreadId::new())
@@ -1053,7 +1076,11 @@ async fn exclusive_eviction_recheck_retains_live_registration_and_startup_pin(
     assert!(pin.is_some());
     assert_eq!(
         state
-            .try_evict_v2_thread(Arc::clone(&child.thread), &membership)
+            .try_evict_v2_thread(
+                Arc::clone(&child.thread),
+                &membership,
+                ThreadEvictionPolicy::Standard
+            )
             .await
             .unwrap(),
         super::ThreadEvictionOutcome::Busy
@@ -1067,7 +1094,11 @@ async fn exclusive_eviction_recheck_retains_live_registration_and_startup_pin(
     assert!(!session.services.async_completions.has_owned_work());
     assert_eq!(
         state
-            .try_evict_v2_thread(Arc::clone(&child.thread), &membership)
+            .try_evict_v2_thread(
+                Arc::clone(&child.thread),
+                &membership,
+                ThreadEvictionPolicy::Standard
+            )
             .await
             .unwrap(),
         super::ThreadEvictionOutcome::Busy
@@ -1084,7 +1115,11 @@ async fn exclusive_eviction_recheck_retains_live_registration_and_startup_pin(
     drop(exclusive);
     assert_eq!(
         state
-            .try_evict_v2_thread(Arc::clone(&child.thread), &membership)
+            .try_evict_v2_thread(
+                Arc::clone(&child.thread),
+                &membership,
+                ThreadEvictionPolicy::Standard
+            )
             .await
             .unwrap(),
         super::ThreadEvictionOutcome::Evicted

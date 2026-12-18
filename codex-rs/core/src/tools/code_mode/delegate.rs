@@ -1,7 +1,9 @@
+use codex_extension_api::CodeModeCellTiming;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 
 use crate::agent::control::OwnedWorkRegistration;
 use crate::tools::context::ToolCallOrigin;
@@ -24,6 +26,7 @@ use super::cell_completion::CellCompletion;
 use super::telemetry::DispatchInterruption;
 use super::telemetry::NestedToolDispatchTrace;
 use super::telemetry::trace_id;
+use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::tools::ExecutedToolCalls;
 use crate::tools::call_trace;
@@ -63,8 +66,86 @@ pub(super) struct CodeModeCellDelegate {
     pub(super) work_registration: Mutex<Option<OwnedWorkRegistration>>,
 }
 
+// A terminal wait can receive its result after cell_closed. Keep the yield alive
+// until both the dispatch gate and any in-flight observers have released it.
+pub(super) struct YieldedCell {
+    session: Weak<Session>,
+    call_id: String,
+    cell_id: CellId,
+    pub(super) collected: AtomicBool,
+}
+
+impl YieldedCell {
+    fn report(&self, timing: CodeModeCellTiming) {
+        if let Some(session) = self.session.upgrade() {
+            for observer in session.services.extensions.tool_lifecycle_contributors() {
+                observer.on_code_mode_cell_timing(
+                    &session.thread_id.to_string(),
+                    &self.call_id,
+                    self.cell_id.as_str(),
+                    timing,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for YieldedCell {
+    fn drop(&mut self) {
+        if !*self.collected.get_mut() {
+            self.report(CodeModeCellTiming::CellUnavailable);
+        }
+    }
+}
+
+#[must_use = "dropping the guard closes cell dispatch"]
+/// Owns dispatch until the first response hands a yielded cell to its gate.
+pub(super) struct StartingCell<'a> {
+    broker: &'a CodeModeDispatchBroker,
+    cell_id: &'a CellId,
+    handed_off: bool,
+}
+
+impl StartingCell<'_> {
+    #[cfg(test)]
+    pub(super) fn keep_ready(mut self) {
+        self.handed_off = true;
+    }
+
+    pub(super) fn record_yield(mut self, session: &Arc<Session>, call_id: &str) {
+        let cell = Arc::new(YieldedCell {
+            session: Arc::downgrade(session),
+            call_id: call_id.into(),
+            cell_id: self.cell_id.clone(),
+            collected: AtomicBool::new(false),
+        });
+        cell.report(CodeModeCellTiming::ExecYielded);
+        // If closure won, dropping the local guard balances the buffered yield.
+        let mut gates = self
+            .broker
+            .dispatch_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(gate) = gates.get_mut(self.cell_id)
+            && *gate.ready.borrow()
+        {
+            gate.yielded = Some(cell);
+            self.handed_off = true;
+        }
+    }
+}
+
+impl Drop for StartingCell<'_> {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.broker.close_cell(self.cell_id);
+        }
+    }
+}
+
 struct CellDispatchGate {
     delegate: Weak<CodeModeCellDelegate>,
+    yielded: Option<Arc<YieldedCell>>,
     ready: watch::Sender<bool>,
     // Callbacks may create the gate before exec attaches its origin. None means
     // no origin is attached; Some retains the original item and window across
@@ -115,6 +196,7 @@ impl CodeModeDispatchBroker {
             .or_insert_with(|| CellDispatchGate {
                 delegate: Weak::new(),
                 ready: watch::channel(false).0,
+                yielded: None,
                 originating_call: None,
                 worker: None,
             });
@@ -155,25 +237,25 @@ impl CodeModeDispatchBroker {
             .cloned()
     }
 
-    pub(super) fn mark_cell_ready_for_dispatch(
-        &self,
-        cell_id: &CellId,
+    pub(super) fn mark_cell_ready_for_dispatch<'a>(
+        &'a self,
+        cell_id: &'a CellId,
         originating_call: Option<ToolCallOrigin>,
-    ) {
-        let ready = {
-            let mut dispatch_gates = self
-                .dispatch_gates
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // execute attached the live delegate before returning its ID. Native close may
-            // already have removed that gate; an initial response cannot reopen it.
-            let Some(gate) = dispatch_gates.get_mut(cell_id) else {
-                return;
-            };
+    ) -> StartingCell<'a> {
+        let mut dispatch_gates = self
+            .dispatch_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A native close can remove the gate before the initial response arrives.
+        if let Some(gate) = dispatch_gates.get_mut(cell_id) {
             gate.originating_call = originating_call;
-            gate.ready.clone()
-        };
-        ready.send_replace(true);
+            gate.ready.send_replace(true);
+        }
+        StartingCell {
+            broker: self,
+            cell_id,
+            handed_off: false,
+        }
     }
 
     /// Keeps the dispatch worker alive for a live cell until the cell closes.
@@ -198,15 +280,24 @@ impl CodeModeDispatchBroker {
             .and_then(|gate| gate.originating_call.clone())
     }
 
+    pub(super) fn yielded_cell(&self, cell_id: &CellId) -> Option<Arc<YieldedCell>> {
+        self.dispatch_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cell_id)?
+            .yielded
+            .clone()
+    }
+
     pub(super) fn close_cell(&self, cell_id: &CellId) {
         let mut dispatch_gates = self
             .dispatch_gates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Dropping the gate releases the cell's worker lease.
-        dispatch_gates.remove(cell_id);
-        drop(dispatch_gates);
+        let gate = dispatch_gates.remove(cell_id);
         self.executed_tool_calls.finish_cell_recording(cell_id);
+        drop(dispatch_gates);
+        drop(gate);
     }
 
     pub(super) fn forget_closed_completion(&self, cell_id: &CellId) {
@@ -252,6 +343,7 @@ fn dispatch_gate(
         .or_insert_with(|| CellDispatchGate {
             delegate: Weak::new(),
             ready: watch::channel(false).0,
+            yielded: None,
             originating_call: None,
             worker: None,
         })
@@ -267,7 +359,12 @@ fn remove_dispatch_gate(
         Ok(dispatch_gates) => dispatch_gates,
         Err(poisoned) => poisoned.into_inner(),
     };
-    dispatch_gates.remove(cell_id);
+    if dispatch_gates
+        .get(cell_id)
+        .is_some_and(|gate| !*gate.ready.borrow())
+    {
+        dispatch_gates.remove(cell_id);
+    }
 }
 
 async fn wait_until_cell_ready_for_dispatch(

@@ -790,7 +790,7 @@ async fn session_info_preserves_styled_tooltip_links() {
 }
 
 #[tokio::test]
-async fn session_info_first_event_respects_tooltip_preference() {
+async fn session_info_first_event_only_commits_the_header() {
     let config = test_config().await;
     let mut local_settings = crate::test_support::client_settings(&config);
     for show_tooltips in [true, false] {
@@ -807,7 +807,7 @@ async fn session_info_first_event_respects_tooltip_preference() {
         );
 
         let rendered = render_transcript(&cell).join("\n");
-        assert_eq!(rendered.contains("To get started"), show_tooltips);
+        assert!(!rendered.contains("To get started"));
         assert!(!rendered.contains("Model just became available"));
         assert!(!rendered.contains("model changed:"));
     }
@@ -968,6 +968,17 @@ fn error_event_oversized_input_snapshot() {
     );
     let rendered = render_lines(&cell.display_lines(/*width*/ 120)).join("\n");
     insta::assert_snapshot!(rendered);
+}
+
+#[test]
+fn error_event_gateway_device_login_snapshot() {
+    let cell = new_error_event(codex_login::OAuthSessionError::DeviceLoginRequired.to_string());
+    let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
+    insta::assert_snapshot!(rendered, @"
+    ■ Gateway sign-in required. Start a new interactive session with `codex` to sign in, then retry.
+
+    If you use `[model_providers.<id>.gateway_oauth]` and sign-in doesn't start, try `codex --no-daemon`.
+    ");
 }
 
 #[test]

@@ -44,7 +44,7 @@ async fn status_line_subagents_updates_during_parent_streaming() -> Result<()> {
     let mut app = make_test_app().await;
     let root = ThreadId::new();
     let child = ThreadId::new();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.ensure_thread_channel(root);
     app.activate_thread_channel(root).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -92,7 +92,7 @@ async fn status_line_subagents_follows_restart_failure_and_close() -> Result<()>
     let mut app = make_test_app().await;
     let root = ThreadId::new();
     let child = ThreadId::new();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.bind_thread_view(Some(root));
     app.chat_widget.setup_status_line(
         vec![StatusLineItem::ActiveSubagents],
@@ -166,7 +166,7 @@ async fn status_line_subagents_keeps_root_counts_when_viewing_child() -> Result<
     let child = ThreadId::new();
     let grandchild = ThreadId::new();
     let sibling = ThreadId::new();
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.bind_thread_view(Some(root));
     app.chat_widget.setup_status_line(
         vec![StatusLineItem::ActiveSubagents],
@@ -199,9 +199,9 @@ async fn status_line_subagents_keeps_root_counts_when_viewing_child() -> Result<
     .await?;
     assert_eq!(rendered_count(&app), "SubAgents: 2/3");
 
-    app.threads.agent_navigation.clear();
-    app.primary_thread_id = Some(ThreadId::new());
-    app.bind_thread_view(app.primary_thread_id);
+    app.agents_mut().clear();
+    app.bind_task_root(ThreadId::new());
+    app.bind_thread_view(app.root_thread_id());
     app.sync_active_agent_label();
     assert_eq!(rendered_count(&app), "SubAgents: 0/0");
     Ok(())
@@ -213,7 +213,7 @@ async fn status_line_subagents_counts_waiting_owner_through_ready_error_and_rest
     let mut app = make_test_app().await;
     let server = crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     let [root, child] = [900, 901].map(ThreadId::from_u128);
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.bind_thread_view(Some(root));
     app.upsert_agent_picker_thread(root, None, None, false);
     app.chat_widget.setup_status_line(
@@ -233,10 +233,7 @@ async fn status_line_subagents_counts_waiting_owner_through_ready_error_and_rest
         .await;
     }
     let list = |app: &mut App, jobs: Result<Vec<crate::multi_agents::AgentPendingJob>, String>| {
-        let request = app
-            .threads
-            .agent_navigation
-            .begin_pending_jobs_request(child);
+        let request = app.agents_mut().begin_pending_jobs_request(child);
         app.apply_agent_picker_pending_jobs(root, vec![(child, request, jobs)]);
     };
     let job = crate::multi_agents::AgentPendingJob {
@@ -319,7 +316,7 @@ async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_
     let mut app = make_test_app().await;
     let server = crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     let [root, child] = [910, 911].map(ThreadId::from_u128);
-    app.primary_thread_id = Some(root);
+    app.bind_task_root(root);
     app.bind_thread_view(Some(root));
     app.upsert_agent_picker_thread(root, None, None, false);
     app.chat_widget.setup_status_line(
@@ -339,10 +336,7 @@ async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_
     }
 
     let apply_jobs = |app: &mut App, jobs: Vec<crate::multi_agents::AgentPendingJob>| {
-        let request = app
-            .threads
-            .agent_navigation
-            .begin_pending_jobs_request(child);
+        let request = app.agents_mut().begin_pending_jobs_request(child);
         app.apply_agent_picker_pending_jobs(root, vec![(child, request, Ok(jobs))]);
     };
 
@@ -358,7 +352,7 @@ async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_
         }],
     );
     assert_eq!(
-        app.threads.agent_navigation.subagent_counts(Some(root)),
+        app.agents().subagent_counts(Some(root)),
         crate::multi_agents::SubagentCounts {
             total: 1,
             running: 0,
@@ -369,12 +363,7 @@ async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_
         rendered_count(&app),
         "SubAgents: 1/1 (0 working, 1 waiting)"
     );
-    assert!(
-        app.threads
-            .agent_navigation
-            .idle_close_targets(root)
-            .is_empty()
-    );
+    assert!(app.agents().idle_close_targets(root).is_empty());
 
     // Once the command finishes and core retires the unconsumable record, the change event and
     // empty pending list clear the waiting count and allow idle close.
@@ -391,7 +380,7 @@ async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_
     .await;
     apply_jobs(&mut app, Vec::new());
     assert_eq!(
-        app.threads.agent_navigation.subagent_counts(Some(root)),
+        app.agents().subagent_counts(Some(root)),
         crate::multi_agents::SubagentCounts {
             total: 1,
             running: 0,
@@ -399,9 +388,6 @@ async fn status_line_subagents_clears_waiting_count_after_interrupted_child_job_
         }
     );
     assert_eq!(rendered_count(&app), "SubAgents: 0/1");
-    assert_eq!(
-        app.threads.agent_navigation.idle_close_targets(root),
-        vec![child]
-    );
+    assert_eq!(app.agents().idle_close_targets(root), vec![child]);
     Ok(())
 }

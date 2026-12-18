@@ -54,7 +54,6 @@ pub(crate) struct AgentNavigationState {
     pending_work_unknown: HashSet<ThreadId>,
     /// Bounded row details and freshness guards for asynchronous picker refreshes.
     pub(super) picker_state: AgentPickerState,
-    /// Stable first-seen traversal order for picker rows and keyboard cycling.
     /// First-seen order for keyboard cycling. The picker groups waiting threads first.
     order: Vec<ThreadId>,
     /// Threads with observed terminal liveness that must not be revived by delayed activity.
@@ -78,6 +77,8 @@ pub(crate) struct AgentNavigationState {
     pub(super) picker_refresh: Option<AgentPickerRefreshState>,
     /// Ancestry discovery is queued or needed for a child observed while parked.
     pub(super) needs_discovery: bool,
+    /// A successful loaded-thread search need not be repeated until the next visit.
+    pub(super) backfilled: bool,
 }
 
 /// Direction of keyboard traversal through the first-seen order.
@@ -114,6 +115,18 @@ pub(super) struct AgentPickerRefreshState {
 }
 
 impl AgentNavigationState {
+    /// Keep the known children for immediate request replay. An outstanding
+    /// picker response from the previous visit is no longer authoritative.
+    pub(super) fn begin_visit(&mut self, root: ThreadId, parent_owned: bool) {
+        if parent_owned {
+            self.mark_parent_owned(root);
+        } else {
+            self.parent_owned_threads.remove(&root);
+        }
+        self.backfilled = false;
+        self.needs_discovery |= self.picker_refresh.take().is_some();
+    }
+
     pub(crate) fn begin_picker_refresh(&mut self, thread_id: ThreadId) -> Option<Uuid> {
         if self
             .picker_refresh
@@ -546,23 +559,12 @@ impl AgentNavigationState {
     /// This is used when `App` tears down thread event state and needs the picker cache to return
     /// to a pristine single-session state.
     pub(crate) fn clear(&mut self) {
-        self.threads.clear();
-        self.pending_work.clear();
-        self.pending_work_requests.clear();
-        self.pending_work_unknown.clear();
-        self.picker_state.clear();
-        self.order.clear();
-        self.stopped_threads.clear();
-        self.parent_owned_threads.clear();
-        self.picker_excluded_threads.clear();
-        self.dismissed_threads.clear();
-        self.awaiting_first_turn.clear();
-        self.turn_observed.clear();
-        self.subagent_threads.clear();
-        self.unload_checks.clear();
-        self.pending_approvals.clear();
-        self.picker_refresh = None;
-        self.needs_discovery = false;
+        let mut picker_state = std::mem::take(&mut self.picker_state);
+        picker_state.clear();
+        *self = Self {
+            picker_state,
+            ..Self::default()
+        };
     }
 
     /// Removes a tracked thread entirely from picker metadata and traversal order.
@@ -592,9 +594,9 @@ impl AgentNavigationState {
     /// `App` uses this to decide whether the picker should be available even when the collaboration
     /// feature flag is currently disabled, because already-existing sub-agent threads should remain
     /// inspectable.
-    pub(crate) fn has_non_primary_thread(&self, primary_thread_id: Option<ThreadId>) -> bool {
+    pub(crate) fn has_child_thread(&self, root_thread_id: Option<ThreadId>) -> bool {
         self.threads.keys().any(|thread_id| {
-            Some(*thread_id) != primary_thread_id
+            Some(*thread_id) != root_thread_id
                 && !self.picker_excluded_threads.contains(thread_id)
                 && !self.dismissed_threads.contains(thread_id)
         })
@@ -653,12 +655,12 @@ impl AgentNavigationState {
 
     pub(crate) fn ordered_path_backed_subagent_threads(
         &self,
-        primary_thread_id: Option<ThreadId>,
+        root_thread_id: Option<ThreadId>,
     ) -> Vec<(ThreadId, &AgentPickerThreadEntry)> {
         self.visible_threads()
             .into_iter()
             .filter(|(thread_id, entry)| {
-                Some(*thread_id) != primary_thread_id
+                Some(*thread_id) != root_thread_id
                     && entry
                         .agent_path
                         .as_deref()
@@ -715,14 +717,14 @@ impl AgentNavigationState {
     pub(crate) fn active_agent_label(
         &self,
         current_displayed_thread_id: Option<ThreadId>,
-        primary_thread_id: Option<ThreadId>,
+        root_thread_id: Option<ThreadId>,
     ) -> Option<String> {
         if self.threads.len() <= 1 {
             return None;
         }
 
         let thread_id = current_displayed_thread_id?;
-        let is_primary = primary_thread_id == Some(thread_id);
+        let is_primary = root_thread_id == Some(thread_id);
         Some(
             self.threads
                 .get(&thread_id)

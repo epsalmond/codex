@@ -69,6 +69,50 @@ fn empty_layers_compose_to_none() {
 }
 
 #[test]
+fn higher_priority_workspace_announcements_replace_the_list_in_file_order() {
+    let low = r#"workspace_announcements = [{ id = "old", message = "Old notice" }]"#;
+    let message = "é".repeat(500);
+    let title = "界".repeat(100);
+    let button_label = "✓".repeat(100);
+    let high = format!(
+        r#"
+[[workspace_announcements]]
+id = "z"
+message = "{message}"
+title = "{title}"
+
+[[workspace_announcements]]
+id = "a"
+message = "Another notice"
+button_label = "{button_label}"
+"#
+    );
+    let composed = compose(vec![layer("low", "Low", low), layer("high", "High", &high)])
+        .expect("compose workspace announcements")
+        .expect("announcements alone are requirements");
+    assert_eq!(
+        composed.workspace_announcements,
+        Some(vec![
+            crate::WorkspaceAnnouncementToml {
+                id: "z".to_string(),
+                message,
+                title: Some(title),
+                button_label: None,
+            },
+            crate::WorkspaceAnnouncementToml {
+                id: "a".to_string(),
+                message: "Another notice".to_string(),
+                title: None,
+                button_label: Some(button_label),
+            },
+        ])
+    );
+
+    let clear = "workspace_announcements = []";
+    assert_composed(low, clear, clear);
+}
+
+#[test]
 fn allow_local_defaults_to_true_after_composition() {
     for (contents, configured, allowed) in [
         ("", None, true),
@@ -1223,6 +1267,7 @@ base_url = "https://new.example/team"
 name = "Gateway"
 base_url = "https://new.example/team/v1"
 model_catalog_url = "https://new.example/team/v1/models"
+usage_url = "https://new.example/team/v1/usage/me"
 wire_api = "responses"
 requires_openai_auth = false
 [model_providers.gateway.gateway_oauth]
@@ -1298,6 +1343,10 @@ name = "X-Gateway-Authorization"
         let providers = requirements.model_providers.unwrap();
         let provider = &providers["gateway"];
         assert_eq!(provider.requires_openai_auth, requires_openai_auth);
+        assert_eq!(
+            provider.usage_url.as_deref().map(String::as_str),
+            Some("https://gateway.example/v1/usage/me")
+        );
         assert_eq!(
             provider.gateway_oauth.as_ref().unwrap().delivery(),
             &codex_model_provider_info::GatewayOAuthDelivery::Header {

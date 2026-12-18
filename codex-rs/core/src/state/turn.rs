@@ -1,6 +1,7 @@
 //! Turn-scoped state, input waiters, and active turn metadata.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex as SyncMutex;
 use std::sync::PoisonError;
@@ -13,6 +14,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use codex_diagnostics::GaugeGuard;
+use codex_protocol::ResponseItemId;
 use codex_protocol::dynamic_tools::DynamicToolCallResult;
 use codex_rmcp_client::ElicitationResponse;
 use rmcp::model::RequestId;
@@ -40,6 +42,8 @@ pub(crate) struct ActiveTurn {
     pub(crate) turn_id: Option<String>,
     /// Set only after execution admission succeeds; retained through finishing.
     pub(crate) admitted: bool,
+    /// This turn was reserved to wake on agent mail already recorded in history.
+    pub(crate) from_recorded_mail: bool,
     pub(crate) task: Option<RunningTask>,
     pub(crate) sampling_interrupt: Option<SamplingInterrupt>,
     /// Present once the task has finished and the turn holds the slot only for end-of-turn work
@@ -47,6 +51,8 @@ pub(crate) struct ActiveTurn {
     /// cancelled when the final batch is recorded. Explicit input replaces such a turn instead
     /// of waiting. Reservations that have not started still accept inputs.
     pub(crate) finishing: Option<CancellationToken>,
+    /// Hosted mail can leave the queue before its ID is visible in history.
+    pub(crate) injected_mail_ids: HashSet<ResponseItemId>,
     pub(crate) prompts: Prompts,
     pub(crate) turn_state: Arc<Mutex<TurnState>>,
     /// Signals once when `task` is installed. Dropping the turn closes it, so input that found
@@ -83,9 +89,11 @@ impl Default for ActiveTurn {
         Self {
             turn_id: None,
             admitted: false,
+            from_recorded_mail: false,
             task: None,
             sampling_interrupt: None,
             finishing: None,
+            injected_mail_ids: HashSet::new(),
             prompts: Prompts::default(),
             turn_state: Arc::new(Mutex::new(TurnState::default())),
             task_installed: watch::Sender::new(()),

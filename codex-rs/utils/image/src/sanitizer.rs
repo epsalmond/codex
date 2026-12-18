@@ -163,6 +163,7 @@ pub(super) fn sanitize(
         source_height,
         width: final_width,
         height: final_height,
+        sanitized_color: Some(img.color()),
     })
 }
 

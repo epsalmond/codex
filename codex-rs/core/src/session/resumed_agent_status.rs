@@ -214,6 +214,7 @@ mod tests {
             Box::pin(async {
                 Ok(store::TurnPage {
                     turns: vec![self.turn.clone()],
+                    items_revision: None,
                     next_cursor: None,
                     backwards_cursor: None,
                 })
