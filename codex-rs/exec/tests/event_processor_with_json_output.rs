@@ -1499,6 +1499,7 @@ fn token_usage_update_is_emitted_on_turn_completion() {
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             token_usage: TokenUsageInfo::full_context_window(/*context_window*/ 128_000).into(),
+            context_usage: None,
         },
     ));
 

@@ -379,6 +379,7 @@ fn turn_completed(status: TurnStatus) -> ServerNotification {
     ServerNotification::TurnCompleted(TurnCompletedNotification {
         thread_id: "thread-1".to_string(),
         turn: turn("turn-1", status),
+        context_usage: None,
     })
 }
 

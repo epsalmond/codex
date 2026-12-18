@@ -3617,6 +3617,7 @@ async fn observational_pre_tool_use_matches_by_name_and_times_out_slow_hooks() {
                     status_message: None,
                     additional_context_limit: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                 }],
             }],
             ..Default::default()

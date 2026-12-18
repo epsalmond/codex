@@ -707,7 +707,7 @@ mod tests {
             StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         assert!(render_lines(&view, /*width*/ 80).contains("gpt-5.2-codex · SubAgents: 2/4"));
         view.handle_key_event(KeyCode::Down.into());

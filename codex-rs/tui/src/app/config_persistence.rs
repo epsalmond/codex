@@ -518,11 +518,8 @@ impl App {
         let word_completion = self.local_settings.tui.word_completion;
         let history_persistence = self.local_settings.history.persistence;
         let ephemeral = self.config.ephemeral;
-        self.chat_widget.configure_word_completion(
-            word_completion,
-            history_persistence,
-            ephemeral,
-        );
+        self.chat_widget
+            .configure_word_completion(word_completion, history_persistence, ephemeral);
         self.chat_widget.local_settings.tui.status_line_provider =
             self.local_settings.tui.status_line_provider.clone();
         self.refresh_transcript_document_links();

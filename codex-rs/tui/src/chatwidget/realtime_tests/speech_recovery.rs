@@ -114,6 +114,7 @@ async fn cloud_delegated_answer_stays_in_text_transcript() {
                 completed_at: None,
                 duration_ms: None,
             },
+            context_usage: None,
         }),
         /*replay_kind*/ None,
     );

@@ -1312,6 +1312,7 @@ mod tests {
                     /*context_window*/ 10,
                 )
                 .into(),
+                context_usage: None,
             });
         for notification in [error, entered, usage] {
             assert!(server_notification_requires_delivery(

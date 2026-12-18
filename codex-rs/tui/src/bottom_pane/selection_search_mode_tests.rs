@@ -29,7 +29,7 @@ fn picker() -> (
         ListSelectionView::new(
             params,
             AppEventSender::new(tx),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         ),
         rx,
     )

@@ -1,8 +1,6 @@
 #[path = "reduction_outcome_tests.rs"]
 mod reduction_outcome_tests;
 use crate::McpRefreshReason;
-use crate::SleepFuture;
-use crate::SleepRequest;
 use crate::agent::LocalAgentControl;
 use codex_mcp::McpServerKey;
 use codex_protocol::ContextWindowId;

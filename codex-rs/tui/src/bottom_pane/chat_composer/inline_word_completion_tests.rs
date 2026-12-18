@@ -1,5 +1,6 @@
 use super::*;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 fn composer_with_vocabulary() -> ChatComposer {
     let (mut composer, _) = super::super::tests::new_test_composer();
