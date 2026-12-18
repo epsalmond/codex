@@ -20,7 +20,11 @@ Checked from the receipt (reported by the Mac that ran the binary):
     verify-version expects it on the hosted runner;
   - rustc from codex-rs/rust-toolchain.toml at the release commit;
   - a source tree with only the version stamp applied;
-  - the unpacked package reporting the same version (package_smoke).
+  - the unpacked package reporting the same version (package_smoke);
+  - the offline savings estimator test the hosted build job runs.
+With --reference-archive (the same attempt's hosted x86_64 Linux archive), the
+macOS archive must have exactly the hosted package layout: the same paths,
+file types and symlink targets, without the Linux-only bundled bwrap.
 """
 
 import argparse
@@ -39,6 +43,8 @@ MH_EXECUTE = 0x2
 MH_DSYM = 0xA
 LC_UUID = 0x1B
 ALLOWED_CHANGES = {" M codex-rs/Cargo.toml", " M codex-rs/Cargo.lock"}
+# Paths the hosted Linux package has and the macOS package does not.
+LINUX_ONLY_PATHS = {"codex-resources/bwrap"}
 CI_TAG = re.compile(
     r"^local-features-v[0-9]+\.[0-9]+\.[0-9]+-main-r[0-9]{14}\.[0-9a-f]{52}$"
 )
@@ -92,6 +98,74 @@ def read_members(path, names, label):
     missing = sorted(set(names) - set(found))
     require(not missing, f"{label} is missing {', '.join(missing)}")
     return found
+
+
+def dwarf_files(path, label):
+    """Return {binary: DWARF bytes}; each dSYM holds exactly one DWARF file.
+
+    rustc names it after the crate with a hash suffix (for example
+    DWARF/codex-98c37855c43a63df), so only its directory is fixed.
+    """
+    prefixes = {
+        name: f"codex-symbols-{TARGET}/{name}.dSYM/Contents/Resources/DWARF/"
+        for name in BINARIES
+    }
+    found = {name: [] for name in BINARIES}
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive.getmembers():
+            for name, prefix in prefixes.items():
+                rest = member.name[len(prefix) :]
+                if member.name.startswith(prefix) and rest and "/" not in rest:
+                    require(
+                        member.isfile(), f"{label} {member.name} is not a regular file"
+                    )
+                    found[name].append(archive.extractfile(member).read())
+    for name, files in found.items():
+        require(
+            len(files) == 1,
+            f"{label} has {len(files)} DWARF files for {name}, expected exactly one",
+        )
+    return {name: files[0] for name, files in found.items()}
+
+
+def layout(path):
+    """Map each archive path to its type (and symlink target)."""
+    entries = {}
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive.getmembers():
+            name = member.name.removeprefix("./").rstrip("/")
+            if not name or name == ".":
+                continue
+            if member.isdir():
+                kind = ("dir",)
+            elif member.issym():
+                kind = ("symlink", member.linkname)
+            elif member.isfile():
+                kind = ("file",)
+            else:
+                kind = ("other",)
+            require(name not in entries, f"{path} repeats {name}")
+            entries[name] = kind
+    return entries
+
+
+def verify_layout(package_path, reference_path):
+    actual = layout(package_path)
+    expected = {
+        name: kind
+        for name, kind in layout(reference_path).items()
+        if name not in LINUX_ONLY_PATHS
+    }
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    differs = sorted(
+        name for name in set(actual) & set(expected) if actual[name] != expected[name]
+    )
+    require(
+        not (missing or extra or differs),
+        "macOS archive layout differs from the hosted package: "
+        f"missing {missing}, unexpected {extra}, different type or target {differs}",
+    )
 
 
 def toolchain_channel(repo_root):
@@ -149,6 +223,7 @@ def verify(args):
         "cli_version": expected_version,
         "cli_short_version": f"codex-cli {args.source_version}",
         "package_smoke": "pass",
+        "estimator_test": "pass",
     }
     for key, value in expected.items():
         require(
@@ -177,14 +252,12 @@ def verify(args):
         "symbols SHA-256 does not match the receipt",
     )
 
+    if args.reference_archive:
+        verify_layout(package_path, args.reference_archive)
     package = read_members(
         package_path, {f"bin/{name}" for name in BINARIES}, "archive"
     )
-    dwarf_names = {
-        f"codex-symbols-{TARGET}/{name}.dSYM/Contents/Resources/DWARF/{name}"
-        for name in BINARIES
-    }
-    symbols = read_members(symbols_path, dwarf_names, "symbols archive")
+    symbols = dwarf_files(symbols_path, "symbols archive")
     for name in BINARIES:
         binary = package[f"bin/{name}"]
         key = name.replace("-", "_")
@@ -193,9 +266,7 @@ def verify(args):
             f"bin/{name} SHA-256 does not match the receipt",
         )
         binary_uuid = macho_uuid(binary, MH_EXECUTE, f"bin/{name}")
-        dwarf = symbols[
-            f"codex-symbols-{TARGET}/{name}.dSYM/Contents/Resources/DWARF/{name}"
-        ]
+        dwarf = symbols[name]
         dsym_uuid = macho_uuid(dwarf, MH_DSYM, f"{name}.dSYM")
         require(
             binary_uuid == dsym_uuid, f"bin/{name} and its dSYM have different UUIDs"
@@ -217,6 +288,10 @@ def main():
     parser.add_argument("--source-version", required=True)
     parser.add_argument("--build-revision", required=True)
     parser.add_argument("--receipt-sha256", required=True)
+    parser.add_argument(
+        "--reference-archive",
+        help="hosted x86_64 Linux archive from the same attempt, for the layout check",
+    )
     args = parser.parse_args()
     try:
         verify(args)

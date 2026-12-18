@@ -453,6 +453,11 @@ fi
 export RUSTY_V8_ARCHIVE RUSTY_V8_SRC_BINDING_PATH
 
 cd "$wt/codex-rs"
+if [[ -n "$ci_identity" ]]; then
+  # fork-release.yml's build job runs this before building; so does its fallback.
+  say "python3 docs/shake-bench/scripts/test_shake_savings_estimate.py"
+  python3 docs/shake-bench/scripts/test_shake_savings_estimate.py
+fi
 bash "$helper" stamp-version "$version"
 
 export CARGO_TARGET_DIR="$wt/codex-rs/target"
@@ -549,6 +554,8 @@ data = {
     "cli_version": cli_version,
     "cli_short_version": smoke_short,
     "package_smoke": "pass" if smoke_version == cli_version else "fail",
+    # The script stops before packaging if this test fails.
+    "estimator_test": "pass",
     "package_sha256": digest(archive),
     "symbols_sha256": digest(symbols),
     "codex_sha256": digest(f"{smoke}/bin/codex"),

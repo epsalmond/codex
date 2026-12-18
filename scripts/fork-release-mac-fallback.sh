@@ -89,9 +89,27 @@ if gh api --paginate --slurp "repos/$repo_slug/releases?per_page=100" |
   jq -e --arg tag "$staging" 'any(.[][]; .tag_name == $tag)' >/dev/null; then
   die "release $staging already exists; delete it (gh release delete $staging -R $repo_slug) to rebuild"
 fi
+# The workflow refuses to publish behind a newer release; find out before
+# spending an hour on the Mac.
+RELEASE_TAG=$release_tag bash "$recovery" check-newer
+
+# Build with the helpers the failed attempt's hosted jobs used: the build job
+# runs fork-release-build.sh from the workflow commit (the run's head), and
+# the rest (strip script, package builder, rusty_v8 setup) from the release
+# checkout, as shake-local-install.sh does. Only the driver comes from here.
+workflow_sha=$(jq -r .head_sha <<< "$run_json")
+git -C "$work/git" cat-file -e "$workflow_sha^{commit}" 2>/dev/null ||
+  git -C "$work/git" fetch -q "https://github.com/$repo_slug.git" "$workflow_sha" ||
+  die "could not fetch the run's workflow commit $workflow_sha"
+tools="$work/tools"
+mkdir -p "$tools/scripts" "$tools/.github/scripts"
+cp "$script_root/scripts/shake-local-install.sh" "$tools/scripts/"
+for helper in fork-release-build.sh fork-build-identity.py; do
+  git -C "$work/git" show "$workflow_sha:.github/scripts/$helper" > "$tools/.github/scripts/$helper"
+done
 
 cat <<EOF
-run           $run_id attempt $attempt
+run           $run_id attempt $attempt (workflow commit $workflow_sha)
 commit        $release_sha
 version       $source_version ($stable_lineage)
 tag           $release_tag
@@ -105,7 +123,7 @@ rm -rf "$dist"
 mkdir -p "$dist/dist"
 started=$(date +%s)
 say "building on $host (started $(date '+%F %T %Z'))"
-bash "$script_root/scripts/shake-local-install.sh" --host "$host" \
+bash "$tools/scripts/shake-local-install.sh" --repo "$repo" --host "$host" \
   --version "$source_version" --ci-identity "$build_revision" "$release_sha"
 say "build finished in $(( ($(date +%s) - started) / 60 )) minutes"
 

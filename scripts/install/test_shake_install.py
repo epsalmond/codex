@@ -712,6 +712,10 @@ class ShakeLocalInstallTest(unittest.TestCase):
             "# stub\n", encoding="utf-8"
         )
         (bench_dir / "pricing.json").write_text("{}\n", encoding="utf-8")
+        (bench_dir / "scripts" / "test_shake_savings_estimate.py").write_text(
+            "print('fixture estimator test ran')\n",
+            encoding="utf-8",
+        )
 
         gh_scripts = repo / ".github" / "scripts"
         gh_scripts.mkdir(parents=True)
@@ -985,6 +989,8 @@ class ShakeLocalInstallTest(unittest.TestCase):
         self.assertEqual(receipt["source_sha"], self.sha)
         self.assertEqual(receipt["source_head"], self.sha)
         self.assertEqual(receipt["package_smoke"], "pass")
+        self.assertEqual(receipt["estimator_test"], "pass")
+        self.assertIn("fixture estimator test ran", result.stdout)
         self.assertEqual(receipt["cli_version"][2], "CLI build: 287.2")
         self.assertEqual(receipt["cli_version"][4], f"Release tag: {tag}")
         archive = out / "codex-aarch64-apple-darwin.tar.gz"

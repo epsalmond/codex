@@ -11,9 +11,10 @@
 # Operations (environment in parentheses; REPO defaults to epsalmond/codex):
 #   check-run     Verify the original attempt is a completed fork-release run
 #                 on main whose prepare, validate and both Linux builds
-#                 succeeded, whose macOS build did not, which published
-#                 nothing, and which has not been re-run since. Prints
-#                 run_number=, event=, head_sha=.
+#                 succeeded, whose macOS build never got a runner (cancelled
+#                 with no steps and no runner; a macOS build that ran and
+#                 failed is refused), which published nothing, and which has
+#                 not been re-run since. Prints run_number=, event=, head_sha=.
 #                 (RECOVER_RUN_ID, RECOVER_RUN_ATTEMPT, RELEASE_SHA, GH_TOKEN)
 #   identity      check-run, then resolve the release identity of that attempt
 #                 with fork-release-metadata.sh into OUTPUT.
@@ -24,9 +25,15 @@
 #   download-mac  Download the staging draft's three assets into dist/ and
 #                 check GitHub's digests and the dispatched receipt SHA-256.
 #                 (RELEASE_SHA, RELEASE_TAG, MAC_RECEIPT_SHA256, GH_TOKEN)
-#   verify-mac    Run fork-release-mac-verify.py over dist/.
+#   verify-mac    Run fork-release-mac-verify.py over dist/. With
+#                 REFERENCE_ARCHIVE (the attempt's hosted x86_64 Linux
+#                 archive), also require the hosted package layout.
 #                 (REPO_ROOT, RELEASE_SHA, RELEASE_TAG, SOURCE_VERSION,
-#                  BUILD_REVISION, MAC_RECEIPT_SHA256)
+#                  BUILD_REVISION, MAC_RECEIPT_SHA256[, REFERENCE_ARCHIVE])
+#   check-newer   Refuse when a published (non-draft) local-features-v*
+#                 release sorts above RELEASE_TAG the way codex-shake-update
+#                 orders releases, so a recovery never rolls users or the
+#                 Homebrew formula back. (RELEASE_TAG, GH_TOKEN)
 #   staging-tag   Print the staging draft's tag name for RELEASE_TAG.
 set -euo pipefail
 
@@ -95,9 +102,15 @@ check_run() {
     (one("Prepare exact release identity") | .conclusion == "success")
     and (one("Validate workflow and updater / Validate exact upstream merge") | .conclusion == "success")
     and linux("x86_64-unknown-linux-gnu") and linux("aarch64-unknown-linux-gnu")
-    and (one("Build - aarch64-apple-darwin") | .conclusion != "success")
     and (one("Publish release") | .conclusion == "skipped")' <<< "$jobs_json" >/dev/null ||
-    die "run $run attempt $attempt does not have successful prepare, validate and Linux builds with an unsuccessful macOS build and no publish"
+    die "run $run attempt $attempt does not have successful prepare, validate and Linux builds and a skipped publish"
+  # Only a job that never got a runner may be replaced. A macOS build that ran
+  # and failed (version check, estimator test, compile) must be fixed instead.
+  jq -e '[.jobs[] | select(.name == "Build - aarch64-apple-darwin")][0]
+    | .conclusion == "cancelled" and (.steps | length) == 0
+      and ((.runner_name // "") == "") and ((.runner_id // 0) == 0)' \
+    <<< "$jobs_json" >/dev/null ||
+    die "the macOS job of run $run attempt $attempt actually ran (or did not end waiting for a runner); fix that failure instead of publishing around it"
 
   printf 'run_number=%s\n' "$(jq -r .run_number <<< "$run_json")"
   printf 'event=%s\n' "$(jq -r .event <<< "$run_json")"
@@ -232,9 +245,72 @@ download_mac() {
     sha256sum --check --quiet - || die "staged receipt does not match MAC_RECEIPT_SHA256"
 }
 
+check_newer() {
+  local releases status=0
+  : "${RELEASE_TAG:?RELEASE_TAG is required}"
+  releases=$(mktemp)
+  gh api --paginate --slurp "$api/releases?per_page=100" > "$releases"
+  python3 -I - "$RELEASE_TAG" "$releases" <<'PY' || status=$?
+import json
+import re
+import sys
+
+# Same order as codex-shake-update's release selection in install.sh: the
+# 14-digit timestamp (12-digit local stamps padded), precision, source
+# sequence, rebuild run, rebuild attempt, then version and suffix.
+PATTERN = re.compile(
+    r"^local-features-v([0-9]+\.[0-9]+\.[0-9]+)(?:-main)?-r([0-9]{1,14})\.([0-9a-fA-F]+)$"
+)
+
+
+def key(tag):
+    match = PATTERN.fullmatch(tag)
+    if match is None:
+        return None
+    version, digits, suffix = match.groups()
+    suffix = suffix.lower()
+    normalized = int(digits + "00") if len(digits) == 12 else int(digits)
+    source = suffix[:16] if len(suffix) in (28, 52) else ""
+    run = suffix[28:44] if len(suffix) == 52 else "0" * 16
+    attempt = suffix[44:52] if len(suffix) == 52 else "0" * 8
+    return (normalized, len(digits), source, run, attempt, f"{version.lower()}:{suffix}")
+
+
+target, releases_path = sys.argv[1:]
+target_key = key(target)
+if target_key is None:
+    sys.exit(f"fork-release mac recovery: {target} is not a structured release tag")
+with open(releases_path, encoding="utf-8") as releases:
+    pages = json.load(releases)
+newer = sorted(
+    (key(release["tag_name"]), release["tag_name"])
+    for page in pages
+    for release in page
+    if not release.get("draft")
+    and release["tag_name"].startswith("local-features-v")
+    and key(release["tag_name"]) is not None
+    and key(release["tag_name"]) >= target_key
+)
+if newer:
+    tag = newer[-1][1]
+    if tag == target:
+        sys.exit(f"fork-release mac recovery: {target} is already published")
+    sys.exit(
+        f"fork-release mac recovery: newer release {tag} is already published; "
+        f"publishing {target} would roll codex-shake-update and Homebrew back"
+    )
+PY
+  rm -f "$releases"
+  return "$status"
+}
+
 verify_mac() {
+  local reference=()
   : "${REPO_ROOT:?REPO_ROOT is required}"
-  python3 -I "$script_dir/fork-release-mac-verify.py" \
+  if [[ -n "${REFERENCE_ARCHIVE:-}" ]]; then
+    reference=(--reference-archive "$REFERENCE_ARCHIVE")
+  fi
+  python3 -I "$script_dir/fork-release-mac-verify.py" "${reference[@]}" \
     --dist dist \
     --repo-root "$REPO_ROOT" \
     --release-sha "${RELEASE_SHA:?RELEASE_SHA is required}" \
@@ -250,6 +326,7 @@ case "${1:-}" in
   linux) linux ;;
   download-mac) download_mac ;;
   verify-mac) verify_mac ;;
+  check-newer) check_newer ;;
   staging-tag) staging_tag ;;
-  *) die "pass check-run, identity, linux, download-mac, verify-mac, or staging-tag" ;;
+  *) die "pass check-run, identity, linux, download-mac, verify-mac, check-newer, or staging-tag" ;;
 esac

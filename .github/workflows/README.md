@@ -260,15 +260,19 @@ scripts/fork-release-mac-fallback.sh --run-id <run id> [--attempt N] [--dispatch
 The script, run from any machine with `gh` access to the fork:
 
 1. Checks that the attempt is the run's latest, completed fork-release attempt
-   on `main`, with successful prepare, validate and Linux builds, an
-   unsuccessful macOS build, and a skipped publish job.
+   on `main`, with successful prepare, validate and Linux builds, a skipped
+   publish job, and a macOS job that never got a runner (cancelled, no steps,
+   no runner). A macOS job that ran and failed is refused: fix that failure.
 2. Resolves that attempt's identity with `fork-release-metadata.sh` (same
-   version, lineage and CI tag as the run, so the tag sorts above local builds).
-3. Runs `scripts/shake-local-install.sh --host <mac> --ci-identity RUN.ATTEMPT`,
-   which builds the exact commit with `fork-release-build.sh` (version stamp,
-   rusty_v8, `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`, verify-version,
-   strip script, package layout), installs nothing, and writes
-   `fork-release-receipt-aarch64-apple-darwin.json`.
+   version, lineage and CI tag as the run, so the tag sorts above local builds),
+   and refuses if a newer release is already published.
+3. Runs `scripts/shake-local-install.sh --host <mac> --ci-identity RUN.ATTEMPT`
+   with `fork-release-build.sh` and `fork-build-identity.py` taken from the
+   run's workflow commit, as the hosted build job uses them. It builds the
+   exact commit (offline estimator test, version stamp, rusty_v8,
+   `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`, verify-version, and the
+   release checkout's strip script and package builder), installs nothing,
+   and writes `fork-release-receipt-aarch64-apple-darwin.json`.
 4. Verifies the archive with the workflow's checker, uploads the archive,
    symbols and receipt to a draft release `staging-mac-<tag>` (visible to
    collaborators only), reads them back, and prints (or with `--dispatch` runs)
@@ -283,9 +287,14 @@ The dispatch skips validate and build, and publishes as usual after:
   digests, and the x86_64 `codex --version` reports the exact commit and tag;
 - `fork-release-mac-verify.py` checks the receipt against the release commit
   (version output, CI tag, rustc from `codex-rs/rust-toolchain.toml`, only the
-  version stamp changed, package smoke), the archive and symbol hashes, that
-  both binaries are arm64 Mach-O executables whose UUIDs match their dSYMs, and
-  that `bin/codex` embeds the tag and commit.
+  version stamp changed, package smoke, estimator test), the archive and
+  symbol hashes, that both binaries are arm64 Mach-O executables whose UUIDs
+  match their dSYMs (one hashed DWARF file each), that `bin/codex` embeds the
+  tag and commit, and that the archive has exactly the attempt's hosted x86_64
+  package layout without Linux's `codex-resources/bwrap`;
+- no newer `local-features-v*` release has been published in the meantime
+  (ordered as `codex-shake-update` orders them), so a recovery never moves
+  users or the Homebrew formula back.
 
 The workflow does not sign or notarize macOS binaries on either path. The
 release notes record the provenance, and the staging draft is deleted after

@@ -499,11 +499,9 @@ jobs:
         id: stage
         with:
           name: recovery-native-mac-${{ github.run_attempt }}
-          path: |
-            dist/codex-aarch64-apple-darwin.tar.gz
-            dist/codex-symbols-aarch64-apple-darwin.tar.gz
-            dist/native-macos-receipt.json
-            dist/fork-release-receipt-aarch64-apple-darwin.json
+          # dist/ holds only the three files the recovery mode downloaded
+          # (each mode names its own receipt); publish verifies them again.
+          path: dist/
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -603,6 +601,8 @@ jobs:
           BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
           MAC_RECEIPT_SHA256: ${{ inputs.mac_receipt_sha256 }}
           REPO_ROOT: ${{ github.workspace }}
+          # Same attempt's hosted package: the Mac archive must match its layout.
+          REFERENCE_ARCHIVE: dist/codex-x86_64-unknown-linux-gnu.tar.gz
         run: bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh verify-mac
 
       - name: Verify staged Mac files before packaging
@@ -763,6 +763,17 @@ jobs:
           BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
           WORKFLOW_SHA: ${{ github.sha }}
         run: bash fork-release-tools/.github/scripts/recover-release-242-3.sh state
+
+      # A recovery publishes an older attempt's identity. Never let it move
+      # codex-shake-update or the Homebrew formula back behind a newer release.
+      - name: Refuse to publish a recovery behind a newer release
+        if: inputs.recover_mac_run_id
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: bash fork-release-tools/.github/scripts/fork-release-mac-recovery.sh check-newer
 
       - name: Create immutable release after identity verification
         shell: bash
