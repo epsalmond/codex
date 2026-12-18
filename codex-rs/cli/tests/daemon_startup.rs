@@ -461,7 +461,8 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
         } else if command == "resume-fresh" {
             args.extend(["--sandbox", "read-only", "resume", "--approve-for-me", "--add-dir", ".", "--strict-config"].map(String::from));
             steps.push_back(("Nosessionsyet", b"\x1b"));
-            steps.push_back(("GPT-5.6-Terra", b"/status\r"));
+            // The fork's status line shows the model's short name (`terra`).
+            steps.push_back(("terra·", b"/status\r"));
             steps.push_back(("Sessionstatus", b"\x1b[C"));
             "Approveforme"
         } else if custom_oss {
