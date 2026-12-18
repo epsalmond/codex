@@ -125,7 +125,16 @@ async fn steer_does_not_resume_one_shot_timeout(exits_during_review: bool) -> an
     } else {
         drop(review);
         let resumed = Instant::now();
-        tokio::time::timeout(budget, collect).await?;
+        // Confirmed termination waits for the native exit, so acknowledge it once the timeout
+        // asks the process to stop.
+        let acknowledge_exit = async {
+            while !process.termination_requested() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            exit_tx.send(0).expect("command should still be running");
+        };
+        let (collected, ()) = tokio::join!(tokio::time::timeout(budget, collect), acknowledge_exit);
+        collected?;
         assert!(resumed.elapsed() >= budget - spent);
         assert_eq!(process.exit_code(), Some(124));
     }

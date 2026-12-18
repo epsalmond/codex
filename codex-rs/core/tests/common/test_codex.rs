@@ -1693,7 +1693,7 @@ where
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
     const WORKER_THREADS: usize = 2;
-    const TEST_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+    const TEST_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
     let handle = std::thread::Builder::new()
         .name(name.to_string())
