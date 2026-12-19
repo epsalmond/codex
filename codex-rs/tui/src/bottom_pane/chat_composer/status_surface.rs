@@ -171,7 +171,8 @@ impl ChatComposer {
             if focus == StatusLineFocus::Focused
                 && let Some(transition) = self.active_status_transition()
             {
-                let target = status.and_then(StatusLine::as_native).cloned();
+                let target =
+                    status.and_then(|status| status.with_native_line(area.width, Clone::clone));
                 if let Some(frame) = transition.render_line(target, area.width) {
                     StatusLine::from(frame).render(area, buf, focus);
                 }

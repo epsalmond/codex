@@ -149,50 +149,93 @@ where
 {
     let mut line = HyperlinkLine::default();
     let separator = if compact { " " } else { STATUS_LINE_SEPARATOR };
-    for (item, mut text) in segments {
-        // Paragraph skips control characters, so they must not enter this single row's link offsets.
-        text.retain(|ch| !ch.is_control());
-        if !line.line.spans.is_empty() {
-            line.line
-                .push_span(separator.set_style(secondary_text_style()));
-        }
-        let style = if use_theme_colors
-            && matches!(
-                item,
-                StatusLineItem::ThreadName | StatusLineItem::ThreadTitle
-            )
-            && let Some(thread_id) = thread_id
-        {
-            Style::default().fg(thread_color(thread_id))
-        } else if use_theme_colors {
-            let accent = StatusLineAccent::for_item(item);
-            soften_status_line_style(
-                theme_style_for_accent(accent)
-                    .unwrap_or_else(|| Style::default().fg(accent.fallback_color())),
-            )
-        } else {
-            secondary_text_style()
-        };
-        let style = if use_theme_colors {
-            let foreground = style.fg.unwrap_or(Color::Reset);
-            if effective_stdout_color_level() == StdoutColorLevel::Ansi16
-                && matches!(foreground, Color::Rgb(..) | Color::Indexed(16..))
-            {
-                style.fg(StatusLineAccent::for_item(item).fallback_color())
-            } else {
-                style.fg(readable_color_on(foreground, /*background*/ None))
-            }
-        } else {
-            style
-        };
-        if item == StatusLineItem::PullRequestNumber {
-            line.push_span(Span::styled(text, style.underlined()), pull_request_url);
-        } else {
-            line.line.push_span(Span::styled(text, style));
-        }
+    for (item, text) in segments {
+        let span = status_line_span_with_resolver(
+            item,
+            text,
+            use_theme_colors,
+            thread_id,
+            &theme_style_for_accent,
+        );
+        push_status_line_span(
+            &mut line,
+            span,
+            separator,
+            pull_request_url.filter(|_| item == StatusLineItem::PullRequestNumber),
+        );
     }
 
     (!line.line.spans.is_empty()).then_some(line)
+}
+
+pub(super) fn status_line_span(
+    item: StatusLineItem,
+    text: String,
+    use_theme_colors: bool,
+    thread_id: Option<ThreadId>,
+) -> Span<'static> {
+    status_line_span_with_resolver(item, text, use_theme_colors, thread_id, |accent| {
+        foreground_style_for_scopes(accent.scopes())
+    })
+}
+
+fn status_line_span_with_resolver(
+    item: StatusLineItem,
+    mut text: String,
+    use_theme_colors: bool,
+    thread_id: Option<ThreadId>,
+    theme_style_for_accent: impl Fn(StatusLineAccent) -> Option<Style>,
+) -> Span<'static> {
+    // Paragraph skips control characters, so they must not enter this single row's link offsets.
+    text.retain(|ch| !ch.is_control());
+    let style = if use_theme_colors
+        && matches!(
+            item,
+            StatusLineItem::ThreadName | StatusLineItem::ThreadTitle
+        )
+        && let Some(thread_id) = thread_id
+    {
+        Style::default().fg(thread_color(thread_id))
+    } else if use_theme_colors {
+        let accent = StatusLineAccent::for_item(item);
+        soften_status_line_style(
+            theme_style_for_accent(accent)
+                .unwrap_or_else(|| Style::default().fg(accent.fallback_color())),
+        )
+    } else {
+        secondary_text_style()
+    };
+    let style = if use_theme_colors {
+        let foreground = style.fg.unwrap_or(Color::Reset);
+        if effective_stdout_color_level() == StdoutColorLevel::Ansi16
+            && matches!(foreground, Color::Rgb(..) | Color::Indexed(16..))
+        {
+            style.fg(StatusLineAccent::for_item(item).fallback_color())
+        } else {
+            style.fg(readable_color_on(foreground, /*background*/ None))
+        }
+    } else {
+        style
+    };
+    let style = if item == StatusLineItem::PullRequestNumber {
+        style.underlined()
+    } else {
+        style
+    };
+    Span::styled(text, style)
+}
+
+pub(super) fn push_status_line_span(
+    line: &mut HyperlinkLine,
+    span: Span<'static>,
+    separator: &'static str,
+    url: Option<&str>,
+) {
+    if !line.line.spans.is_empty() {
+        line.line
+            .push_span(separator.set_style(secondary_text_style()));
+    }
+    line.push_span(span, url);
 }
 
 fn soften_status_line_style(mut style: Style) -> Style {

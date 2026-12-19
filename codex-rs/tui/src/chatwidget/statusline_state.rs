@@ -118,6 +118,18 @@ pub(super) enum StatuslineStateRunState {
     Thinking,
 }
 
+impl StatuslineStateRunState {
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::Starting => "◔",
+            Self::Ready => "◦",
+            Self::Working => "▸",
+            Self::Waiting => "⏸",
+            Self::Thinking => "⋄",
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[cfg_attr(
     test,

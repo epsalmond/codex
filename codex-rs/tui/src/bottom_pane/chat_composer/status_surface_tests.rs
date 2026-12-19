@@ -1,6 +1,8 @@
 //! Persistent status survives transient footer modes and suggestion overlays.
 
 use super::*;
+use crate::bottom_pane::ConfiguredStatusField;
+use crate::bottom_pane::StatusLineItem;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::osc8_hyperlink;
 use crate::terminal_hyperlinks::strip_osc8;
@@ -611,6 +613,60 @@ fn native_wrap_tracks_agent_label_and_content_changes_at_the_same_width() {
         render_status(&composer, area, Default::default()).1,
         ["tests green ·", "backend"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_effort_transition_fits_the_outgoing_status_at_the_painted_width() {
+    let mut composer = composer();
+    composer.set_status_line(StatusLine::configured(
+        vec![
+            ConfiguredStatusField {
+                item: StatusLineItem::Status,
+                text: "Working".into(),
+                compact: None,
+                minimum: Some("▸".into()),
+            },
+            ConfiguredStatusField {
+                item: StatusLineItem::ActiveSubagents,
+                text: "SubAgents: 1/1".into(),
+                compact: Some("1/1".into()),
+                minimum: Some("1/1".into()),
+            },
+            ConfiguredStatusField {
+                item: StatusLineItem::ModelName,
+                text: "astra".into(),
+                compact: None,
+                minimum: Some("a".into()),
+            },
+        ],
+        /*use_theme_colors*/ false,
+        /*compact*/ false,
+        /*thread_id*/ None,
+        /*pull_request_url*/ None,
+    ));
+    composer.set_active_agent_label(Some("agent".into()));
+    let wide = Rect::new(0, 0, 60, 1);
+    composer.render_status_surface(wide, &mut Buffer::empty(wide), Default::default());
+
+    composer.set_active_reasoning_effort_baseline(/*effort*/ None);
+    composer.set_active_reasoning_effort(
+        Some(&ReasoningEffort::Max),
+        /*animations_enabled*/ true,
+    );
+    composer.set_status_line(Some(StatusLine::from("Updated")));
+    composer.set_active_agent_label(Some("updated agent".into()));
+
+    for (width, expected) in [(7, "▸ 1/1 a"), (15, "▸ 1/1 a agent")] {
+        let area = Rect { width, ..wide };
+        let mut buf = Buffer::empty(area);
+        composer.render_status_surface(area, &mut buf, Default::default());
+        let row: String = buf
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert_eq!(row.trim_end(), expected);
+    }
 }
 
 #[tokio::test(start_paused = true)]

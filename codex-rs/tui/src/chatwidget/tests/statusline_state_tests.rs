@@ -3,9 +3,31 @@
 
 use super::app_server::configured_thread_session;
 use super::*;
+use crate::chatwidget::statusline_state::StatuslineStateRunState;
 use crate::ui_tree::UI_EXTENSIONS_VERSION;
+use crate::width::AmbiguousWidth;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+
+#[test]
+fn run_state_icons_fill_one_cell_even_with_wide_ambiguous_characters() {
+    let icons = [
+        StatuslineStateRunState::Starting,
+        StatuslineStateRunState::Ready,
+        StatuslineStateRunState::Working,
+        StatuslineStateRunState::Waiting,
+        StatuslineStateRunState::Thinking,
+    ]
+    .map(StatuslineStateRunState::icon);
+    assert_eq!(icons.map(|icon| AmbiguousWidth::Wide.measure(icon)), [1; 5]);
+    assert_eq!(
+        icons
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        icons.len()
+    );
+}
 
 #[tokio::test]
 async fn statusline_state_projects_the_displayed_settings() {

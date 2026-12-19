@@ -30,6 +30,7 @@ use crate::terminal_palette::default_bg;
 use crate::terminal_palette::default_fg;
 
 use super::effort_ignition::EffortTier;
+use super::status_line::StatusLine;
 
 const SCROLL_OUT: Duration = Duration::from_millis(620);
 const LABEL_ASSEMBLE: Duration = Duration::from_millis(700);
@@ -62,7 +63,7 @@ impl EffortTier {
 
 pub(crate) struct EffortStatusLineTransition {
     tier: EffortTier,
-    previous: HyperlinkLine,
+    previous: StatusLine,
     phase: Cell<TransitionPhase>,
 }
 
@@ -74,7 +75,7 @@ enum TransitionPhase {
 }
 
 impl EffortStatusLineTransition {
-    pub(crate) fn new(tier: EffortTier, previous: HyperlinkLine) -> Self {
+    pub(crate) fn new(tier: EffortTier, previous: StatusLine) -> Self {
         Self {
             tier,
             previous,
@@ -103,7 +104,11 @@ impl EffortStatusLineTransition {
         if elapsed >= TOTAL {
             self.phase.set(TransitionPhase::Finished);
         }
-        transition_line_at(self.tier, &self.previous, current, elapsed, width)
+        self.previous
+            .with_native_line(width, |previous| {
+                transition_line_at(self.tier, previous, current, elapsed, width)
+            })
+            .flatten()
     }
 }
 

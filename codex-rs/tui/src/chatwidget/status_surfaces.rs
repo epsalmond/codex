@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::app_server_session::user_message_submission::same_cloud_speed;
-use crate::bottom_pane::status_line_from_segments;
+use crate::bottom_pane::ConfiguredStatusField;
+use crate::bottom_pane::StatusLine;
 use crate::branch_summary;
 use crate::branch_summary::PullRequestLookup;
 use crate::chatwidget::limit_label_for_window;
@@ -23,6 +24,13 @@ use codex_config::os_host_name;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_sandbox_summary::summarize_permission_profile_category;
+
+fn model_initial(name: &str) -> Option<String> {
+    name.trim_start()
+        .graphemes(/*is_extended*/ true)
+        .next()
+        .map(str::to_owned)
+}
 
 /// Items shown in the terminal title when the user has not configured a
 /// custom selection. Unnamed threads omit the name until one is available.
@@ -226,26 +234,35 @@ impl ChatWidget {
         let compact = selections
             .status_line_items
             .contains(&StatusLineItem::Compact);
-        let mut segments = Vec::new();
+        let mut fields = Vec::new();
         for &item in &selections.status_line_items {
-            let value = if compact {
-                self.compact_status_line_value_for_item(item)
-            } else {
-                None
+            let Some(text) = self.status_line_value_for_item(item) else {
+                continue;
             };
-            if let Some(value) = value.or_else(|| self.status_line_value_for_item(item)) {
-                segments.push((item, value));
-            }
+            let compact = self.compact_status_line_value_for_item(item);
+            let minimum = match item {
+                StatusLineItem::Status => Some(self.status_line_run_state().icon().to_string()),
+                StatusLineItem::ActiveSubagents => compact.clone(),
+                StatusLineItem::ModelName => model_initial(&text),
+                StatusLineItem::ModelWithReasoning => model_initial(&self.status_line_model_name()),
+                _ => None,
+            };
+            fields.push(ConfiguredStatusField {
+                item,
+                text,
+                compact,
+                minimum,
+            });
         }
 
-        let line = status_line_from_segments(
-            segments,
+        let line = StatusLine::configured(
+            fields,
             self.local_settings.tui.status_line_use_colors,
             compact,
             self.thread_id,
             self.status_line_pull_request_url(),
         );
-        self.set_status_line(line.map(Into::into));
+        self.set_status_line(line);
     }
 
     /// Clears the terminal title Codex most recently wrote, if any.
@@ -838,16 +855,7 @@ impl ChatWidget {
     pub(super) fn status_line_value_for_item(&mut self, item: StatusLineItem) -> Option<String> {
         match item {
             StatusLineItem::Compact => None,
-            StatusLineItem::ModelName => {
-                let (model, _) = self.selected_model_and_effort();
-                Some(if model.is_empty() {
-                    self.model_display_name_for(&model).to_string()
-                } else {
-                    self.model_catalog
-                        .status_line_display_name(&model)
-                        .to_string()
-                })
-            }
+            StatusLineItem::ModelName => Some(self.status_line_model_name()),
             StatusLineItem::ModelWithReasoning => {
                 let tier = self.processing_tier_display_name().map(str::to_lowercase);
                 Some(self.model_with_reasoning_display_name(tier.as_deref()))
@@ -1194,6 +1202,17 @@ impl ChatWidget {
     fn reasoning_display_name(&self) -> String {
         let (_, effort) = self.selected_model_and_effort();
         Self::status_line_reasoning_effort_label(effort.as_ref())
+    }
+
+    fn status_line_model_name(&self) -> String {
+        let (model, _) = self.selected_model_and_effort();
+        if model.is_empty() {
+            self.model_display_name_for(&model).to_string()
+        } else {
+            self.model_catalog
+                .status_line_display_name(&model)
+                .to_string()
+        }
     }
 
     fn model_with_reasoning_display_name(&self, service_tier: Option<&str>) -> String {

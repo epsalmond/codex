@@ -1,14 +1,22 @@
 //! Measure and paint native and extension status lines within the caller's content rectangle.
 
+use super::status_line_setup::StatusLineItem;
+use super::status_line_style::STATUS_LINE_SEPARATOR;
+use super::status_line_style::push_status_line_span;
+use super::status_line_style::status_line_span;
+use crate::line_truncation::line_width;
+use crate::line_truncation::span_width;
 use crate::line_truncation::truncate_line_with_ellipsis;
 use crate::render::highlight::with_syntax_theme;
 use crate::render::line_utils::line_to_static;
+use crate::style::secondary_text_style;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::project_hyperlink_columns;
 use crate::ui_tree::PreparedUiTree;
 use crate::ui_tree::UiTree;
 use crate::width::display_width;
 use crate::wrapping::adaptive_wrap_line_to_width;
+use codex_protocol::ThreadId;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
@@ -33,7 +41,99 @@ pub(crate) struct StatusLine(StatusContent);
 #[derive(Clone, Debug, PartialEq)]
 enum StatusContent {
     Native(CachedLayout<Box<HyperlinkLine>, Option<Vec<HyperlinkLine>>>),
+    Configured(CachedLayout<Box<ConfiguredStatusLine>, HyperlinkLine>),
     Extension(PreparedUiTree),
+}
+
+/// The selected text and its narrower forms before terminal styling is applied.
+pub(crate) struct ConfiguredStatusField {
+    pub(crate) item: StatusLineItem,
+    pub(crate) text: String,
+    pub(crate) compact: Option<String>,
+    /// Essential fields use this form when only some fields fit.
+    pub(crate) minimum: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ConfiguredStatusLine {
+    preferred: HyperlinkLine,
+    fields: Vec<StyledStatusField>,
+    suffix: Line<'static>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StyledStatusField {
+    compact: Span<'static>,
+    minimum: Option<Span<'static>>,
+    url: Option<String>,
+}
+
+impl ConfiguredStatusLine {
+    fn fit(&self, width: usize) -> HyperlinkLine {
+        let mut compact = HyperlinkLine::default();
+        for field in &self.fields {
+            push_status_line_span(
+                &mut compact,
+                field.compact.clone(),
+                " ",
+                field.url.as_deref(),
+            );
+        }
+        append_status_suffix(&mut compact.line, &self.suffix, STATUS_LINE_SEPARATOR);
+        if compact.width() <= width {
+            return compact;
+        }
+
+        let mut selected = vec![None; self.fields.len()];
+        let mut remaining = width;
+        let mut any_selected = false;
+        let mut reserve = |field_width| {
+            let needed = field_width + usize::from(any_selected);
+            if field_width == 0 || needed > remaining {
+                return false;
+            }
+            remaining -= needed;
+            any_selected = true;
+            true
+        };
+        // Reserve space by priority and paint the selected fields in their configured order.
+        for (index, field) in self.fields.iter().enumerate() {
+            if let Some(span) = &field.minimum
+                && reserve(span_width(span))
+            {
+                selected[index] = Some(span);
+            }
+        }
+        let suffix_width = line_width(&self.suffix);
+        let show_suffix = reserve(suffix_width);
+        for (index, field) in self.fields.iter().enumerate() {
+            if field.minimum.is_none() && reserve(span_width(&field.compact)) {
+                selected[index] = Some(&field.compact);
+            }
+        }
+        // A configured row still conveys context when every field is too wide.
+        if !any_selected && width > 0 {
+            truncate_status_row(&mut compact, width);
+            return compact;
+        }
+        let mut line = HyperlinkLine::default();
+        for (field, span) in self.fields.iter().zip(selected) {
+            if let Some(span) = span {
+                push_status_line_span(&mut line, span.clone(), " ", field.url.as_deref());
+            }
+        }
+        if show_suffix {
+            append_status_suffix(&mut line.line, &self.suffix, " ");
+        }
+        line
+    }
+}
+
+fn append_status_suffix(line: &mut Line<'static>, suffix: &Line<'static>, separator: &'static str) {
+    if line_width(line) > 0 && line_width(suffix) > 0 {
+        line.push_span(Span::styled(separator, secondary_text_style()));
+    }
+    line.spans.extend(suffix.spans.iter().cloned());
 }
 
 #[derive(Debug)]
@@ -106,9 +206,96 @@ impl From<&'static str> for StatusLine {
 }
 
 impl StatusLine {
+    pub(crate) fn configured(
+        fields: Vec<ConfiguredStatusField>,
+        use_theme_colors: bool,
+        compact: bool,
+        thread_id: Option<ThreadId>,
+        pull_request_url: Option<&str>,
+    ) -> Option<Self> {
+        if fields.is_empty() {
+            return None;
+        }
+        let mut preferred = HyperlinkLine::default();
+        let separator = if compact { " " } else { STATUS_LINE_SEPARATOR };
+        let fields = fields
+            .into_iter()
+            .map(|field| {
+                let span = status_line_span(field.item, field.text, use_theme_colors, thread_id);
+                let url =
+                    pull_request_url.filter(|_| field.item == StatusLineItem::PullRequestNumber);
+                let with_text = |mut text: String| {
+                    text.retain(|ch| !ch.is_control());
+                    Span::styled(text, span.style)
+                };
+                let compact_span = field.compact.map(with_text).unwrap_or_else(|| span.clone());
+                let minimum = field.minimum.map(with_text);
+                let preferred_span = if compact { compact_span.clone() } else { span };
+                push_status_line_span(&mut preferred, preferred_span, separator, url);
+                StyledStatusField {
+                    compact: compact_span,
+                    minimum,
+                    url: url.map(str::to_owned),
+                }
+            })
+            .collect();
+        Some(Self(StatusContent::Configured(CachedLayout::new(
+            Box::new(ConfiguredStatusLine {
+                preferred,
+                fields,
+                suffix: Line::default(),
+            }),
+        ))))
+    }
+
+    pub(super) fn with_suffix(mut self, suffix: Line<'static>) -> Self {
+        match &mut self.0 {
+            StatusContent::Native(native) => {
+                append_status_suffix(&mut native.content.line, &suffix, STATUS_LINE_SEPARATOR);
+                *native.layout.get_mut() = None;
+            }
+            StatusContent::Configured(configured) => {
+                append_status_suffix(
+                    &mut configured.content.preferred.line,
+                    &suffix,
+                    STATUS_LINE_SEPARATOR,
+                );
+                append_status_suffix(
+                    &mut configured.content.suffix,
+                    &suffix,
+                    STATUS_LINE_SEPARATOR,
+                );
+                *configured.layout.get_mut() = None;
+            }
+            StatusContent::Extension(_) => {}
+        }
+        self
+    }
+
+    pub(super) fn with_native_line<T>(
+        &self,
+        width: u16,
+        use_line: impl FnOnce(&HyperlinkLine) -> T,
+    ) -> Option<T> {
+        match &self.0 {
+            StatusContent::Native(native) => Some(use_line(&native.content)),
+            StatusContent::Configured(configured) => {
+                if configured.content.preferred.width() <= usize::from(width) {
+                    return Some(use_line(&configured.content.preferred));
+                }
+                let line = configured.get(Size { width, height: 1 }, |status| {
+                    status.fit(usize::from(width))
+                });
+                Some(use_line(&line))
+            }
+            StatusContent::Extension(_) => None,
+        }
+    }
+
     pub(crate) fn as_native(&self) -> Option<&HyperlinkLine> {
         match &self.0 {
             StatusContent::Native(native) => Some(&native.content),
+            StatusContent::Configured(configured) => Some(&configured.content.preferred),
             StatusContent::Extension(_) => None,
         }
     }
@@ -123,6 +310,9 @@ impl StatusLine {
                 || u16::from(native.content.width() > 0),
                 |rows| rows.len().max(1).min(usize::from(bounds.height)) as u16,
             ),
+            StatusContent::Configured(_) => self
+                .with_native_line(bounds.width, |line| u16::from(line.width() > 0))
+                .unwrap_or(0),
             StatusContent::Extension(extension) => extension.measure(bounds).height,
         }
     }
@@ -148,6 +338,12 @@ impl StatusLine {
                         more_rows && row.bottom() == area.bottom(),
                     );
                 }
+            }
+            StatusContent::Configured(_) => {
+                let _ = self.with_native_line(area.width, |line| {
+                    let row = Rect { height: 1, ..area };
+                    render_status_row(line, row, buf, focus, /*more_rows*/ false);
+                });
             }
             StatusContent::Extension(extension) => {
                 let plain_style =
@@ -186,9 +382,7 @@ fn render_status_row(
     let mut line = Cow::Borrowed(line);
     let width = usize::from(area.width);
     if more_rows || line.width() > width {
-        let line = line.to_mut();
-        line.line = truncate_line_with_ellipsis(std::mem::take(&mut line.line), width);
-        line.clip_hyperlinks_to_width(line.width().saturating_sub(1));
+        truncate_status_row(line.to_mut(), width);
     }
     if focus == StatusLineFocus::Unfocused {
         let line = line.to_mut();
@@ -199,6 +393,11 @@ fn render_status_row(
         }
     }
     line.render_fitted(area, buf);
+}
+
+fn truncate_status_row(line: &mut HyperlinkLine, width: usize) {
+    line.line = truncate_line_with_ellipsis(std::mem::take(&mut line.line), width);
+    line.clip_hyperlinks_to_width(line.width().saturating_sub(1));
 }
 
 fn wrap_rows(status: &HyperlinkLine, bounds: Size) -> Vec<HyperlinkLine> {
