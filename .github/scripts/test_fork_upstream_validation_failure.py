@@ -727,7 +727,10 @@ class LogTests(unittest.TestCase):
         cases = (
             (f"{registry}/alpha-1.2.3/src/lib.rs", f"{registry}/beta-2.0.0/src/lib.rs"),
             (f"{registry}/alpha-1.2.3/lib.rs", f"{registry}/beta-2.0.0/lib.rs"),
-            (f"{workspace}/utils/image/src/lib.rs", f"{workspace}/utils/path/src/lib.rs"),
+            (
+                f"{workspace}/utils/image/src/lib.rs",
+                f"{workspace}/utils/path/src/lib.rs",
+            ),
             ("exec-server/src/lib.rs", "exec-server/tests/support/lib.rs"),
         )
         for noisy_path, later_path in cases:

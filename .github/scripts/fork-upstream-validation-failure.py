@@ -170,7 +170,7 @@ def crate_directory(header, location):
         return registry[1]
     workspace = WORKSPACE_ROOT.match(path)
     if workspace:
-        path = path[workspace.end():]
+        path = path[workspace.end() :]
     # Crates can contain nested tests directories inside src. Use the first
     # source directory after removing any checkout prefix.
     source = CRATE_SOURCE.match(path)
