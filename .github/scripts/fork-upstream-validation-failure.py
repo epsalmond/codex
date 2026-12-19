@@ -7,6 +7,7 @@ context is a bounded hint; the processor independently repeats API verification.
 
 import codecs
 import collections
+import itertools
 import json
 import os
 import re
@@ -149,9 +150,32 @@ def diagnostic(line, step):
     return None
 
 
-LOCATION = re.compile(r"^\s*-->\s+.+:\d+(?::\d+)?\s*$")
+LOCATION = re.compile(r"^\s*-->\s+(.+?):\d+(?::\d+)?\s*$")
+CRATE_SOURCE = re.compile(r"^(?:(.*?)/)?(?:src|tests|benches|examples)/")
 SNIPPET = re.compile(r"^\s*\d+\s*[|~]")
 SEMANTIC = re.compile(r"\b(?:expected|found)\b|^\s*(?:help:|= note:)")
+
+
+def crate_directory(header, location):
+    # Text diagnostics from parallel Cargo jobs can arrive between another
+    # job's progress and summary lines. Use the compiler's primary path.
+    if location is None or not RUSTC.search(header):
+        return None
+    path = LOCATION.match(location)[1]
+    source = CRATE_SOURCE.match(path)
+    if source:
+        return source[1] or ""
+    directory, _, filename = path.rpartition("/")
+    if filename == "build.rs":
+        return directory
+    return None
+
+
+@dataclass
+class DiagnosticBlock:
+    key: tuple[str, str | None]
+    rows: list[tuple[int, int, str]]
+    identity_bytes: int
 
 
 class DiagnosticContext:
@@ -163,11 +187,12 @@ class DiagnosticContext:
     """
 
     def __init__(self):
-        self.blocks = []
+        self.groups = {}
         self.keys = set()
         self.current = []
         self.current_bytes = 0
         self.stored_bytes = 0
+        self.identity_bytes = 0
         self.position = 0
         self.location = None
         self.snippet = False
@@ -180,28 +205,48 @@ class DiagnosticContext:
         key = (self.current[0][2], self.location)
         if key not in self.keys:
             identity_bytes = sum(
-                len(row[2].encode("utf-8")) + 1
-                for block in [*self.blocks, self.current]
-                for row in block
-                if row[0] <= 1
+                len(text.encode("utf-8")) + 1 for text in key if text is not None
             )
-            if len(self.blocks) < MAX_CONTEXT_LINES and identity_bytes <= 56 * 1024:
-                self.blocks.append(self.current)
-                self.keys.add(key)
-                self.stored_bytes += self.current_bytes
-                # New identities displace low-value detail from any earlier
-                # block, rather than losing later errors to verbose early ones.
-                while self.stored_bytes > 56 * 1024:
-                    _, index, removed = max(
-                        (row[:2], index, row)
-                        for index, block in enumerate(self.blocks)
-                        for row in block
+            group = crate_directory(*key)
+            self.groups.setdefault(group, []).append(
+                DiagnosticBlock(key, self.current, identity_bytes)
+            )
+            self.keys.add(key)
+            self.identity_bytes += identity_bytes
+            self.stored_bytes += self.current_bytes
+            while len(self.keys) > MAX_CONTEXT_LINES or self.identity_bytes > 56 * 1024:
+                # Drop the latest identity from the group that has kept the
+                # most, so a new crate can be represented in a full reservoir.
+                largest = max(
+                    self.groups,
+                    key=lambda group: (
+                        len(self.groups[group]),
+                        self.groups[group][-1].rows[0][1],
+                    ),
+                )
+                dropped = self.groups[largest].pop()
+                if not self.groups[largest]:
+                    del self.groups[largest]
+                self.keys.remove(dropped.key)
+                self.identity_bytes -= dropped.identity_bytes
+                self.stored_bytes -= sum(
+                    len(row[2].encode("utf-8")) + 1 for row in dropped.rows
+                )
+                self.truncated = True
+            # Preserve identities by shortening verbose blocks first.
+            while self.stored_bytes > 56 * 1024:
+                block, removed = max(
+                    (
+                        (block, row)
+                        for blocks in self.groups.values()
+                        for block in blocks
+                        for row in block.rows
                         if row[0] > 1
-                    )
-                    self.blocks[index].remove(removed)
-                    self.stored_bytes -= len(removed[2].encode("utf-8")) + 1
-                    self.truncated = True
-            else:
+                    ),
+                    key=lambda item: item[1][:2],
+                )
+                block.rows.remove(removed)
+                self.stored_bytes -= len(removed[2].encode("utf-8")) + 1
                 self.truncated = True
         self.current = []
         self.current_bytes = 0
@@ -237,7 +282,14 @@ class DiagnosticContext:
 
     def render(self, tail, infrastructure):
         self.finish()
-        blocks = [sorted(block) for block in self.blocks]
+        # Give each crate a turn before allocating another identity to any of
+        # them. Selected blocks still appear in their original log order.
+        blocks = [
+            sorted(block.rows)
+            for round_blocks in itertools.zip_longest(*self.groups.values())
+            for block in round_blocks
+            if block is not None
+        ]
         if infrastructure:
             blocks = [
                 [(0 if i == 0 else 5, i, text) for i, text in enumerate(infrastructure)]
@@ -281,8 +333,9 @@ class DiagnosticContext:
             for index in admitted:
                 if offset < len(details[index]):
                     include(index, details[index][offset])
+        log_order = sorted(filter(None, selected), key=lambda rows: rows[0][1])
         output = [
-            row[2] for rows in selected for row in sorted(rows, key=lambda row: row[1])
+            row[2] for rows in log_order for row in sorted(rows, key=lambda row: row[1])
         ]
         # A short terminal tail is supplemental; it never displaces a distinct
         # compiler location or useful snippet. Avoid repeating retained text.

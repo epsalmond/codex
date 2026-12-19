@@ -678,6 +678,49 @@ class LogTests(unittest.TestCase):
             step,
         )
 
+    def test_noisy_crate_cannot_crowd_out_later_crate_diagnostics(self):
+        for count, detail in ((100, "type"), (200, "type"), (100, "界" * 500)):
+            with self.subTest(count=count, header_length=len(detail)):
+                # These cases reach the context line cap, reservoir block cap,
+                # and reservoir/context byte caps, respectively.
+                log = (
+                    "".join(
+                        f"error[E0308]: wrong {i} {detail}\n"
+                        f"--> utils/image/src/a_{i}.rs:{i}:2\n"
+                        for i in range(1, count + 1)
+                    )
+                    + f"error: could not compile `codex-utils-image` (lib) due to {count} previous errors\n"
+                    + "".join(
+                        f"error[E0609]: missing field {i} {detail}\n"
+                        f"--> utils/path/src/b.rs:{i}:3\n"
+                        for i in range(1, 4)
+                    )
+                    + "error: could not compile `codex-utils-path` (lib) due to 3 previous errors\n"
+                ).encode()
+                result = self.collect(log, RELEASE_CHECK_STEP)
+                self.assertEqual(result["failure_reason"], "rustc_diagnostics")
+                self.assertTrue(result["context_truncated"])
+                context = result["failure_context"]
+                self.assertIn(
+                    f"error[E0308]: wrong 1 {detail}\n--> utils/image/src/a_1.rs:1:2",
+                    context,
+                )
+                for i in range(1, 4):
+                    self.assertIn(
+                        f"error[E0609]: missing field {i} {detail}\n"
+                        f"--> utils/path/src/b.rs:{i}:3",
+                        context,
+                    )
+                self.assertLessEqual(len(context.encode()), MOD.MAX_CONTEXT)
+                self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
+                self.assertEqual(
+                    MOD.collect_log(
+                        (log[i : i + 257] for i in range(0, len(log), 257)),
+                        RELEASE_CHECK_STEP,
+                    ),
+                    result,
+                )
+
     def test_deduplication_uses_error_and_primary_location(self):
         block = b"error[E0308]: wrong\n--> core/src/a.rs:1:2\n1 | bad()\n"
         log = block * 100 + block.replace(b":1:2", b":3:4")
