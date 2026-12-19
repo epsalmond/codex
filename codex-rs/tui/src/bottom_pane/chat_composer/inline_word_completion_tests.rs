@@ -171,6 +171,23 @@ fn word_completion_during_a_task_accepts_tab_and_right_then_queues_with_tab() {
 }
 
 #[test]
+fn word_completion_yields_to_forced_queue_submissions() {
+    let mut composer = composer_with_vocabulary();
+    let draft = "Check qzor";
+    set_draft(&mut composer, draft, draft.len());
+    let (buffer, caret) = render(&composer, /*width*/ 50);
+    assert!(buffer[caret].modifier.contains(Modifier::DIM));
+
+    composer.set_queue_submissions(/*queue_submissions*/ true);
+    let (buffer, caret) = render(&composer, /*width*/ 50);
+    assert!(!buffer[caret].modifier.contains(Modifier::DIM));
+    assert!(matches!(
+        key(&mut composer, KeyCode::Tab),
+        InputResult::Queued { text, .. } if text == draft
+    ));
+}
+
+#[test]
 fn word_completion_keeps_visible_preview_across_task_state_transitions() {
     let mut composer = composer_with_vocabulary();
     set_draft(&mut composer, "Check qzor", "Check qzor".len());

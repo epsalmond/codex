@@ -11,6 +11,8 @@ use crate::bottom_pane::footer::footer_height;
 use crate::bottom_pane::footer::render_footer_from_props;
 use crate::key_hint;
 use crate::key_hint::ShortcutHint;
+use crate::keymap::KeymapContext;
+use crate::keymap::RuntimeKeymap;
 use crate::ui_consts::FOOTER_INDENT_COLS;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -414,7 +416,7 @@ fn shortcut_overlay_clipping_preserves_customization_in_small_areas() {
 }
 
 #[test]
-fn shortcut_overlay_labels_idle_tab_queue_when_word_completion_enabled() {
+fn shortcut_overlay_describes_idle_tab_with_word_completion() {
     let mut props = props();
     props.is_task_running = false;
     props.word_completion_enabled = true;
@@ -423,41 +425,127 @@ fn shortcut_overlay_labels_idle_tab_queue_when_word_completion_enabled() {
     assert!(
         guide
             .lines()
+            .any(|row| row.contains("tab / →") && row.contains("Accept suggestion")),
+        "{guide}"
+    );
+    assert!(!guide.contains("Queue message"), "{guide}");
+    assert!(!guide.contains("Send message"), "{guide}");
+
+    props.word_completion_enabled = false;
+    let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
+    assert!(
+        guide
+            .lines()
+            .any(|row| row.contains("tab") && row.contains("Send message")),
+        "{guide}"
+    );
+    assert!(!guide.contains("Accept suggestion"), "{guide}");
+}
+
+#[test]
+fn shortcut_overlay_describes_word_completion_while_running_or_queueing() {
+    let mut props = props();
+    props.word_completion_enabled = true;
+    let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
+    assert!(
+        guide
+            .lines()
+            .any(|row| row.contains("tab / →") && row.contains("Accept suggestion")),
+        "{guide}"
+    );
+    assert!(
+        guide
+            .lines()
             .any(|row| row.contains("tab") && row.contains("Queue message")),
-        "expected idle tab queue hint to read Queue message when word completion is enabled:\n{guide}"
+        "{guide}"
     );
+    props.mode = FooterMode::ShortcutOverlay(ShortcutView::Keyboard(ModifierLayers::default()));
+    let keyboard = ratatui::text::Text::from(lines(&props, /*width*/ 78)).to_string();
     assert!(
-        !guide.contains("Send message"),
-        "expected idle tab queue hint not to read Send message:\n{guide}"
+        keyboard.contains("Accept suggestion / Queue message"),
+        "{keyboard}"
     );
 
-    let mut remapped_queue = props.clone();
-    remapped_queue.key_hints.queue = Some(key_hint::ctrl(KeyCode::Char('q')).into());
-    let guide = ratatui::text::Text::from(lines(&remapped_queue, /*width*/ 80)).to_string();
+    props.mode = FooterMode::ShortcutOverlay(ShortcutView::List);
+    props.is_task_running = false;
+    props.queue_submissions = true;
+    let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
     assert!(
         guide
             .lines()
-            .any(|row| row.contains("⌃q") && row.contains("Send message")),
-        "expected remapped non-Tab queue hint to still read Send message while idle:\n{guide}"
+            .any(|row| row.contains("tab") && row.contains("Queue message")),
+        "{guide}"
     );
+    assert!(!guide.contains("Accept suggestion"), "{guide}");
+}
 
-    let mut tab_submit = props.clone();
-    tab_submit.key_hints.submit = Some(key_hint::plain(KeyCode::Tab).into());
-    let guide = ratatui::text::Text::from(lines(&tab_submit, /*width*/ 80)).to_string();
+fn completion_props(keymap: &RuntimeKeymap) -> FooterProps {
+    let mut props = props();
+    props.is_task_running = false;
+    props.word_completion_enabled = true;
+    props.key_hints.shortcut_guide =
+        ShortcutGuideKeys::from_keymap(keymap, key_hint::ctrl(KeyCode::Char('v')));
+    props.key_hints.queue = keymap.primary_hint(KeymapContext::Composer, "queue");
+    props
+}
+
+#[test]
+fn shortcut_overlay_uses_non_tab_queue_alternatives_while_idle() {
+    for order in [r#"["tab", "ctrl-q"]"#, r#"["ctrl-q", "tab"]"#] {
+        let config = toml::from_str(&format!("composer.queue = {order}")).unwrap();
+        let keymap = RuntimeKeymap::from_config(&config).unwrap();
+        let props = completion_props(&keymap);
+        let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
+        assert!(
+            guide
+                .lines()
+                .any(|row| row.contains("tab / →") && row.contains("Accept suggestion")),
+            "{guide}"
+        );
+        let send = guide
+            .lines()
+            .find(|row| row.contains("Send message"))
+            .expect("the non-Tab shortcut still sends while idle");
+        assert!(send.contains("⌃q"), "{guide}");
+        assert!(
+            !send.contains("tab /") && !send.contains("/ tab"),
+            "{guide}"
+        );
+    }
+}
+
+#[test]
+fn shortcut_overlay_checks_all_bindings_for_tab_and_right() {
+    let tab = key_hint::plain(KeyCode::Tab);
+    let right = key_hint::plain(KeyCode::Right);
+    let defaults = RuntimeKeymap::defaults();
+    let mut keymap = defaults.clone();
+    // Config validation rejects duplicate composer keys. Exercise dispatch's
+    // precedence directly, with Tab as the second submit binding.
+    keymap.composer.submit.push(tab);
+    let props = completion_props(&keymap);
+    let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
     assert!(
         guide
             .lines()
             .any(|row| row.contains("tab") && row.contains("Send message")),
-        "expected Tab bound to submit to read Send message while idle:\n{guide}"
+        "{guide}"
     );
+    let completion = guide
+        .lines()
+        .find(|row| row.contains("Accept suggestion"))
+        .expect("Right still accepts suggestions");
+    assert!(completion.contains("→"), "{guide}");
+    assert!(!completion.contains("tab /"), "{guide}");
 
-    let mut opt_out = props;
-    opt_out.word_completion_enabled = false;
-    let guide = ratatui::text::Text::from(lines(&opt_out, /*width*/ 80)).to_string();
-    assert!(
-        guide
-            .lines()
-            .any(|row| row.contains("tab") && row.contains("Send message")),
-        "expected opt-out idle Tab queue hint to read Send message:\n{guide}"
-    );
+    keymap.composer.submit = defaults.composer.submit.clone();
+    keymap.composer.queue.push(right);
+    let props = completion_props(&keymap);
+    let guide = ratatui::text::Text::from(lines(&props, /*width*/ 80)).to_string();
+    let completion = guide
+        .lines()
+        .find(|row| row.contains("Accept suggestion"))
+        .expect("Tab still accepts suggestions");
+    assert!(completion.contains("tab"), "{guide}");
+    assert!(!completion.contains("tab /"), "{guide}");
 }

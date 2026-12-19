@@ -227,8 +227,8 @@ impl ChatComposer {
         buf: &mut Buffer,
         state: TextAreaState,
     ) {
-        if (self.word_completion_accepts_key(KeyEvent::from(KeyCode::Tab))
-            || self.word_completion_accepts_key(KeyEvent::from(KeyCode::Right)))
+        if (Self::word_completion_accepts_key(&self.keymap, KeyEvent::from(KeyCode::Tab))
+            || Self::word_completion_accepts_key(&self.keymap, KeyEvent::from(KeyCode::Right)))
             && let Some(suffix) = self.word_completion_suffix()
             && let Some(area) = self
                 .draft
@@ -245,18 +245,21 @@ impl ChatComposer {
         }
     }
 
-    fn word_completion_accepts_key(&self, key: KeyEvent) -> bool {
+    // The shortcut guide uses the same binding eligibility as rendering and input.
+    pub(in crate::bottom_pane) fn word_completion_accepts_key(
+        keymap: &RuntimeKeymap,
+        key: KeyEvent,
+    ) -> bool {
         key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()
             && match key.code {
                 KeyCode::Tab => {
-                    self.keymap.composer.queue.is_pressed(key)
-                        && !self.keymap.composer.submit.is_pressed(key)
+                    keymap.composer.queue.is_pressed(key) && !keymap.composer.submit.is_pressed(key)
                 }
                 KeyCode::Right => {
-                    self.keymap.editor.move_right.is_pressed(key)
-                        && !self.keymap.composer.submit.is_pressed(key)
-                        && !self.keymap.composer.queue.is_pressed(key)
+                    keymap.editor.move_right.is_pressed(key)
+                        && !keymap.composer.submit.is_pressed(key)
+                        && !keymap.composer.queue.is_pressed(key)
                 }
                 _ => false,
             }
@@ -273,7 +276,7 @@ impl ChatComposer {
     }
 
     pub(super) fn try_accept_word_completion(&mut self, key: KeyEvent) -> bool {
-        if !self.word_completion_accepts_key(key) {
+        if !Self::word_completion_accepts_key(&self.keymap, key) {
             return false;
         }
         let valid = self
