@@ -151,20 +151,30 @@ def diagnostic(line, step):
 
 
 LOCATION = re.compile(r"^\s*-->\s+(.+?):\d+(?::\d+)?\s*$")
-CRATE_SOURCE = re.compile(r"^(?:(.*?)/)?(?:src|tests|benches|examples)/")
+REGISTRY_PACKAGE = re.compile(r"^((?:.*/)?registry/src/[^/]+/[^/]+)/")
+CRATE_SOURCE = re.compile(r"^(?:(.*)/)?(tests/support|src|tests|benches|examples)/")
 SNIPPET = re.compile(r"^\s*\d+\s*[|~]")
 SEMANTIC = re.compile(r"\b(?:expected|found)\b|^\s*(?:help:|= note:)")
 
 
 def crate_directory(header, location):
     # Text diagnostics from parallel Cargo jobs can arrive between another
-    # job's progress and summary lines. Use the compiler's primary path.
+    # job's progress and summary lines. Infer the package from the primary
+    # path, which can itself point outside the crate being compiled.
     if location is None or not RUSTC.search(header):
         return None
     path = LOCATION.match(location)[1]
+    registry = REGISTRY_PACKAGE.match(path)
+    if registry:
+        return registry[1]
+    # Use the deepest conventional source directory, since checkout ancestors
+    # can have the same names. This workspace has packages at tests/support.
     source = CRATE_SOURCE.match(path)
     if source:
-        return source[1] or ""
+        directory, layout = source.groups()
+        if layout == "tests/support":
+            return f"{directory}/{layout}" if directory else layout
+        return directory or ""
     directory, _, filename = path.rpartition("/")
     if filename == "build.rs":
         return directory

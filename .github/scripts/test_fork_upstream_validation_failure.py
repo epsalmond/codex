@@ -721,6 +721,36 @@ class LogTests(unittest.TestCase):
                     result,
                 )
 
+    def test_crate_budgets_distinguish_paths_with_nested_source_directories(self):
+        registry = "/home/runner/.cargo/registry/src/index.crates.io-12345678"
+        workspace = "/home/runner/src/codex/codex-rs"
+        cases = (
+            (f"{registry}/alpha-1.2.3/src/lib.rs", f"{registry}/beta-2.0.0/src/lib.rs"),
+            (f"{registry}/alpha-1.2.3/lib.rs", f"{registry}/beta-2.0.0/lib.rs"),
+            (f"{workspace}/utils/image/src/lib.rs", f"{workspace}/utils/path/src/lib.rs"),
+            ("exec-server/src/lib.rs", "exec-server/tests/support/lib.rs"),
+        )
+        for noisy_path, later_path in cases:
+            with self.subTest(noisy_path=noisy_path, later_path=later_path):
+                later_error = f"error[E0609]: missing field\n--> {later_path}:1:3"
+                log = (
+                    "".join(
+                        f"error[E0308]: wrong type\n--> {noisy_path}:{i}:2\n"
+                        for i in range(1, 201)
+                    )
+                    + later_error
+                ).encode()
+                result = MOD.collect_log(
+                    (log[i : i + 257] for i in range(0, len(log), 257)),
+                    RELEASE_CHECK_STEP,
+                )
+                self.assertEqual(result["failure_reason"], "rustc_diagnostics")
+                self.assertTrue(result["context_truncated"])
+                context = result["failure_context"]
+                self.assertIn(later_error, context)
+                self.assertLessEqual(len(context.encode()), MOD.MAX_CONTEXT)
+                self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
+
     def test_deduplication_uses_error_and_primary_location(self):
         block = b"error[E0308]: wrong\n--> core/src/a.rs:1:2\n1 | bad()\n"
         log = block * 100 + block.replace(b":1:2", b":3:4")
