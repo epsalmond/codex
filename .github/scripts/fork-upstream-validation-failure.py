@@ -152,7 +152,8 @@ def diagnostic(line, step):
 
 LOCATION = re.compile(r"^\s*-->\s+(.+?):\d+(?::\d+)?\s*$")
 REGISTRY_PACKAGE = re.compile(r"^((?:.*/)?registry/src/[^/]+/[^/]+)/")
-CRATE_SOURCE = re.compile(r"^(?:(.*)/)?(tests/support|src|tests|benches|examples)/")
+WORKSPACE_ROOT = re.compile(r"^(?:.*?/)?codex-rs/")
+CRATE_SOURCE = re.compile(r"^(?:(.*?)/)?(tests/support|src|tests|benches|examples)/")
 SNIPPET = re.compile(r"^\s*\d+\s*[|~]")
 SEMANTIC = re.compile(r"\b(?:expected|found)\b|^\s*(?:help:|= note:)")
 
@@ -167,8 +168,11 @@ def crate_directory(header, location):
     registry = REGISTRY_PACKAGE.match(path)
     if registry:
         return registry[1]
-    # Use the deepest conventional source directory, since checkout ancestors
-    # can have the same names. This workspace has packages at tests/support.
+    workspace = WORKSPACE_ROOT.match(path)
+    if workspace:
+        path = path[workspace.end():]
+    # Crates can contain nested tests directories inside src. Use the first
+    # source directory after removing any checkout prefix.
     source = CRATE_SOURCE.match(path)
     if source:
         directory, layout = source.groups()

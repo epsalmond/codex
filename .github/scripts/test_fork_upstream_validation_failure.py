@@ -751,6 +751,30 @@ class LogTests(unittest.TestCase):
                 self.assertLessEqual(len(context.encode()), MOD.MAX_CONTEXT)
                 self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
 
+    def test_nested_test_modules_share_their_crates_context_budget(self):
+        tui_paths = (
+            "/home/runner/src/codex/codex-rs/tui/src/app/tests/backend_ownership_tests.rs",
+            "tui/src/chatwidget/tests/backend_banners_tests.rs",
+        )
+        log = (
+            "".join(
+                f"error[E0308]: wrong type\n--> {tui_paths[i % 2]}:{i}:2\n"
+                for i in range(1, 201)
+            )
+            + "".join(
+                f"error[E0609]: missing field\n--> protocol/src/lib.rs:{i}:3\n"
+                for i in range(1, 201)
+            )
+        ).encode()
+        result = self.collect(log, RELEASE_CHECK_STEP)
+        context = result["failure_context"]
+        # Two lines per diagnostic, with one line reserved for truncation.
+        self.assertEqual(context.count("error[E0308]"), 40)
+        self.assertEqual(context.count("error[E0609]"), 39)
+        for path in tui_paths:
+            self.assertIn(path, context)
+        self.assertTrue(result["context_truncated"])
+
     def test_deduplication_uses_error_and_primary_location(self):
         block = b"error[E0308]: wrong\n--> core/src/a.rs:1:2\n1 | bad()\n"
         log = block * 100 + block.replace(b":1:2", b":3:4")
