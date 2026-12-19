@@ -5,15 +5,18 @@
 
 mod keyboard;
 
+use super::chat_composer::ChatComposer;
 use super::footer::FooterMode;
 use super::footer::FooterProps;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
+use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::ShortcutHint;
 use crate::keymap::KeymapContext;
 use crate::keymap::KeymapContextSet;
 use crate::keymap::RuntimeKeymap;
 use crate::keymap::bindings_for_action;
+use crate::keymap::keymap_action_id;
 use crate::multi_agents::next_agent_shortcut;
 use crate::multi_agents::previous_agent_shortcut;
 use crate::shortcut_help::Group;
@@ -41,6 +44,10 @@ pub(crate) struct ShortcutGuideKeys {
     view: Option<KeyCode>,
     layer: Option<KeyCode>,
     paste_image: Option<ShortcutHint>,
+    completion: [Option<ShortcutHint>; 2],
+    queue_on_tab: bool,
+    submit_on_tab: bool,
+    queue_without_tab: Option<ShortcutHint>,
 }
 
 impl ShortcutGuideKeys {
@@ -66,12 +73,34 @@ impl ShortcutGuideKeys {
             .filter(|&code| is_free(key_hint::plain(code)));
         let (code, modifiers) = paste_image.parts();
         let composer = KeymapContextSet::new(KeymapContext::Composer).with(KeymapContext::Editor);
+        let tab = KeyEvent::from(KeyCode::Tab);
+        let queue_on_tab = keymap.composer.queue.is_pressed(tab);
+        let queue_without_tab = if queue_on_tab {
+            let other_keys = keymap
+                .composer
+                .queue
+                .iter()
+                .copied()
+                .filter(|key| !key.is_press(tab))
+                .collect::<Vec<_>>();
+            keymap_action_id("composer", "queue")
+                .and_then(|action| keymap.chords.primary_hint(action, &other_keys))
+        } else {
+            None
+        };
         Self {
             view: free.next(),
             layer: free.next(),
             paste_image: keymap
                 .allows_image_paste(KeyEvent::new(code, modifiers), composer)
                 .then_some(paste_image.into()),
+            completion: [KeyCode::Tab, KeyCode::Right].map(|code| {
+                ChatComposer::word_completion_accepts_key(keymap, code.into())
+                    .then_some(key_hint::plain(code).into())
+            }),
+            queue_on_tab,
+            submit_on_tab: keymap.composer.submit.is_pressed(tab),
+            queue_without_tab,
         }
     }
 }
@@ -213,8 +242,12 @@ struct Entry {
 
 impl Entry {
     fn hint(key: Option<ShortcutHint>, action: &'static str) -> Self {
+        Self::hints([key, None], action)
+    }
+
+    fn hints(keys: [Option<ShortcutHint>; 2], action: &'static str) -> Self {
         Self {
-            keys: [key, None],
+            keys,
             action,
             callouts: [action; 2],
         }
@@ -236,6 +269,12 @@ impl Entry {
 fn bindings(props: &FooterProps) -> [(&'static str, Vec<Entry>); 3] {
     use KeyCode as K;
     let hints = props.key_hints;
+    let guide = hints.shortcut_guide;
+    let completion = if props.word_completion_enabled && !props.queue_submissions {
+        guide.completion
+    } else {
+        [None; 2]
+    };
     let edit_previous = match hints.edit_previous {
         Some(ShortcutHint::Single(key)) if !props.esc_backtrack_hint => Some(ShortcutHint::Chord {
             prefix: key,
@@ -252,17 +291,30 @@ fn bindings(props: &FooterProps) -> [(&'static str, Vec<Entry>); 3] {
         Entry::hint(hints.external_editor, "External editor"),
         Entry::hint(hints.history_search, "Search history"),
         Entry::hint(edit_previous, "Edit last message"),
+        Entry::hints(completion, "Accept suggestion"),
     ];
 
+    let tab = key_hint::plain(K::Tab).into();
+    let tab_completion_only = completion[0].is_some() && !props.is_task_running;
+    let queue_keys = match hints.queue {
+        Some(key) if key == tab && tab_completion_only => [guide.queue_without_tab, None],
+        Some(key) if key == tab => [Some(key), guide.queue_without_tab],
+        Some(key) if guide.queue_on_tab && !tab_completion_only => [Some(key), Some(tab)],
+        key => [key, None],
+    };
+    let tab_submit = guide.submit_on_tab && (!guide.queue_on_tab || hints.queue.is_none());
     let session = vec![
+        Entry::hints(
+            queue_keys,
+            if props.is_task_running || props.queue_submissions {
+                "Queue message"
+            } else {
+                "Send message"
+            },
+        ),
         Entry::hint(
-            hints.queue,
-            if props.is_task_running
-                || props.queue_submissions
-                || (props.word_completion_enabled
-                    && hints.queue == Some(key_hint::plain(K::Tab).into())
-                    && hints.submit != hints.queue)
-            {
+            tab_submit.then_some(tab),
+            if props.queue_submissions {
                 "Queue message"
             } else {
                 "Send message"

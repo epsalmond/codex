@@ -850,7 +850,6 @@ impl ChatComposer {
                 )
                 .map(ShortcutHint::from),
                 queue_key: default_keymap.primary_hint(KeymapContext::Composer, "queue"),
-                submit_key: default_keymap.primary_hint(KeymapContext::Composer, "submit"),
                 toggle_shortcuts_key: default_keymap
                     .primary_hint(KeymapContext::Composer, "toggle_shortcuts"),
                 shortcut_guide_keys: super::shortcut_overlay::ShortcutGuideKeys::from_keymap(
@@ -1164,7 +1163,6 @@ impl ChatComposer {
                 .map(ShortcutHint::from),
             };
         self.footer.queue_key = keymap.primary_hint(KeymapContext::Composer, "queue");
-        self.footer.submit_key = keymap.primary_hint(KeymapContext::Composer, "submit");
         self.footer.toggle_shortcuts_key =
             keymap.primary_hint(KeymapContext::Composer, "toggle_shortcuts");
         self.footer.shortcut_guide_keys = super::shortcut_overlay::ShortcutGuideKeys::from_keymap(
