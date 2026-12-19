@@ -237,27 +237,31 @@ fn extension_uses_measured_geometry_across_paint_focus_and_origin_changes() {
 #[test]
 fn configured_status_fits_whole_fields_and_rebases_links_without_essential_fields() {
     let url = "https://example.com/pr/42";
-    let status = StatusLine::configured(
-        vec![
-            ConfiguredStatusField {
-                item: StatusLineItem::ProjectRoot,
-                text: "開発プロジェクト".into(),
-                compact: None,
-                minimum: None,
-            },
-            ConfiguredStatusField {
-                item: StatusLineItem::PullRequestNumber,
-                text: "PR #42".into(),
-                compact: None,
-                minimum: None,
-            },
-        ],
-        /*use_theme_colors*/ true,
-        /*compact*/ false,
-        /*thread_id*/ None,
-        Some(url),
-    )
-    .unwrap();
+    let configure = |fields| {
+        StatusLine::configured(
+            fields,
+            /*use_theme_colors*/ true,
+            /*compact*/ false,
+            /*thread_id*/ None,
+            Some(url),
+        )
+        .unwrap()
+    };
+    let pr_field = || ConfiguredStatusField {
+        item: StatusLineItem::PullRequestNumber,
+        text: "PR #42".into(),
+        compact: None,
+        minimum: None,
+    };
+    let status = configure(vec![
+        ConfiguredStatusField {
+            item: StatusLineItem::ProjectRoot,
+            text: "開発プロジェクト".into(),
+            compact: None,
+            minimum: None,
+        },
+        pr_field(),
+    ]);
 
     let area = Rect::new(
         /*x*/ 0, /*y*/ 0, /*width*/ 6, /*height*/ 2,
@@ -273,9 +277,29 @@ fn configured_status_fits_whole_fields_and_rebases_links_without_essential_field
     assert_eq!(buf[(0, 0)].symbol(), "P");
     assert!(buf[(0, 0)].modifier.contains(Modifier::DIM));
 
-    let too_narrow = Size {
-        width: 5,
-        ..area.as_size()
-    };
-    assert_eq!(status.height(too_narrow), 0);
+    for (width, expected) in [(5, "開発…"), (2, "…")] {
+        let area = Rect { width, ..area };
+        let mut buf = Buffer::empty(area);
+        status.render(area, &mut buf, StatusLineFocus::Unfocused);
+        let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row.replace(' ', ""), expected);
+        assert_eq!(status.height(area.as_size()), 1);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::DIM));
+    }
+    assert_eq!(
+        status.height(Size {
+            width: 0,
+            ..area.as_size()
+        }),
+        0
+    );
+
+    let linked = configure(vec![pr_field()]);
+    let area = Rect { width: 4, ..area };
+    let mut buf = Buffer::empty(area);
+    linked.render(area, &mut buf, StatusLineFocus::Focused);
+    for (x, ch) in (0..3).zip("PR ".chars()) {
+        assert_eq!(buf[(x, 0)].symbol(), osc8_hyperlink(url, &ch.to_string()));
+    }
+    assert_eq!(buf[(3, 0)].symbol(), "…");
 }

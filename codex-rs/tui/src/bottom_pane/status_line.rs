@@ -111,6 +111,11 @@ impl ConfiguredStatusLine {
                 selected[index] = Some(&field.compact);
             }
         }
+        // A configured row still conveys context when every field is too wide.
+        if !any_selected && width > 0 {
+            truncate_status_row(&mut compact, width);
+            return compact;
+        }
         let mut line = HyperlinkLine::default();
         for (field, span) in self.fields.iter().zip(selected) {
             if let Some(span) = span {
@@ -377,9 +382,7 @@ fn render_status_row(
     let mut line = Cow::Borrowed(line);
     let width = usize::from(area.width);
     if more_rows || line.width() > width {
-        let line = line.to_mut();
-        line.line = truncate_line_with_ellipsis(std::mem::take(&mut line.line), width);
-        line.clip_hyperlinks_to_width(line.width().saturating_sub(1));
+        truncate_status_row(line.to_mut(), width);
     }
     if focus == StatusLineFocus::Unfocused {
         let line = line.to_mut();
@@ -390,6 +393,11 @@ fn render_status_row(
         }
     }
     line.render_fitted(area, buf);
+}
+
+fn truncate_status_row(line: &mut HyperlinkLine, width: usize) {
+    line.line = truncate_line_with_ellipsis(std::mem::take(&mut line.line), width);
+    line.clip_hyperlinks_to_width(line.width().saturating_sub(1));
 }
 
 fn wrap_rows(status: &HyperlinkLine, bounds: Size) -> Vec<HyperlinkLine> {

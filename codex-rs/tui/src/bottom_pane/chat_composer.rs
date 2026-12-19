@@ -942,7 +942,9 @@ impl ChatComposer {
             self.effort_ignition = Some(EffortIgnition::new(tier, style));
             self.effort_animation_style = Some(style);
             let previous = self.with_status_surface_content(StatusLineFocus::Focused, |status| {
-                status.and_then(StatusLine::as_native).cloned()
+                status
+                    .filter(|status| status.as_native().is_some())
+                    .cloned()
             });
             if let Some(previous) = previous {
                 self.effort_status_line_transition =
