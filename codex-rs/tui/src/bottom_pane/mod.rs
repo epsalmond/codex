@@ -29,6 +29,7 @@ pub(crate) use chat_composer::find_next_mention_token_range;
 pub(crate) use composer_gap::ComposerGap;
 pub(crate) use footer::footer_hint_items_line;
 pub(crate) use footer::inset_footer_hint_area;
+pub(crate) use status_line::ConfiguredStatusField;
 pub(crate) use status_line::StatusLine;
 pub(crate) use status_line::StatusLineFocus;
 use std::collections::VecDeque;

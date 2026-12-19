@@ -181,6 +181,31 @@ async fn compact_status_line_renders_all_selected_fields_on_one_row() {
     );
     assert_eq!(crate::width::display_width(&regular), 141);
 
+    let status = chat
+        .bottom_pane
+        .status_line_content()
+        .expect("native status line");
+    let compact = "Working 0/0 astra codex 143K 2.1M in 89% ↻12/19 14:30 ⏱14:30 ctx 89% Fast";
+    for (width, expected) in [
+        (141, regular.as_str()),
+        (73, compact),
+        (7, "▸ 0/0 a"),
+        (1, "▸"),
+        (141, regular.as_str()),
+    ] {
+        let area = Rect::new(0, 0, width, 4);
+        let mut buf = Buffer::empty(area);
+        status.render(area, &mut buf, crate::bottom_pane::StatusLineFocus::Focused);
+        let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row.trim_end(), expected, "width {width}");
+        assert_eq!(status.height(area.as_size()), 1, "width {width}");
+        assert!(
+            buf.content[usize::from(width)..]
+                .iter()
+                .all(|cell| cell.symbol() == " ")
+        );
+    }
+
     items.push(StatusLineItem::Compact);
     chat.setup_status_line(items.clone(), /*use_theme_colors*/ true);
     let expected = "Working 0/0 astra codex 143K 2.1M in 89% ↻12/19 14:30 ⏱14:30 ctx 89% Fast";
@@ -206,6 +231,18 @@ async fn compact_status_line_renders_all_selected_fields_on_one_row() {
         render_bottom_popup(&chat, /*width*/ 80)
             .lines()
             .any(|row| row.trim() == expected)
+    );
+
+    chat.set_active_agent_label(Some("agent alf".into()));
+    let phone = render_bottom_popup(&chat, /*width*/ 12);
+    assert!(
+        phone.lines().any(|row| row.trim() == "▸ 3+2w/8 a"),
+        "{phone}"
+    );
+    let wider = render_bottom_popup(&chat, /*width*/ 30);
+    assert!(
+        wider.lines().any(|row| row.trim().ends_with("agent alf")),
+        "{wider}"
     );
 
     chat.setup_status_line(

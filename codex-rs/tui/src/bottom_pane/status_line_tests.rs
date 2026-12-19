@@ -1,7 +1,9 @@
 #![cfg(test)]
 
+use super::ConfiguredStatusField;
 use super::StatusLine;
 use super::StatusLineFocus;
+use crate::bottom_pane::status_line_setup::StatusLineItem;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::osc8_hyperlink;
 use crate::ui_tree::UiTree;
@@ -230,4 +232,50 @@ fn extension_uses_measured_geometry_across_paint_focus_and_origin_changes() {
     assert!(restored > 0);
     let (_, reuse) = counted_layout(|| line.height(Size::new(80, 4)));
     assert_eq!(reuse, 0);
+}
+
+#[test]
+fn configured_status_fits_whole_fields_and_rebases_links_without_essential_fields() {
+    let url = "https://example.com/pr/42";
+    let status = StatusLine::configured(
+        vec![
+            ConfiguredStatusField {
+                item: StatusLineItem::ProjectRoot,
+                text: "開発プロジェクト".into(),
+                compact: None,
+                minimum: None,
+            },
+            ConfiguredStatusField {
+                item: StatusLineItem::PullRequestNumber,
+                text: "PR #42".into(),
+                compact: None,
+                minimum: None,
+            },
+        ],
+        /*use_theme_colors*/ true,
+        /*compact*/ false,
+        /*thread_id*/ None,
+        Some(url),
+    )
+    .unwrap();
+
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 6, /*height*/ 2,
+    );
+    assert_eq!(status.height(area.as_size()), 1);
+    let mut buf = Buffer::empty(area);
+    status.render(area, &mut buf, StatusLineFocus::Focused);
+    for (x, ch) in (0..area.width).zip("PR #42".chars()) {
+        assert_eq!(buf[(x, 0)].symbol(), osc8_hyperlink(url, &ch.to_string()));
+    }
+    let mut buf = Buffer::empty(area);
+    status.render(area, &mut buf, StatusLineFocus::Unfocused);
+    assert_eq!(buf[(0, 0)].symbol(), "P");
+    assert!(buf[(0, 0)].modifier.contains(Modifier::DIM));
+
+    let too_narrow = Size {
+        width: 5,
+        ..area.as_size()
+    };
+    assert_eq!(status.height(too_narrow), 0);
 }
