@@ -678,6 +678,106 @@ class LogTests(unittest.TestCase):
             step,
         )
 
+    def test_noisy_crate_cannot_crowd_out_later_crate_diagnostics(self):
+        for count, detail in ((100, "type"), (200, "type"), (100, "界" * 500)):
+            with self.subTest(count=count, header_length=len(detail)):
+                # These cases reach the context line cap, reservoir block cap,
+                # and reservoir/context byte caps, respectively.
+                log = (
+                    "".join(
+                        f"error[E0308]: wrong {i} {detail}\n"
+                        f"--> utils/image/src/a_{i}.rs:{i}:2\n"
+                        for i in range(1, count + 1)
+                    )
+                    + f"error: could not compile `codex-utils-image` (lib) due to {count} previous errors\n"
+                    + "".join(
+                        f"error[E0609]: missing field {i} {detail}\n"
+                        f"--> utils/path/src/b.rs:{i}:3\n"
+                        for i in range(1, 4)
+                    )
+                    + "error: could not compile `codex-utils-path` (lib) due to 3 previous errors\n"
+                ).encode()
+                result = self.collect(log, RELEASE_CHECK_STEP)
+                self.assertEqual(result["failure_reason"], "rustc_diagnostics")
+                self.assertTrue(result["context_truncated"])
+                context = result["failure_context"]
+                self.assertIn(
+                    f"error[E0308]: wrong 1 {detail}\n--> utils/image/src/a_1.rs:1:2",
+                    context,
+                )
+                for i in range(1, 4):
+                    self.assertIn(
+                        f"error[E0609]: missing field {i} {detail}\n"
+                        f"--> utils/path/src/b.rs:{i}:3",
+                        context,
+                    )
+                self.assertLessEqual(len(context.encode()), MOD.MAX_CONTEXT)
+                self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
+                self.assertEqual(
+                    MOD.collect_log(
+                        (log[i : i + 257] for i in range(0, len(log), 257)),
+                        RELEASE_CHECK_STEP,
+                    ),
+                    result,
+                )
+
+    def test_crate_budgets_distinguish_paths_with_nested_source_directories(self):
+        registry = "/home/runner/.cargo/registry/src/index.crates.io-12345678"
+        workspace = "/home/runner/src/codex/codex-rs"
+        cases = (
+            (f"{registry}/alpha-1.2.3/src/lib.rs", f"{registry}/beta-2.0.0/src/lib.rs"),
+            (f"{registry}/alpha-1.2.3/lib.rs", f"{registry}/beta-2.0.0/lib.rs"),
+            (
+                f"{workspace}/utils/image/src/lib.rs",
+                f"{workspace}/utils/path/src/lib.rs",
+            ),
+            ("exec-server/src/lib.rs", "exec-server/tests/support/lib.rs"),
+        )
+        for noisy_path, later_path in cases:
+            with self.subTest(noisy_path=noisy_path, later_path=later_path):
+                later_error = f"error[E0609]: missing field\n--> {later_path}:1:3"
+                log = (
+                    "".join(
+                        f"error[E0308]: wrong type\n--> {noisy_path}:{i}:2\n"
+                        for i in range(1, 201)
+                    )
+                    + later_error
+                ).encode()
+                result = MOD.collect_log(
+                    (log[i : i + 257] for i in range(0, len(log), 257)),
+                    RELEASE_CHECK_STEP,
+                )
+                self.assertEqual(result["failure_reason"], "rustc_diagnostics")
+                self.assertTrue(result["context_truncated"])
+                context = result["failure_context"]
+                self.assertIn(later_error, context)
+                self.assertLessEqual(len(context.encode()), MOD.MAX_CONTEXT)
+                self.assertLessEqual(len(context.splitlines()), MOD.MAX_CONTEXT_LINES)
+
+    def test_nested_test_modules_share_their_crates_context_budget(self):
+        tui_paths = (
+            "/home/runner/src/codex/codex-rs/tui/src/app/tests/backend_ownership_tests.rs",
+            "tui/src/chatwidget/tests/backend_banners_tests.rs",
+        )
+        log = (
+            "".join(
+                f"error[E0308]: wrong type\n--> {tui_paths[i % 2]}:{i}:2\n"
+                for i in range(1, 201)
+            )
+            + "".join(
+                f"error[E0609]: missing field\n--> protocol/src/lib.rs:{i}:3\n"
+                for i in range(1, 201)
+            )
+        ).encode()
+        result = self.collect(log, RELEASE_CHECK_STEP)
+        context = result["failure_context"]
+        # Two lines per diagnostic, with one line reserved for truncation.
+        self.assertEqual(context.count("error[E0308]"), 40)
+        self.assertEqual(context.count("error[E0609]"), 39)
+        for path in tui_paths:
+            self.assertIn(path, context)
+        self.assertTrue(result["context_truncated"])
+
     def test_deduplication_uses_error_and_primary_location(self):
         block = b"error[E0308]: wrong\n--> core/src/a.rs:1:2\n1 | bad()\n"
         log = block * 100 + block.replace(b":1:2", b":3:4")
