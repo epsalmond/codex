@@ -660,7 +660,11 @@ async fn configured_effort_transition_fits_the_outgoing_status_at_the_painted_wi
         let area = Rect { width, ..wide };
         let mut buf = Buffer::empty(area);
         composer.render_status_surface(area, &mut buf, Default::default());
-        let row: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        let row: String = buf
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
         assert_eq!(row.trim_end(), expected);
     }
 }
