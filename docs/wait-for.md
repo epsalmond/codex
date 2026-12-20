@@ -16,9 +16,10 @@ We analyzed two local profiles on one host from **December 14 through 18,
 after at least five minutes of runtime. We matched 171 to automatic process
 results. Of the seven unmatched records, six had nonzero exit codes.
 
-Each of those 101 matched completions started a new turn without
-intervening user input. The conversation recorded the result and a later
-model response usage record in that turn.
+In 101 of the 171 matched cases, the agent had been between turns for at
+least five minutes immediately before recorded command completion. In all
+101, a new turn started without intervening user input. The result appeared
+in the conversation, followed by a model response usage record in that turn.
 
 | Event after recorded command completion        | Median | 95th percentile |
 | ---------------------------------------------- | -----: | --------------: |
