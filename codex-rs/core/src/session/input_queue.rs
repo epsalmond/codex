@@ -6,6 +6,7 @@ use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
 use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AdditionalContextEntry;
@@ -508,13 +509,13 @@ impl InputQueue {
         pending.drain(..).collect()
     }
 
-    fn trigger_turn_options(
-        pending_mails: &VecDeque<PendingMailboxCommunication>,
+    fn trigger_turn_options<'a>(
+        pending_mails: impl DoubleEndedIterator<Item = &'a PendingMailboxCommunication> + Clone,
     ) -> Option<TurnStartOptions> {
         // A later follow-up supersedes the earlier choice, including an omitted choice.
         let trigger_mail = || {
             pending_mails
-                .iter()
+                .clone()
                 .filter(|mail| mail.communication.trigger_turn)
         };
         let mut start_options = trigger_mail().next_back()?.start_options.clone();
@@ -534,6 +535,46 @@ impl InputQueue {
             .filter(|id| !id.trim().is_empty())
             .map(str::to_string);
         Some(start_options)
+    }
+
+    /// Reads the typed mail needed for wake binding and lineage, leaving its input queued.
+    pub(crate) async fn preview_deliverable_mail(
+        &self,
+    ) -> (Vec<TurnInput>, TurnStartOptions, WakeupGeneration) {
+        let mut pending = self.mailbox_pending_mails.lock().await;
+        let generation = self.wakeup_generation();
+        let paused = self.wakeups_paused();
+        self.read_mailbox(&mut pending);
+        let deliverable = pending
+            .iter()
+            .filter(|mail| !(paused && mail.communication.trigger_turn));
+        let options = Self::trigger_turn_options(deliverable.clone()).unwrap_or_default();
+        let input = deliverable
+            .map(|mail| TurnInput::InterAgentCommunication(mail.communication.clone()))
+            .collect();
+        (input, options, generation)
+    }
+
+    /// Drops reports rejected by assignment binding, keeping any mail that carries accepted
+    /// injections for explicit recovery. Returns whether such a report remains.
+    pub(crate) async fn discard_failed_wake_reports(&self, reports: &[&ResponseItemId]) -> bool {
+        let mut mailbox = self.mailbox_pending_mails.lock().await;
+        let mut has_injections = false;
+        let (discarded, retained): (VecDeque<_>, VecDeque<_>) =
+            mailbox.drain(..).partition(|mail| {
+                if !super::wake_reports::coordinator_report_id_of(&mail.communication)
+                    .is_some_and(|id| reports.contains(&id))
+                {
+                    return false;
+                }
+                has_injections |= !mail.injected_after.is_empty();
+                mail.injected_after.is_empty()
+            });
+        *mailbox = retained;
+        drop(mailbox);
+        // Delivery attachments may need the mailbox lock when they are dropped.
+        drop(discarded);
+        has_injections
     }
 
     /// Drains deliverable mail. Paused wakeups leave trigger-turn mail queued.
@@ -558,7 +599,7 @@ impl InputQueue {
             *mails = held;
             (deliverable, generation)
         };
-        let start_options = Self::trigger_turn_options(&pending_mails).unwrap_or_default();
+        let start_options = Self::trigger_turn_options(pending_mails.iter()).unwrap_or_default();
         let items = pending_mails
             .into_iter()
             .flat_map(|mail| {
@@ -594,6 +635,28 @@ impl InputQueue {
             .extend(items.into_iter().map(InputQueueEntry::from));
         turn_state.mail_start_options = start_options.clone();
         start_options
+    }
+
+    /// Claims hosted injections before the task becomes visible to concurrent retries.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "mailbox removal, ID claims, and recovery copies must be atomic"
+    )]
+    pub(crate) async fn attach_mailbox_at_task_registration(&self, turn: &mut ActiveTurn) {
+        let mut state = turn.turn_state.lock().await;
+        let (items, _) = self.drain_mailbox_input_items().await;
+        state.pending_input.items.extend(
+            items
+                .into_iter()
+                .filter(|item| match item {
+                    TurnInput::ResponseItem(item) => item
+                        .item
+                        .id()
+                        .is_none_or(|id| turn.injected_mail_ids.insert(id.clone())),
+                    _ => true,
+                })
+                .map(InputQueueEntry::from),
+        );
     }
 
     pub(crate) async fn turn_state_for_sub_id(
@@ -1063,6 +1126,14 @@ impl InputQueue {
         let mut turn_state_guard = turn_state.lock().await;
         if !turn_state_guard.accepts_mailbox_delivery_for_current_turn() {
             return None;
+        }
+        // Suspension checks this claim while holding the same active-turn lock.
+        if let Some(task) = &active_turn.task
+            && task.turn_context.config.multi_agent_v2.disable_native_tools
+        {
+            task.turn_context
+                .extension_data
+                .insert(PendingInputInFlight);
         }
         let batch = std::mem::take(&mut turn_state_guard.pending_input).items;
         let batch_mail_count = batch

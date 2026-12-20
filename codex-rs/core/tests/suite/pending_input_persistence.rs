@@ -16,6 +16,14 @@ use codex_core::SuspendTurnOutcome;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
+use codex_core::test_support::TurnStartHoldPoint;
+use codex_core::test_support::hold_next_turn_start;
+use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::TurnLifecycleContributor;
+use codex_extension_api::TurnStartInput;
+use codex_extension_api::TurnStartPhase;
 use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
@@ -70,6 +78,7 @@ use serde_json::json;
 use test_case::test_case;
 use tokio::sync::Barrier;
 use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -530,6 +539,28 @@ async fn hosted_suspension_preserves_pending_agent_mail_once() -> anyhow::Result
     Ok(())
 }
 
+#[derive(Default)]
+struct FollowupStartGate {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl TurnLifecycleContributor for FollowupStartGate {
+    fn turn_start_phase(&self, _: &ExtensionData) -> TurnStartPhase {
+        TurnStartPhase::RegularTaskStart
+    }
+
+    fn on_turn_start<'a>(&'a self, _: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        })
+    }
+}
+
 #[test_case(InferenceCompletion::Response; "next_turn")]
 #[test_case(InferenceCompletion::Interrupt; "interrupt_during_task_checkpoint")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -561,8 +592,12 @@ async fn hosted_corrections_stay_in_order_between_turns(
         checkpoints,
         next_flush: Mutex::default(),
     });
+    let start_gate = Arc::new(FollowupStartGate::default());
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.turn_lifecycle_contributor(start_gate.clone());
     let test = test_codex()
         .with_model("gpt-5.4")
+        .with_extensions(Arc::new(extensions.build()))
         .with_thread_store(store.clone())
         .build_with_auto_env(&server)
         .await?;
@@ -581,7 +616,9 @@ async fn hosted_corrections_stay_in_order_between_turns(
     options
         .thread_extension_init
         .insert(InheritedSessionId(test.session_configured.session_id));
-    let worker = test.thread_manager.start_thread(options).await?.thread;
+    let worker = test.thread_manager.start_thread(options).await?;
+    let worker_id = worker.thread_id;
+    let worker = worker.thread;
     let flush = Arc::new(Barrier::new(/*n*/ 2));
     *store.next_flush.lock().await = Some(flush.clone());
     worker
@@ -637,13 +674,36 @@ async fn hosted_corrections_stay_in_order_between_turns(
             mail("Use stable").to_model_input_item(),
         ])
         .await?;
+    let mut hold = hold_next_turn_start(worker_id, TurnStartHoldPoint::WakeBeforeInstall);
     store.armed.store(true, Ordering::SeqCst);
     flush.wait().await;
     wait_for_successful_turn(&worker).await;
-    // The follow-up now owns the mail but hasn't recorded it yet.
+    timeout(Duration::from_secs(10), hold.reached()).await?;
+    // The follow-up is still taskless. A retry and a distinct correction both belong behind it.
+    let mut late = mail("Use staging");
+    late.id = Some(ResponseItemId::with_suffix("amsg", "late-correction"));
+    let late = late.to_model_input_item();
+    worker
+        .inject_response_items(vec![correction.clone(), late.clone()])
+        .await?;
+    let history = worker.conversation_history_snapshot().await;
+    assert!(
+        !history
+            .items()
+            .any(|item| item.id() == correction.id() || item.id() == late.id())
+    );
+    hold.release();
+    // The registered follow-up owns both IDs while it waits for admission.
     let (_, grant) = attempts.recv().await.expect("follow-up admission");
-    worker.inject_response_items(vec![correction]).await?;
+    worker
+        .inject_response_items(vec![correction.clone(), late.clone()])
+        .await?;
+    start_gate.armed.store(true, Ordering::SeqCst);
     assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+    // Retry after admission, before the regular task records either correction.
+    timeout(Duration::from_secs(10), start_gate.entered.notified()).await?;
+    worker.inject_response_items(vec![correction, late]).await?;
+    start_gate.release.notify_one();
     let checkpoint = checkpoint_requests
         .recv()
         .await
@@ -681,6 +741,7 @@ async fn hosted_corrections_stay_in_order_between_turns(
             "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nCheck main",
             "Use release",
             "Use stable",
+            "Use staging",
         ]
     );
     Ok(())

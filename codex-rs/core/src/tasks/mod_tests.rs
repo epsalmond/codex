@@ -32,6 +32,7 @@ use codex_otel::TURN_TOKEN_USAGE_METRIC;
 use codex_otel::TURN_TOOL_CALL_METRIC;
 use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
 use codex_protocol::AgentPath;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::AudioReference;
@@ -329,9 +330,18 @@ async fn shutdown_rejects_reserved_task_before_run_and_preserves_mail() {
     );
 }
 
+#[test_case::test_case(false; "native")]
+#[test_case::test_case(true; "hosted")]
 #[tokio::test]
-async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
-    let (session, _turn, _rx) = make_session_and_context_with_rx().await;
+async fn shutdown_rejects_inflight_wake_and_requeues_mail(hosted: bool) {
+    let (session, context, _rx) =
+        make_session_and_context_with_auth_and_config_and_session_source_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            SessionSource::Cli,
+            |config| config.multi_agent_v2.disable_native_tools = hosted,
+        )
+        .await;
     session.services.local_agent_runtime.enable_wake_mode();
     session
         .services
@@ -345,6 +355,26 @@ async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
         .input_queue
         .enqueue_mailbox_communication(communication, Default::default())
         .await;
+    let mut expected = vec![mail];
+    if hosted {
+        let mut correction = InterAgentCommunication::new(
+            AgentPath::try_from("/root/worker").expect("agent path"),
+            AgentPath::root(),
+            Vec::new(),
+            "correction must survive shutdown admission".into(),
+            /*trigger_turn*/ false,
+        )
+        .to_model_input_item();
+        correction.set_id(Some(ResponseItemId::with_suffix("amsg", "correction")));
+        assert_eq!(
+            session
+                .inject_client_response_items(vec![correction.clone()], &context)
+                .await
+                .expect("queue hosted correction"),
+            0
+        );
+        expected.push(TurnInput::ResponseItem(correction.into()));
+    }
     let mut hold = hold_next_turn_start(session.thread_id(), TurnStartHoldPoint::WakeBeforeInstall);
     let starting_session = Arc::clone(&session);
     let start =
@@ -382,7 +412,7 @@ async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
     assert!(session.active_turn.lock().await.is_none());
     assert_eq!(
         session.input_queue.drain_mailbox_input_items().await.0,
-        vec![mail]
+        expected
     );
     assert_eq!(
         session
