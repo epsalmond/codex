@@ -400,7 +400,7 @@ impl AgentWakeCoordinator {
                 AssignmentPhase::Waiting
             }
             TurnEndDisposition::Succeeded => AssignmentPhase::Completed,
-            TurnEndDisposition::Errored | TurnEndDisposition::ErroredTransiently => {
+            TurnEndDisposition::Errored | TurnEndDisposition::ErroredPreservingDescendants => {
                 AssignmentPhase::Errored
             }
             TurnEndDisposition::Interrupted => AssignmentPhase::Interrupted,
@@ -473,7 +473,7 @@ impl AgentWakeCoordinator {
                     cancelled_descendants.push((cleanup.thread_id, Some(cleanup.completion)));
                 }
             } else {
-                if disposition == TurnEndDisposition::ErroredTransiently {
+                if disposition == TurnEndDisposition::ErroredPreservingDescendants {
                     undelivered_reports = Self::take_unrecorded_reports(&mut state, id);
                 }
                 Self::detach_direct_children(&mut state, id);

@@ -779,7 +779,7 @@ impl LocalAgentRuntime {
                     tracing::warn!(
                         %error,
                         thread_id = %assignment.thread_id,
-                        "failed to keep a child report after a transient turn failure"
+                        "failed to keep a child report after a turn failure"
                     );
                 }
             }

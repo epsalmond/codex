@@ -1,5 +1,7 @@
 use super::*;
 use codex_protocol::AgentPath;
+use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::ErrorEvent;
 
 #[test]
 fn assignment_reservation_commit_rejects_parent_interruption() {
@@ -540,6 +542,36 @@ fn failed_root_retains_cleanup_after_reservation_rollback() {
 
 #[test]
 fn transient_root_failure_detaches_descendants_instead_of_cancelling_them() {
+    assert_root_failure_detaches_descendants(CodexErrorInfo::ServerOverloaded);
+}
+
+#[test]
+fn root_context_window_failure_detaches_descendants() {
+    assert_root_failure_detaches_descendants(CodexErrorInfo::ContextWindowExceeded);
+}
+
+#[test]
+fn root_usage_limit_failure_detaches_descendants() {
+    assert_root_failure_detaches_descendants(CodexErrorInfo::UsageLimitExceeded);
+}
+
+#[test]
+fn hard_budget_and_spend_limit_errors_cancel_descendants() {
+    for error_info in [
+        CodexErrorInfo::SessionBudgetExceeded,
+        CodexErrorInfo::ApiKeySpendLimitExceeded,
+        CodexErrorInfo::ProjectSpendLimitExceeded,
+        CodexErrorInfo::OrganizationSpendLimitExceeded,
+        CodexErrorInfo::GatewaySpendLimitExceeded,
+    ] {
+        assert_eq!(
+            TurnEndDisposition::for_turn_error(&turn_error(error_info)),
+            TurnEndDisposition::Errored
+        );
+    }
+}
+
+fn assert_root_failure_detaches_descendants(error_info: CodexErrorInfo) {
     let coordinator = Arc::new(AgentWakeCoordinator::default());
     let root = new_root(&coordinator);
     let child = new_child(&coordinator, &root, "child-turn");
@@ -547,14 +579,10 @@ fn transient_root_failure_detaches_descendants_instead_of_cancelling_them() {
     let finished = new_child(&coordinator, &root, "finished-turn");
     let report = terminal_report(&coordinator, &finished, "finished-turn");
     let mut paused = false;
+    let disposition = TurnEndDisposition::for_turn_error(&turn_error(error_info));
 
     let classification = coordinator
-        .prepare_turn_end(
-            &root,
-            "root-turn",
-            TurnEndDisposition::ErroredTransiently,
-            || paused = true,
-        )
+        .prepare_turn_end(&root, "root-turn", disposition, || paused = true)
         .expect("failed root");
 
     assert_eq!(classification.phase, AssignmentPhase::Errored);
@@ -586,4 +614,12 @@ fn transient_root_failure_detaches_descendants_instead_of_cancelling_them() {
         Ok(AssignmentPhase::Waiting),
         "the detached child keeps waiting on its own work"
     );
+}
+
+fn turn_error(error_info: CodexErrorInfo) -> ErrorEvent {
+    ErrorEvent {
+        message: "root turn failed".to_string(),
+        codex_error_info: Some(error_info),
+        misalignment: None,
+    }
 }
