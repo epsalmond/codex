@@ -621,6 +621,7 @@ async fn request_metadata_is_scoped_to_the_selected_tool_and_registration(
 enum VerificationCall {
     Direct,
     Exec,
+    AutomaticExec,
     BlockingExec(Option<Value>),
     Wait(std::sync::mpsc::Receiver<()>),
     BeforePrompt(Arc<tokio::sync::Notify>, std::sync::mpsc::Receiver<()>),
@@ -642,6 +643,7 @@ async fn hosted_verification_thread(
         _ => code_mode.then(|| json!({"openai/preserveOnSteer": true})),
     };
     let instant_interrupt = matches!(call, VerificationCall::Wait(_));
+    let automatic_completion = matches!(call, VerificationCall::AutomaticExec);
     let mut started = None;
     let wait_gate = match call {
         VerificationCall::BeforePrompt(notify, rx) => {
@@ -649,9 +651,10 @@ async fn hosted_verification_thread(
             Some(Mutex::new(rx))
         }
         VerificationCall::Wait(rx) => Some(Mutex::new(rx)),
-        VerificationCall::Direct | VerificationCall::Exec | VerificationCall::BlockingExec(_) => {
-            None
-        }
+        VerificationCall::Direct
+        | VerificationCall::Exec
+        | VerificationCall::AutomaticExec
+        | VerificationCall::BlockingExec(_) => None,
     };
     Mock::given(method("POST"))
         .and(path("/api/codex/ps/mcp"))
@@ -730,7 +733,7 @@ async fn hosted_verification_thread(
             auth_provider: None,
         },
     ])));
-    let fixture = apps_enabled_builder(apps_server.uri())
+    let builder = apps_enabled_builder(apps_server.uri())
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
             config
@@ -742,19 +745,25 @@ async fn hosted_verification_thread(
                     .features
                     .enable(Feature::CodeMode)
                     .expect("enable Code Mode");
-                // These model responses use `wait` to observe the yielded cell.
-                config
-                    .features
-                    .disable(Feature::AsyncProcessCompletion)
-                    .expect("enable manual cell result collection");
+                if !automatic_completion {
+                    // These model responses use `wait` to observe the yielded cell.
+                    config
+                        .features
+                        .disable(Feature::AsyncProcessCompletion)
+                        .expect("enable manual cell result collection");
+                }
                 config
                     .features
                     .set_enabled(Feature::InstantInterrupt, instant_interrupt)
                     .expect("set the interruption policy for the selected scenario");
             }
-        })
-        .build_with_auto_env(responses_server)
-        .await?;
+        });
+    let mut builder = if automatic_completion {
+        builder.with_code_mode_host_program(core_test_support::code_mode_host_bin())
+    } else {
+        builder
+    };
+    let fixture = builder.build_with_auto_env(responses_server).await?;
     let thread = fixture
         .thread_manager
         .start_thread(StartThreadOptions {
@@ -1100,6 +1109,149 @@ async fn code_mode_steer_during_preserved_verification(
         assert!(requests.requests()[follow_up_index + 3].body_contains_text(question));
         assert_eq!(recorded_apps_tool_calls(&apps).await.len(), 2);
     }
+    thread.shutdown_and_wait().await?;
+    fixture.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_steer_during_automatically_collected_verification() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let model = responses::start_mock_server().await;
+    let apps = responses::start_mock_server().await;
+    let proof = json!({"credentialId": "AQID", "signature": "BAUG"});
+    let (fixture, thread) = hosted_verification_thread(
+        &model,
+        &apps,
+        VerificationCall::AutomaticExec,
+        json!({"action": "accept", "content": proof}),
+        "verified",
+    )
+    .await?;
+    wait_for_mcp_server(&thread, CODEX_APPS_MCP_SERVER_NAME).await?;
+
+    let request_index = AtomicUsize::new(0);
+    let requests = responses::mount_response_handler(&model, move |request| {
+        let (id, item) = match request_index.fetch_add(1, Ordering::Relaxed) {
+            0 => (
+                "start",
+                responses::ev_custom_tool_call("original", "exec", VERIFY_ACTION),
+            ),
+            1 => (
+                "follow-up",
+                responses::ev_assistant_message("answer", "Four."),
+            ),
+            _ if request.body_contains_text("<async_tool_completion>") => (
+                "finish",
+                responses::ev_assistant_message("done", "Verified."),
+            ),
+            // The prompt can resolve before the cell result is ready for collection.
+            _ => (
+                "resumed",
+                responses::ev_assistant_message("pending", "Waiting for the result."),
+            ),
+        };
+        responses::sse_response(responses::sse(vec![
+            responses::ev_response_created(id),
+            item,
+            responses::ev_completed(id),
+        ]))
+    })
+    .await;
+    let input = |text: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: text.into(),
+            text_elements: Vec::new(),
+        }])
+    };
+    thread
+        .start_or_steer_turn(input("Verify the action"))
+        .await?;
+    let turn_id = core_test_support::wait_for_event_match(&thread, |event| match event {
+        EventMsg::TurnStarted(turn) => Some(turn.turn_id.clone()),
+        _ => None,
+    })
+    .await;
+    let prompt = core_test_support::wait_for_event_match(&thread, |event| match event {
+        EventMsg::ElicitationRequest(prompt) => Some(prompt.clone()),
+        EventMsg::TurnComplete(_) => panic!("verification never opened"),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(
+        prompt.request,
+        ElicitationRequest::UserVerification { .. }
+    ));
+    let question = "While that is open, what is two plus two?";
+    assert!(matches!(
+        thread.steer_turn(input(question), turn_id).await?,
+        codex_core::SteerSubmission::Steered { .. }
+    ));
+    wait_for_event(&thread, |event| match event {
+        EventMsg::AgentMessage(message) => message.message == "Four.",
+        EventMsg::ElicitationAbandoned(_)
+        | EventMsg::ElicitationRequest(_)
+        | EventMsg::TurnComplete(_) => panic!("follow-up must leave the verification pending"),
+        _ => false,
+    })
+    .await;
+    let follow_up = &requests.requests()[1];
+    assert!(follow_up.body_contains_text(question));
+    assert!(
+        follow_up.custom_tool_call_output("original")["output"]
+            .to_string()
+            .contains("final result will be delivered automatically")
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(500),
+            wait_for_event(&thread, |event| matches!(
+                event,
+                EventMsg::TurnComplete(_) | EventMsg::ElicitationAbandoned(_)
+            ))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(requests.requests().len(), 2);
+    assert_eq!(recorded_apps_tool_calls(&apps).await.len(), 1);
+
+    thread
+        .submit(Op::ResolveElicitation {
+            server_name: prompt.server_name,
+            request_id: prompt.id,
+            decision: ElicitationAction::Accept,
+            content: Some(proof),
+            meta: None,
+        })
+        .await?;
+    wait_for_event(
+        &thread,
+        |event| matches!(event, EventMsg::AgentMessage(message) if message.message == "Verified."),
+    )
+    .await;
+    wait_for_event(&thread, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let request_count = requests.requests().len();
+    assert!(
+        timeout(
+            Duration::from_millis(500),
+            requests.wait_for_request(request_count)
+        )
+        .await
+        .is_err()
+    );
+    let completions = requests
+        .requests()
+        .iter()
+        .flat_map(|request| request.message_input_texts("user"))
+        .filter(|text| text.starts_with("<async_tool_completion>"))
+        .collect::<Vec<_>>();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].contains("call=original kind=cell"));
+    assert!(completions[0].contains("status=completed"));
+    assert!(completions[0].contains("verified"));
+    assert_eq!(recorded_apps_tool_calls(&apps).await.len(), 2);
+
     thread.shutdown_and_wait().await?;
     fixture.codex.shutdown_and_wait().await?;
     Ok(())
