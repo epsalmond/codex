@@ -742,6 +742,11 @@ async fn hosted_verification_thread(
                     .features
                     .enable(Feature::CodeMode)
                     .expect("enable Code Mode");
+                // These model responses use `wait` to observe the yielded cell.
+                config
+                    .features
+                    .disable(Feature::AsyncProcessCompletion)
+                    .expect("enable manual cell result collection");
                 config
                     .features
                     .set_enabled(Feature::InstantInterrupt, instant_interrupt)
