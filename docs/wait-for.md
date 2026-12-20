@@ -1,19 +1,52 @@
 # Waiting without model polling
 
-A CI check can run for an hour without asking the model for a status update.
-Start one command that watches the job until it finishes. The command can
-query the CI service as often as needed. In sessions with automatic delivery,
-Codex Shake sends the result when the command exits, even if the agent has
-ended its turn.
+In a five-day sample, the result reached the conversation a median of
+**121 ms** after recorded command completion across **101 completions**
+whose agents had been between turns for at least five minutes beforehand.
 
-In [one five-day sample](#how-much-polling-could-this-avoid), checking every
-five minutes during idle waits would have added **715 model requests**.
-Four long waits account for more than half of that estimate.
+Start one command that watches a build, CI check or other job through to
+completion. The watcher can query the service on its own schedule. With
+automatic delivery, Codex Shake passes the result to the agent even after
+the agent ends its turn.
+
+## What we observed
+
+We analyzed two local profiles on one host from **December 14 through 18,
+2026 PST**, including subagents. The records showed 178 command completions
+after at least five minutes of runtime. We matched 171 to automatic process
+results. Of the seven unmatched records, six had nonzero exit codes.
+
+Each of those 101 matched completions started a new turn without
+intervening user input. The conversation recorded the result and a later
+model response usage record in that turn.
+
+| Event after recorded command completion        | Median | 95th percentile |
+| ---------------------------------------------- | -----: | --------------: |
+| Next turn started                              |  18 ms |           99 ms |
+| Result recorded in the conversation            | 121 ms |          1.65 s |
+| First subsequent model response usage recorded | 6.70 s |         13.69 s |
+
+The clock starts when command completion is recorded after cleanup.
+First-token latency and overall task duration require separate measurements.
+
+Across the sample, we matched 2,009 automatic process results in 417 owning
+threads. We excluded 690 Code Mode cell results because a cell can wrap a
+process already counted. Of the process results, 362 reported a combined
+15,617,496 bytes omitted by producer buffers and tail trimming. The
+[serialized completion message](../README.md#automatic-process-and-cell-completion)
+is capped at 3,072 bytes including metadata. Omitted bytes may be available
+elsewhere, such as the initial tool output or a log.
+
+In 33 cases across 21 agent threads, a command yielded and the same agent
+used a separate Code Mode cell to finish a file or repository read in that
+turn, at least ten seconds before the earlier command's recorded completion.
+The count covers successful reads and excludes waits, polls and
+still-running results.
 
 ## Try it with GitHub Actions
 
 With an authenticated [GitHub CLI](https://cli.github.com/), ask the agent
-to run **one** of these commands in the target repository. Replace the example
+to run one of these commands in the target repository. Replace the example
 number with the PR number or workflow run ID.
 
 ```sh
@@ -23,49 +56,81 @@ gh run watch 456789 --exit-status --compact
 
 [`gh pr checks --watch`](https://cli.github.com/manual/gh_pr_checks) follows
 the PR's checks. [`gh run watch --exit-status`](https://cli.github.com/manual/gh_run_watch)
-returns a failure exit code if the selected workflow fails. A successful check
-doesn't grant permission to merge.
+returns a failure exit code if the selected workflow fails. Apply the
+project's separate merge approval rules after checks pass.
 
 Use a non-interactive command and have the tool return control to the agent
-shortly after launch. Keep the watcher in the foreground of that command
-so its exit reflects the job's outcome. Let the
-agent work on other tasks or end its turn. Inspect the exit status and any
-failure log when the result arrives. A timeout or lost connection leaves the
-job's outcome unknown.
+shortly after launch. Keep the watcher in the foreground of that tool call
+so its exit reflects the job's outcome. Continue independent work or end
+the turn. Inspect the exit status and relevant failure log when the result
+arrives. A timeout or lost connection can leave the remote outcome unknown.
 
 [Automatic delivery](../README.md#automatic-process-and-cell-completion)
 depends on the session and tool. Interactive TTYs need manual collection.
 If automatic delivery is unavailable, use a supported blocking collector.
-An initial session ID alone is no evidence of success.
+A yielded tool call can return an initial session ID. Wait for a terminal
+result before proceeding.
+
+### Run independent jobs together
+
+Start each job in its own `exec_command` call with `tty: false`, a short
+initial yield and a `title`. For example, these independent jobs can run
+concurrently while the agent works on something else.
+
+| `title`                         | `cmd`                                         |
+| ------------------------------- | --------------------------------------------- |
+| Run local tests                 | `npm test`                                    |
+| Watch GitHub Actions run 456789 | `gh run watch 456789 --exit-status --compact` |
+
+Verify both terminal statuses before relying on the results. For verbose
+builds, use a helper that writes a private log and returns its path with
+the exit status. Keep the log in a restricted directory and read the
+relevant error excerpt when needed.
+
+### Wait through completion in `codex exec`
+
+With work observation enabled, [`codex exec`](../codex-rs/exec/src/work_lifecycle.rs)
+waits for finite jobs and pending results even after a root turn ends. It
+can process later turns and exits after the last turn finishes and
+outstanding finite work is drained. A session-owned service can run without
+holding the drain open.
+
+[Automatic completions](../README.md#automatic-process-and-cell-completion)
+belong to their originating assignment. An explicit user turn can recover
+retained root results. A late result cannot reopen a closed subagent.
+
+A failing command reports its exit status to the agent. A [failed or
+interrupted root turn](../codex-rs/exec/src/lib.rs) ends the exec drain
+with exit status 1, even if an earlier turn produced a final message. In an
+interactive root session, Esc pauses automatic delivery until the next
+user message.
 
 ### Keep instructions in one place
 
-The harness already describes how it delivers results. If your project or
-shared `AGENTS.md` covers waiter selection, keep that guidance there. Otherwise
-you can add this short instruction once, with command examples in a skill or
-project runbook that the agent can read when needed.
+If project or shared `AGENTS.md` guidance already covers waiter selection,
+keep it there. Otherwise, add this instruction once and put command
+examples in a skill or project runbook.
 
-> For builds, checks, reviews and deployments, prefer the project's waiter
-> or a CLI watch command. Start it once and let it handle retries and status
-> checks. When automatic delivery is available, continue independent work or
-> end the turn. Verify the final result before proceeding.
+> For builds, checks, reviews and deployments, start the project's waiter
+> or a CLI watch command once. Let it handle retries and status checks. When
+> automatic delivery is available, continue independent work or end the turn.
+> Verify the final result before proceeding.
 
 ## What belongs in a general `wait-for` helper?
 
-The following inventory describes **external helpers in the sampled setup**.
-The proposed modes illustrate how to consolidate them. Codex Shake does
-not ship these commands.
+These proposed modes group external helpers from the sampled setup.
+Codex Shake does not ship these commands.
 
-| Proposed mode | Existing helpers | What one invocation should do |
-| --- | --- | --- |
-| `run -- COMMAND` | `wait-for-build` | Run once, save a private log and return the exit code and log path. |
-| `checks` or `run-status` | `wait-for-status gh-checks`, `wait-for-status gh-run`, `ci-logs` | Watch a PR or run, handle pending checks and return a short failure excerpt with the full log location. |
-| `review` or `pr` | `wait-for-codex-review`, `pr-monitor` | Track the expected commit and return when a review, failed check or changed head needs attention. |
-| `merged` or `deployed` | `wait-for-status gh-merge`, deployment watchers | Confirm the merge or deployment for the intended revision and distinguish a queued request from completion. |
+| Proposed mode            | Existing helpers                                                 | What one invocation should do                                                                               |
+| ------------------------ | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `run -- COMMAND`         | `wait-for-build`                                                 | Run once, save a private log and return the exit code and log path.                                         |
+| `checks` or `run-status` | `wait-for-status gh-checks`, `wait-for-status gh-run`, `ci-logs` | Watch a PR or run, handle pending checks and return a short failure excerpt with the full log location.     |
+| `review` or `pr`         | `wait-for-codex-review`, `pr-monitor`                            | Track the expected commit and return when a review, failed check or changed head needs attention.           |
+| `merged` or `deployed`   | `wait-for-status gh-merge`, deployment watchers                  | Confirm the merge or deployment for the intended revision and distinguish a queued request from completion. |
 
 Each mode needs a target, a stopping condition and an explicit result. A
-watcher may retry reads with backoff. It must never repeat the original build,
-merge or deployment to check its status.
+watcher may retry reads with backoff. Keep the original build, merge or
+deployment outside that retry loop.
 
 Keep durable supervision (`agent-job`), build routing (`codex-build`) and
 authorized writes (`merge-pr`, `merge-pr-when-green`) separate. A repository's
@@ -74,45 +139,42 @@ approval rules. A general watcher only observes.
 
 ## How much polling could this avoid?
 
-We analyzed two local profiles on one host from **December 14 through 18,
-2026 PST**, including subagents. We found **2,009 automatic process results**
-across **417 owning threads**. Of those processes, 171 ran for at least five
-minutes. We excluded 690 Code Mode cell results because a cell can wrap a
-process already counted.
-
-**A delivery count misses some helper use.** Across all completed shell
-commands in the same period, we identified 32 explicit merge attempts by
-checking the invoked command and its PR argument. Of those, 28 used
-`scripts/merge-pr`, two used `merge-pr-when-green` and two used `gh pr merge`.
-Only 18 of the 28 `scripts/merge-pr` attempts had a matching automatic
-process result. The other ten contribute no time to this estimate. Retries
-can target the same PR, and a command can fail.
-
-The table models one extra status-only model request per interval while the
-agent is idle and work is running. The estimates include cached input.
+The simulation uses matched process results from the same five-day
+sample. Each row models an alternative schedule with one extra status-only
+model request per interval while the agent is idle and work is running.
+Estimated input tokens include cached input.
 
 | Check interval | Hypothetical requests | Estimated input tokens |
-| --- | ---: | ---: |
-| 1 minute | 4,028 | 465.33 million |
-| 5 minutes | 715 | 83.95 million |
-| 10 minutes | 320 | 38.02 million |
+| -------------- | --------------------: | ---------------------: |
+| 1 minute       |                 4,028 |         465.33 million |
+| 5 minutes      |                   715 |          83.95 million |
+| 10 minutes     |                   320 |          38.02 million |
+| 60 minutes     |                    36 |           4.43 million |
 
 At five minutes, **113 idle periods across 65 threads** contributed checks.
 The size of the last model request in each thread makes a large difference.
 
 | Prior input tokens | Hypothetical requests | Estimated input tokens |
-| --- | ---: | ---: |
-| Under 100,000 | 344 | 27.51 million |
-| 100,000 to 199,999 | 287 | 38.81 million |
-| 200,000 or more | 84 | 17.63 million |
+| ------------------ | --------------------: | ---------------------: |
+| Under 100,000      |                   344 |          27.51 million |
+| 100,000 to 199,999 |                   287 |          38.81 million |
+| 200,000 or more    |                    84 |          17.63 million |
 
-- **Long waits dominate.** Excluding the four idle periods longer than three
-  hours leaves 345 requests and 37.17 million input tokens. Only one of the
-  84 checks at 200,000 or more remains.
-- **PR and CI waits alone.** Restricting the same simulation to commands
-  matching `gh-checks`, `gh-run`, `pr-monitor` or `merge-pr-when-green` yields
-  111 requests and 10.61 million input tokens. This separate calculation
-  restarts the clock after filtering. Don't add it to the overall estimate.
+- **Long waits dominate.** The four idle periods longer than three hours,
+  including overnight waits, account for 370 of the 715 checks and 46.78
+  million input tokens. Excluding them leaves 345 requests and 37.17 million
+  input tokens. Only one of the 84 checks at 200,000 or more remains.
+- **Selected PR and CI waits.** Restricting the simulation to commands
+  matching `gh-checks`, `gh-run`, `pr-monitor` or `merge-pr-when-green`,
+  including wrapper invocations, yields 111 requests and 10.61 million
+  input tokens. This scenario restarts the clock after filtering.
+
+A delivery count covers only some helper use. Across all recorded command
+completions in the period, 32 invocations were explicit merge attempts with a
+PR argument. Of those, 28 used `scripts/merge-pr`, two used
+`merge-pr-when-green` and two used `gh pr merge`. Only 18 of the 28
+`scripts/merge-pr` attempts matched automatic process results. The other ten
+contribute no time to the simulation. Attempts include retries and failures.
 
 ### How to calculate the estimate
 
@@ -132,13 +194,13 @@ For example, an idle wait of exactly 60 minutes at a five-minute cadence
 gives 11 intermediate checks, at minutes 5 through 55. With 200,000 input
 tokens per check that would be 2.2 million input tokens.
 
-**What the estimate means.** The simulation covers delivered process
-results only. Some jobs failed or were interrupted. The comparison assumes
-a model would otherwise check on schedule. A blocking collector could also
-avoid those requests.
+The estimate assumes the model would otherwise submit periodic requests.
+A long blocking collector can also avoid those requests. Automatic
+delivery lets the agent yield while the watcher runs. The matched results
+include jobs that failed or were interrupted.
 
 At the simulated five-minute checks, the most recent real request was a
-median of 65 minutes old. About 99% of the input tokens used in the estimate
-had been cached **when those requests ran**. These totals cannot predict
-future cache hits, quota usage, cost or time saved. The underlying session
+median of 65 minutes old. Of the estimated input tokens, 99.37% had been
+cached **when the prior requests ran**. Future cache hits, quota usage, cost
+and time savings require separate measurements. The underlying session
 logs remain private.
