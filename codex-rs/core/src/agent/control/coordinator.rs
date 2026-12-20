@@ -3,6 +3,8 @@
 use crate::config::Config;
 use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::InterAgentCommunication;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -121,9 +123,8 @@ pub(crate) struct TurnEndClassification {
     pub(crate) phase: AssignmentPhase,
     pub(crate) newly_classified: bool,
     pub(crate) cancelled_descendants: Vec<(ThreadId, Option<tokio::sync::watch::Receiver<()>>)>,
-    /// Child reports to a transiently failed turn that its prompt never recorded, each with the
-    /// sending child's thread. They are released from the ended assignment and must be
-    /// redelivered as ordinary mail for the agent's next turn.
+    /// Unrecorded child reports from a failed turn that detached its descendants, each with the
+    /// sending child's thread. They must be redelivered as ordinary mail for the next turn.
     pub(crate) undelivered_reports: Vec<(ThreadId, InterAgentCommunication)>,
 }
 
@@ -132,30 +133,29 @@ pub(crate) enum TurnEndDisposition {
     Succeeded,
     /// The turn failed; its assignment errors and its descendants are cancelled and stopped.
     Errored,
-    /// The turn failed on a temporary model or transport condition. Its assignment errors like
-    /// `Errored`, but descendants are detached and keep running, as for an interrupted turn, so
-    /// work the turn delegated survives a model that is briefly unavailable.
-    ErroredTransiently,
+    /// The assignment ends as errored and pauses wakeups. Descendants detach and keep running,
+    /// and unrecorded child reports are returned for the next turn.
+    ErroredPreservingDescendants,
     Interrupted,
     Cancelled,
 }
 
 impl TurnEndDisposition {
     /// The disposition of a turn that ended with `error`.
-    pub(crate) fn for_turn_error(error: &codex_protocol::protocol::ErrorEvent) -> Self {
-        if error
-            .codex_error_info
-            .as_ref()
-            .is_some_and(codex_protocol::protocol::CodexErrorInfo::is_transient)
-        {
-            Self::ErroredTransiently
-        } else {
-            Self::Errored
+    pub(crate) fn for_turn_error(error: &ErrorEvent) -> Self {
+        match error.codex_error_info.as_ref() {
+            // The parent's context or provider quota can be exhausted while children still
+            // have room to finish. Leave retry decisions to the caller.
+            Some(CodexErrorInfo::ContextWindowExceeded | CodexErrorInfo::UsageLimitExceeded) => {
+                Self::ErroredPreservingDescendants
+            }
+            Some(info) if info.is_transient() => Self::ErroredPreservingDescendants,
+            _ => Self::Errored,
         }
     }
 
     pub(crate) fn is_error(self) -> bool {
-        matches!(self, Self::Errored | Self::ErroredTransiently)
+        matches!(self, Self::Errored | Self::ErroredPreservingDescendants)
     }
 }
 
