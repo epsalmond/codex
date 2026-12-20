@@ -81,6 +81,10 @@ else
   render_commits 'Source history' "$commit"
 fi
 printf '\n[Feature guide](https://github.com/%s/blob/%s/RELEASE_NOTES.md).\n' "$fork_repo" "$commit"
+if [[ $("${git_cmd[@]}" cat-file -t "$commit:docs/wait-for.md" 2>/dev/null) == blob ]]; then
+  printf '[How waiting works and estimated polling savings](https://github.com/%s/blob/%s/docs/wait-for.md).\n' \
+    "$fork_repo" "$commit"
+fi
 
 # Legacy callers predate Linux ARM64 release assets. Only advertise them when
 # the publisher has verified both target-specific glibc metadata files.

@@ -20,6 +20,9 @@ git -C "$fixture" add .
 git -C "$fixture" commit -q -m 'Previous fork change must not repeat'
 previous_tag=local-features-v0.156.1-main-r20260901000000.abcdef123456
 git -C "$fixture" tag "$previous_tag"
+mkdir "$fixture/docs"
+printf '# Wait-for guide\n' > "$fixture/docs/wait-for.md"
+git -C "$fixture" add docs/wait-for.md
 printf 'new fix\n' >> "$fixture/fork"
 git -C "$fixture" commit -qam 'Fix [session] status `display` $(touch never-run)'
 git -C "$fixture" checkout -q upstream
@@ -31,11 +34,13 @@ git -C "$fixture" checkout -q -
 git -C "$fixture" merge -q --no-ff upstream -m 'Merge upstream'
 commit=$(git -C "$fixture" rev-parse HEAD)
 release_tag=local-features-v0.156.1-main-r20260902000000.abcdef123456
+wait_for_link="[How waiting works and estimated polling savings](https://github.com/epsalmond/codex/blob/$commit/docs/wait-for.md)"
 
 render() {
   local lineage=${1:-rust-v0.156.1}
   local upstream=${2:-$upstream_commit}
-  bash "$notes_script" "$fixture" epsalmond/codex main "$commit" \
+  local source=${4:-$commit}
+  bash "$notes_script" "$fixture" epsalmond/codex main "$source" \
     0.156.1 "$lineage" "$upstream" 2.35.0 branch-merge "$release_tag" \
     codex-shake_0.156.1_amd64.deb "${3-$previous_tag}"
 }
@@ -47,6 +52,10 @@ grep -Fq '`` Fix [session] status `display` $(touch never-run) ``' <<< "$body"
 grep -Fq '``` Improve upstream tool results (#123) @user with ``ticks`` ```' <<< "$body"
 grep -Fq "https://github.com/epsalmond/codex/compare/$previous_tag...$release_tag" <<< "$body"
 grep -Fq "https://github.com/epsalmond/codex/blob/$commit/RELEASE_NOTES.md" <<< "$body"
+if ! grep -Fq "$wait_for_link" <<< "$body"; then
+  echo 'release source with the wait-for guide must link to it by commit' >&2
+  exit 1
+fi
 grep -Fq '**Build:** Based on upstream `rust-v0.156.1`' <<< "$body"
 if grep -Eq 'Huge static feature catalog|Previous fork change' <<< "$body"; then
   echo 'release notes must describe only this source range, without the static catalog' >&2
@@ -60,11 +69,20 @@ omitted_body=$(bash "$notes_script" "$fixture" epsalmond/codex main "$commit" \
   codex-shake_0.156.1_amd64.deb)
 [[ "$omitted_body" == "$body" ]]
 
+# An older release source cannot link to the guide from a newer checkout.
+older_body=$(render rust-v0.156.1 "$upstream_commit" '' "$previous_tag")
+if grep -Fq '/docs/wait-for.md' <<< "$older_body"; then
+  echo 'release source without the wait-for guide must omit its link' >&2
+  exit 1
+fi
+
 # Reading committed history is stable when the checkout is dirty or the target
 # tag has already been created (as on a rerun).
 printf 'Uncommitted notes\n' > "$fixture/RELEASE_NOTES.md"
+rm "$fixture/docs/wait-for.md"
 git -C "$fixture" tag "$release_tag"
 [[ "$(render)" == "$body" ]]
+git -C "$fixture" restore docs/wait-for.md
 
 # Failed publication can leave a tag at the target source. Only published,
 # non-draft releases are candidates, even during tag-triggered recovery.
@@ -84,6 +102,7 @@ fi
 for no_baseline in '' none "$(baseline '[[]]')"; do
   empty_body=$(render rust-v0.156.1 "$upstream_commit" "$no_baseline")
   grep -Fq 'Previous release baseline unavailable' <<< "$empty_body"
+  grep -Fq "$wait_for_link" <<< "$empty_body"
   if grep -Fq '/compare/' <<< "$empty_body"; then
     echo 'explicit missing published baseline must not fall back to source tags' >&2
     exit 1
@@ -94,6 +113,7 @@ target_release="{\"tag_name\":\"$release_tag\",\"draft\":false,\"published_at\":
 [[ "$(baseline "[[$published],[$published_rebuild,$target_release]]")" == "$failed_tag" ]]
 published_body=$(render rust-v0.156.1 "$upstream_commit" "$(baseline "[[$published_rebuild]]")")
 grep -Fq 'Rebuild of the same source; no source changes.' <<< "$published_body"
+grep -Fq "$wait_for_link" <<< "$published_body"
 
 none_body=$(render none none)
 grep -Fq '### Source changes' <<< "$none_body"
