@@ -302,8 +302,8 @@ for its measurements.
 
 ### Automatic process and cell completion
 
-The [wait-for guide](docs/wait-for.md) explains how to wait for builds,
-checks, and other external work, with session estimates of polling savings.
+The [wait-for guide](docs/wait-for.md) explains how to wait for builds and
+CI checks and estimates how many model requests that could avoid in five days.
 
 Commands and Code Mode scripts are finite tasks by default. `codex exec` keeps
 draining while they run and while an automatic result awaits acceptance by the

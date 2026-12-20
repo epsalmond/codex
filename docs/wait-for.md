@@ -2,8 +2,9 @@
 
 A CI check can run for an hour without asking the model for a status update.
 Start one command that watches the job until it finishes. The command can
-query the CI service as often as needed. When it exits, Codex Shake delivers
-the result to the agent, even if the agent has ended its turn.
+query the CI service as often as needed. In sessions with automatic delivery,
+Codex Shake sends the result when the command exits, even if the agent has
+ended its turn.
 
 In [one five-day sample](#how-much-polling-could-this-avoid), checking every
 five minutes during idle waits would have added **715 model requests**.
@@ -25,8 +26,9 @@ the PR's checks. [`gh run watch --exit-status`](https://cli.github.com/manual/gh
 returns a failure exit code if the selected workflow fails. A successful check
 doesn't grant permission to merge.
 
-Use a non-interactive command with a short initial yield. Keep the watcher in
-the foreground of that command so its exit reflects the job's outcome. Let the
+Use a non-interactive command and have the tool return control to the agent
+shortly after launch. Keep the watcher in the foreground of that command
+so its exit reflects the job's outcome. Let the
 agent work on other tasks or end its turn. Inspect the exit status and any
 failure log when the result arrives. A timeout or lost connection leaves the
 job's outcome unknown.
@@ -83,7 +85,8 @@ commands in the same period, we identified 32 explicit merge attempts by
 checking the invoked command and its PR argument. Of those, 28 used
 `scripts/merge-pr`, two used `merge-pr-when-green` and two used `gh pr merge`.
 Only 18 of the 28 `scripts/merge-pr` attempts had a matching automatic
-process result. Retries can target the same PR, and a command can fail.
+process result. The other ten contribute no time to this estimate. Retries
+can target the same PR, and a command can fail.
 
 The table models one extra status-only model request per interval while the
 agent is idle and work is running. The estimates include cached input.
@@ -97,7 +100,7 @@ agent is idle and work is running. The estimates include cached input.
 At five minutes, **113 idle periods across 65 threads** contributed checks.
 The size of the last model request in each thread makes a large difference.
 
-| Prior input size | Hypothetical requests | Estimated input tokens |
+| Prior input tokens | Hypothetical requests | Estimated input tokens |
 | --- | ---: | ---: |
 | Under 100,000 | 344 | 27.51 million |
 | 100,000 to 199,999 | 287 | 38.81 million |
@@ -132,7 +135,10 @@ tokens per check that would be 2.2 million input tokens.
 **What the estimate means.** The simulation covers delivered process
 results only. Some jobs failed or were interrupted. The comparison assumes
 a model would otherwise check on schedule. A blocking collector could also
-avoid those requests. At the five-minute cadence, the prior inputs used as
-proxies were about 99% cached and their median age was 65 minutes. Future
-cache hits, quota usage, cost and time saved cannot be inferred from these
-totals. The underlying session logs remain private.
+avoid those requests.
+
+At the simulated five-minute checks, the most recent real request was a
+median of 65 minutes old. About 99% of the input tokens used in the estimate
+had been cached **when those requests ran**. These totals cannot predict
+future cache hits, quota usage, cost or time saved. The underlying session
+logs remain private.
