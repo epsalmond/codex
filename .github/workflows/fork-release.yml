@@ -875,54 +875,17 @@ jobs:
 
       - name: Update Homebrew tap
         shell: bash
+        timeout-minutes: 8
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          SOURCE_VERSION: ${{ needs.prepare.outputs.source_version }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          RECOVER_BUILD_242_3: ${{ inputs.recover_build_242_3 }}
+          # Keep the pinned historical recovery's tap check after publishing.
+          EXPECTED_TAP_HEAD: ${{ inputs.recover_build_242_3 && '07a2d4a3f13670ebf2d40507dfd7b2f1b3815d1e' || '' }}
         run: |
           set -euo pipefail
           if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
             echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update"
             exit 0
           fi
-
-          darwin_sha=$(awk '$2 == "codex-aarch64-apple-darwin.tar.gz" { print $1 }' dist/SHA256SUMS)
-          linux_sha=$(awk '$2 == "codex-x86_64-unknown-linux-gnu.tar.gz" { print $1 }' dist/SHA256SUMS)
-          linux_arm_sha=$(awk '$2 == "codex-aarch64-unknown-linux-gnu.tar.gz" { print $1 }' dist/SHA256SUMS)
-          test -n "$darwin_sha"
-          test -n "$linux_sha"
-          test -n "$linux_arm_sha"
-
-          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/render-brew-formula.sh" \
-            "$RELEASE_TAG" "$SOURCE_VERSION" "$darwin_sha" "$linux_sha" "$linux_arm_sha" \
-            > rendered-codex-shake.rb
-
-          tap_dir=$(mktemp -d)
-          # The token is passed via the URL's userinfo only inside this git
-          # command's argv, never echoed or logged; do not print the clone URL.
-          git -c credential.helper= clone --quiet \
-            "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/epsalmond/homebrew-codex-shake" \
-            "$tap_dir" >/dev/null 2>&1
-
-          if [[ "${RECOVER_BUILD_242_3:-false}" == true ]]; then
-            # The earlier check cannot cover the time spent publishing.
-            test "$(git -C "$tap_dir" rev-parse HEAD)" = 07a2d4a3f13670ebf2d40507dfd7b2f1b3815d1e
-          fi
-
-          mkdir -p "$tap_dir/Formula"
-          if [[ -f "$tap_dir/Formula/codex-shake.rb" ]] && \
-            cmp -s rendered-codex-shake.rb "$tap_dir/Formula/codex-shake.rb"; then
-            echo "::notice::Homebrew formula is unchanged; skipping tap commit"
-            exit 0
-          fi
-          cp rendered-codex-shake.rb "$tap_dir/Formula/codex-shake.rb"
-
-          git -C "$tap_dir" -c user.name="codex-fork-release" \
-            -c user.email="epsalmond@gmail.com" \
-            add Formula/codex-shake.rb
-          git -C "$tap_dir" -c user.name="codex-fork-release" \
-            -c user.email="epsalmond@gmail.com" \
-            commit --quiet -m "codex-shake $RELEASE_TAG"
-          git -C "$tap_dir" push --quiet origin HEAD >/dev/null 2>&1
-          rm -rf "$tap_dir"
+          bash fork-release-tools/.github/scripts/update-homebrew-tap.sh "$RELEASE_TAG"

@@ -302,3 +302,21 @@ publishing. What the checks cannot prove is that the Mac's compiler produced
 the binary from that commit: the receipt is written by the maintainer's Mac,
 not by GitHub-hosted infrastructure, so anyone who can create a draft release
 and dispatch the workflow (repository write access) vouches for that build.
+
+## Recover a Homebrew tap update
+
+If the GitHub release published but its tap update failed, dispatch
+`fork-homebrew-tap.yml` on `main` with the exact published release tag:
+
+```bash
+gh workflow run fork-homebrew-tap.yml --repo epsalmond/codex --ref main \
+  -f release_tag='<published local-features tag>'
+```
+
+This workflow only reads the existing release and writes to the Homebrew tap
+using the repository's `HOMEBREW_TAP_TOKEN`. It checks the published
+`SHA256SUMS` and the three formula archive digests, then renders
+`Formula/codex-shake.rb`. A formula that is already current is a no-op, and a
+newer formula version blocks the update. If the tap's `main` head changes
+during a run, check its current formula and dispatch again if it still needs
+the update.
