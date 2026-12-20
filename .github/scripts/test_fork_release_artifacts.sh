@@ -21,15 +21,18 @@ mkdir -p "$work/.github/scripts" "$work/fork-release-tools/.github/scripts" \
   "$work/stubs" "$work/dist" "$work/payload" "$work/codex-rs/tui/src"
 cp "$script_dir/build-fork-deb.sh" "$script_dir/fork-release-baseline.py" "$work/.github/scripts/"
 cp "$script_dir/fork-release-notes.sh" "$script_dir/render-brew-formula.sh" \
+  "$script_dir/update-homebrew-tap.sh" \
   "$work/fork-release-tools/.github/scripts/"
-# Fail if a dispatch against old source accidentally uses its stale renderers.
-printf '#!/bin/bash\nexit 99\n' > "$work/.github/scripts/fork-release-notes.sh"
-cp "$work/.github/scripts/fork-release-notes.sh" "$work/.github/scripts/render-brew-formula.sh"
+# Fail if a dispatch against old source accidentally uses its stale helpers.
+for helper in fork-release-notes.sh render-brew-formula.sh update-homebrew-tap.sh; do
+  printf '#!/bin/bash\nexit 99\n' > "$work/.github/scripts/$helper"
+done
 printf 'pub(crate) const SHAKE_FEATURE_VERSION: &str = "0.4.0";\n' > "$work/codex-rs/tui/src/fork_update.rs"
 printf '#!/bin/sh\necho fixture\n' > "$work/payload/codex"
 cp "$work/payload/codex" "$work/payload/codex-code-mode-host"
 
 cd "$work"
+export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 git init -q
 git -c user.name=Test -c user.email=test@example.com add .
 git -c user.name=Test -c user.email=test@example.com commit -qm source
@@ -50,6 +53,18 @@ elif [[ "$1" == api && "$2" == repos/*/git/ref/tags/* ]]; then
   printf 'commit\t%s\n' "$RELEASE_SHA"
 elif [[ "$1 $2" == 'release create' ]]; then
   printf '%s\n' "$@" > "$GITHUB_WORKSPACE/published-args"
+elif [[ "$*" == "api repos/$FORK_REPO/releases/tags/$RELEASE_TAG" ]]; then
+  test -s "$GITHUB_WORKSPACE/published-args"
+  (
+    cd "$GITHUB_WORKSPACE/dist"
+    cat SHA256SUMS
+    sha256sum SHA256SUMS
+  ) | jq -Rn --arg tag "$RELEASE_TAG" '
+    {tag_name: $tag, draft: false, published_at: "2026-11-11T00:00:00Z",
+      assets: [inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0]), state: "uploaded"}]}
+  '
+elif [[ "$*" == "release download $RELEASE_TAG --repo $FORK_REPO --pattern SHA256SUMS --output "* ]]; then
+  cp "$GITHUB_WORKSPACE/dist/SHA256SUMS" "${@: -1}"
 else
   echo "Unexpected gh invocation: $*" >&2
   exit 1
@@ -98,14 +113,18 @@ bash -c "$(step 'Create immutable release after identity verification')"
 diff -u <(printf 'dist/%s\n' "${expected[@]}" SHA256SUMS | sort) \
   <(sed -n '/^dist\//p' published-args | sort)
 
-# Exercise checksum selection and the actual formula caller before tap mutation.
-export HOMEBREW_TAP_TOKEN=offline
-bash -c "$(step 'Update Homebrew tap' | sed '/^tap_dir=/,$d')"
+# The real tap updater reads the mocked release and can only push to a local tap.
+git init --quiet --bare --initial-branch=main "$work/tap.git"
+git push --quiet "$work/tap.git" HEAD:main
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$work/tap.git.insteadOf" \
+  GIT_CONFIG_VALUE_0=https://github.com/epsalmond/homebrew-codex-shake.git \
+  HOMEBREW_TAP_TOKEN=offline EXPECTED_TAP_HEAD='' bash -c "$(step 'Update Homebrew tap')"
+git --git-dir="$work/tap.git" show HEAD:Formula/codex-shake.rb > rendered-codex-shake.rb
 arm_sha=$(sha256sum dist/codex-aarch64-unknown-linux-gnu.tar.gz | cut -d ' ' -f1)
 grep -Fq "sha256 \"$arm_sha\"" rendered-codex-shake.rb
 grep -Fq '/codex-aarch64-unknown-linux-gnu.tar.gz"' rendered-codex-shake.rb
 
-# Both updated renderers must come from a workflow-commit checkout in publish.
+# The publisher's updated helpers must come from the workflow-commit checkout.
 publish_job=$(sed -n '/^  publish:$/,$p' "$workflow")
 # shellcheck disable=SC2016 # GitHub expression is literal workflow text.
 grep -Fq 'ref: ${{ github.sha }}' <<< "$publish_job"
