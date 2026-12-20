@@ -1151,6 +1151,7 @@ async fn start_if_idle(
                             )
                             .await,
                             additional_context: additional_context.take(),
+                            mailbox_injections: Vec::new(),
                         }],
                     )
                     .await;

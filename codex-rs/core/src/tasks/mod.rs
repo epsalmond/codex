@@ -1203,8 +1203,15 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "return mailbox injections before releasing active-turn ownership"
+    )]
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
-        let active = self.take_active_turn(self.active_turn.lock().await, &reason);
+        let active = self.active_turn.lock().await;
+        self.requeue_mail_on_replacement(active.as_ref(), &reason)
+            .await;
+        let active = self.take_active_turn(active, &reason);
         self.abort_taken_tasks(active, reason).await;
     }
 
@@ -1287,6 +1294,10 @@ impl Session {
         true
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "return mailbox injections before releasing active-turn ownership"
+    )]
     async fn take_named_active_turn(
         &self,
         turn_id: &str,
@@ -1303,7 +1314,23 @@ impl Session {
         ) {
             self.mark_interrupted();
         }
+        self.requeue_mail_on_replacement(active.as_ref(), reason)
+            .await;
         active.take()
+    }
+
+    async fn requeue_mail_on_replacement(
+        &self,
+        turn: Option<&ActiveTurn>,
+        reason: &TurnAbortReason,
+    ) {
+        if *reason == TurnAbortReason::Replaced
+            && let Some(turn) = turn
+        {
+            self.input_queue
+                .requeue_unread_mail_with_injections(&turn.turn_state, /*pause*/ false)
+                .await;
+        }
     }
 
     pub(crate) async fn finish_turn_abort(
@@ -1949,6 +1976,7 @@ impl Session {
                 InputQueueEntry {
                     input: TurnInput::ResponseItem(item),
                     additional_context,
+                    ..
                 } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
                     if let Some(additional_context) = additional_context {
                         record_delivered_additional_context(

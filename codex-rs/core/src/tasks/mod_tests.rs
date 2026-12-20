@@ -426,6 +426,59 @@ async fn shutdown_rejects_inflight_wake_and_requeues_mail(hosted: bool) {
 }
 
 #[tokio::test]
+async fn replacing_hosted_task_returns_followup_and_correction_in_order() {
+    let (session, context, _rx) =
+        make_session_and_context_with_auth_and_config_and_session_source_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            SessionSource::Cli,
+            |config| config.multi_agent_v2.disable_native_tools = true,
+        )
+        .await;
+    let followup = shutdown_test_mail();
+    let TurnInput::InterAgentCommunication(mail) = &followup else {
+        unreachable!();
+    };
+    session
+        .input_queue
+        .enqueue_mailbox_communication(mail.clone(), Default::default())
+        .await;
+    let mut correction = mail.to_model_input_item();
+    correction.set_id(Some(ResponseItemId::with_suffix("amsg", "correction")));
+    assert_eq!(
+        session
+            .inject_client_response_items(vec![correction.clone()], &context)
+            .await
+            .expect("queue hosted correction"),
+        0
+    );
+    session.spawn_task(context, Vec::new(), PendingTask).await;
+
+    // The admitted original never reads its input. Its replacement should receive
+    // the mailbox entries together.
+    let replacement = session.new_default_turn().await;
+    session
+        .spawn_task(Arc::clone(&replacement), Vec::new(), PendingTask)
+        .await;
+    let state = session
+        .input_queue
+        .turn_state_for_sub_id(&session.active_turn, &replacement.sub_id)
+        .await
+        .expect("replacement task");
+    let received = session
+        .input_queue
+        .take_pending_input_for_turn_state(&state)
+        .await
+        .into_iter()
+        .map(|entry| entry.input)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        received,
+        [followup, TurnInput::ResponseItem(correction.into())]
+    );
+}
+
+#[tokio::test]
 async fn shutdown_cancels_task_installed_before_admission_closes() {
     let (session, turn, _rx) = make_session_and_context_with_rx().await;
     let ran = Arc::new(AtomicBool::new(false));

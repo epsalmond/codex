@@ -34,6 +34,7 @@ use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
@@ -561,11 +562,19 @@ impl TurnLifecycleContributor for FollowupStartGate {
     }
 }
 
-#[test_case(InferenceCompletion::Response; "next_turn")]
-#[test_case(InferenceCompletion::Interrupt; "interrupt_during_task_checkpoint")]
+#[derive(Clone, Copy)]
+enum HostedCompletion {
+    Response,
+    Interrupt,
+    FailBeforeAdmission,
+}
+
+#[test_case(HostedCompletion::Response; "next_turn")]
+#[test_case(HostedCompletion::Interrupt; "interrupt_during_task_checkpoint")]
+#[test_case(HostedCompletion::FailBeforeAdmission; "fail_before_admission")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_corrections_stay_in_order_between_turns(
-    completion: InferenceCompletion,
+    completion: HostedCompletion,
 ) -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
     let mut answer = responses::ev_assistant_message("answer", "Done.");
@@ -694,35 +703,61 @@ async fn hosted_corrections_stay_in_order_between_turns(
     );
     hold.release();
     // The registered follow-up owns both IDs while it waits for admission.
-    let (_, grant) = attempts.recv().await.expect("follow-up admission");
+    let (request, grant) = attempts.recv().await.expect("follow-up admission");
     worker
         .inject_response_items(vec![correction.clone(), late.clone()])
         .await?;
-    start_gate.armed.store(true, Ordering::SeqCst);
-    assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
-    // Retry after admission, before the regular task records either correction.
-    timeout(Duration::from_secs(10), start_gate.entered.notified()).await?;
-    worker.inject_response_items(vec![correction, late]).await?;
-    start_gate.release.notify_one();
-    let checkpoint = checkpoint_requests
-        .recv()
-        .await
-        .expect("follow-up checkpoint");
-    match completion {
-        InferenceCompletion::Response => checkpoint.complete.send(()).expect("release checkpoint"),
-        InferenceCompletion::Interrupt => {
+    let continue_work = || {
+        worker.start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue".into(),
+            text_elements: vec![],
+        }]))
+    };
+    if matches!(completion, HostedCompletion::FailBeforeAdmission) {
+        // The host fails the registered follow-up without granting it. The next turn
+        // must recover the late correction even though only the earlier one gets retried.
+        store.armed.store(false, Ordering::SeqCst);
+        worker
+            .submit(Op::FailTurn {
+                turn_id: request.turn_id.clone(),
+                error: ErrorEvent {
+                    message: "host failed the follow-up before admission".into(),
+                    codex_error_info: None,
+                    misalignment: None,
+                },
+            })
+            .await?;
+        wait_for_event(&worker, |event| {
+            matches!(event, EventMsg::TurnComplete(turn)
+                if turn.turn_id == request.turn_id && turn.error.is_some())
+        })
+        .await;
+        drop(grant);
+        worker.inject_response_items(vec![correction]).await?;
+        continue_work().await?;
+        let (_, grant) = attempts.recv().await.expect("resume admission");
+        assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+    } else {
+        start_gate.armed.store(true, Ordering::SeqCst);
+        assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+        // Retry after admission, before the regular task records either correction.
+        timeout(Duration::from_secs(10), start_gate.entered.notified()).await?;
+        worker.inject_response_items(vec![correction, late]).await?;
+        start_gate.release.notify_one();
+        let checkpoint = checkpoint_requests
+            .recv()
+            .await
+            .expect("follow-up checkpoint");
+        if matches!(completion, HostedCompletion::Interrupt) {
             // Hold the write past task cancellation, after the mailbox has drained.
             worker.submit(Op::Interrupt).await?;
             wait_for_event(&worker, |event| matches!(event, EventMsg::TurnAborted(_))).await;
             drop(checkpoint);
-            worker
-                .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                    text: "Continue".into(),
-                    text_elements: vec![],
-                }]))
-                .await?;
+            continue_work().await?;
             let (_, grant) = attempts.recv().await.expect("resume admission");
             assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+        } else {
+            checkpoint.complete.send(()).expect("release checkpoint");
         }
     }
     wait_for_successful_turn(&worker).await;

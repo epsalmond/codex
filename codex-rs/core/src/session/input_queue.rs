@@ -80,11 +80,36 @@ pub(super) struct PendingInputInFlight;
 pub(crate) struct InputQueueEntry {
     pub(crate) input: TurnInput,
     pub(crate) additional_context: Option<SubmittedAdditionalContext>,
+    // A registered mailbox delivery owns its injections until the task reads it.
+    pub(crate) mailbox_injections: Vec<ResponseItemEnvelope>,
 }
 
 impl InputQueueEntry {
     pub(crate) fn input_and_context(&self) -> (&TurnInput, Option<&SubmittedAdditionalContext>) {
         (&self.input, self.additional_context.as_ref())
+    }
+
+    fn flatten_mailbox_batch(batch: Vec<Self>) -> Vec<Self> {
+        if batch
+            .iter()
+            .all(|entry| entry.mailbox_injections.is_empty())
+        {
+            return batch;
+        }
+        batch
+            .into_iter()
+            .flat_map(Self::flatten_mailbox_injections)
+            .collect()
+    }
+
+    fn flatten_mailbox_injections(mut self) -> impl Iterator<Item = Self> {
+        let injections = std::mem::take(&mut self.mailbox_injections);
+        std::iter::once(self).chain(
+            injections
+                .into_iter()
+                .map(TurnInput::ResponseItem)
+                .map(Self::from),
+        )
     }
 }
 
@@ -93,6 +118,7 @@ impl From<TurnInput> for InputQueueEntry {
         Self {
             input,
             additional_context: None,
+            mailbox_injections: Vec::new(),
         }
     }
 }
@@ -588,17 +614,7 @@ impl InputQueue {
     pub(crate) async fn drain_mailbox_input_items_with_wakeup_generation(
         &self,
     ) -> (Vec<TurnInput>, TurnStartOptions, WakeupGeneration) {
-        let (pending_mails, generation) = {
-            let mut mails = self.mailbox_pending_mails.lock().await;
-            let generation = self.wakeup_generation();
-            let paused = self.wakeups_paused();
-            self.read_mailbox(&mut mails);
-            let (held, deliverable): (VecDeque<_>, VecDeque<_>) = mails
-                .drain(..)
-                .partition(|mail| paused && mail.communication.trigger_turn);
-            *mails = held;
-            (deliverable, generation)
-        };
+        let (pending_mails, generation) = self.drain_deliverable_mailbox().await;
         let start_options = Self::trigger_turn_options(pending_mails.iter()).unwrap_or_default();
         let items = pending_mails
             .into_iter()
@@ -608,6 +624,20 @@ impl InputQueue {
             })
             .collect();
         (items, start_options, generation)
+    }
+
+    async fn drain_deliverable_mailbox(
+        &self,
+    ) -> (VecDeque<PendingMailboxCommunication>, WakeupGeneration) {
+        let mut mails = self.mailbox_pending_mails.lock().await;
+        let generation = self.wakeup_generation();
+        let paused = self.wakeups_paused();
+        self.read_mailbox(&mut mails);
+        let (held, deliverable) = mails
+            .drain(..)
+            .partition(|mail| paused && mail.communication.trigger_turn);
+        *mails = held;
+        (deliverable, generation)
     }
 
     /// Attach startup mail while the turn state is locked, without a drain-to-attach await.
@@ -644,19 +674,69 @@ impl InputQueue {
     )]
     pub(crate) async fn attach_mailbox_at_task_registration(&self, turn: &mut ActiveTurn) {
         let mut state = turn.turn_state.lock().await;
-        let (items, _) = self.drain_mailbox_input_items().await;
-        state.pending_input.items.extend(
-            items
-                .into_iter()
-                .filter(|item| match item {
-                    TurnInput::ResponseItem(item) => item
-                        .item
+        let (mails, _) = self.drain_deliverable_mailbox().await;
+        state
+            .pending_input
+            .items
+            .extend(mails.into_iter().map(|mut mail| {
+                mail.injected_after.retain(|item| {
+                    item.item
                         .id()
-                        .is_none_or(|id| turn.injected_mail_ids.insert(id.clone())),
-                    _ => true,
-                })
-                .map(InputQueueEntry::from),
-        );
+                        .is_none_or(|id| turn.injected_mail_ids.insert(id.clone()))
+                });
+                InputQueueEntry {
+                    input: TurnInput::InterAgentCommunication(mail.communication),
+                    additional_context: None,
+                    mailbox_injections: mail.injected_after,
+                }
+            }));
+    }
+
+    /// Returns unread mailbox deliveries before the active turn loses its claimed IDs. Keeping
+    /// the transfer under the active-turn lock lets retries see either the old owner or the queue.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "move unread mail and its injections together before detaching the task"
+    )]
+    pub(crate) async fn requeue_unread_mail_with_injections(
+        &self,
+        turn_state: &Mutex<TurnState>,
+        pause: bool,
+    ) -> bool {
+        let mut state = turn_state.lock().await;
+        if !state
+            .pending_input
+            .items
+            .iter()
+            .any(|entry| !entry.mailbox_injections.is_empty())
+        {
+            return false;
+        }
+        let mut mailbox = self.mailbox_pending_mails.lock().await;
+        if pause {
+            self.pause_wakeups();
+        }
+        let start_options = state.mail_start_options.clone();
+        let mut retained = Vec::new();
+        for entry in std::mem::take(&mut state.pending_input.items) {
+            match entry {
+                InputQueueEntry {
+                    input: TurnInput::InterAgentCommunication(communication),
+                    additional_context: None,
+                    mailbox_injections,
+                } => {
+                    let mut mail =
+                        PendingMailboxCommunication::new(communication, start_options.clone());
+                    mail.injected_after = mailbox_injections;
+                    retained.push(mail);
+                }
+                entry => state.pending_input.items.push(entry),
+            }
+        }
+        for mail in retained.into_iter().rev() {
+            mailbox.push_front(mail);
+        }
+        true
     }
 
     pub(crate) async fn turn_state_for_sub_id(
@@ -792,13 +872,23 @@ impl InputQueue {
                     InputQueueEntry {
                         input: TurnInput::InterAgentCommunication(_),
                         additional_context: None,
+                        ..
                     }
                 )
             });
-        let mail: Vec<TurnInput> = mail.into_iter().map(|entry| entry.input).collect();
+        let mail: Vec<TurnInput> = mail
+            .into_iter()
+            .flat_map(InputQueueEntry::flatten_mailbox_injections)
+            .map(|entry| entry.input)
+            .collect();
         state.pending_input.items = rest
             .into_iter()
-            .chain(mail.iter().cloned().map(InputQueueEntry::from))
+            .chain(
+                mail.iter()
+                    .filter(|item| matches!(item, TurnInput::InterAgentCommunication(_)))
+                    .cloned()
+                    .map(InputQueueEntry::from),
+            )
             .collect();
         drop(state);
         (mail, Some(turn_state))
@@ -900,6 +990,7 @@ impl InputQueue {
                 InputQueueEntry {
                     input: TurnInput::InterAgentCommunication(communication),
                     additional_context: None,
+                    ..
                 } => returned.push(communication),
                 other => entries.push(other),
             }
@@ -1010,7 +1101,8 @@ impl InputQueue {
         &self,
         turn_state: &Mutex<TurnState>,
     ) -> Vec<InputQueueEntry> {
-        std::mem::take(&mut turn_state.lock().await.pending_input).items
+        let input = std::mem::take(&mut turn_state.lock().await.pending_input).items;
+        InputQueueEntry::flatten_mailbox_batch(input)
     }
 
     pub(crate) async fn get_pending_input(
@@ -1047,7 +1139,8 @@ impl InputQueue {
                                 .extension_data
                                 .insert(PendingInputInFlight);
                         }
-                        std::mem::take(&mut turn_state.pending_input).items
+                        let input = std::mem::take(&mut turn_state.pending_input).items;
+                        InputQueueEntry::flatten_mailbox_batch(input)
                     } else {
                         Vec::new()
                     };
@@ -1135,7 +1228,8 @@ impl InputQueue {
                 .extension_data
                 .insert(PendingInputInFlight);
         }
-        let batch = std::mem::take(&mut turn_state_guard.pending_input).items;
+        let input = std::mem::take(&mut turn_state_guard.pending_input).items;
+        let batch = InputQueueEntry::flatten_mailbox_batch(input);
         let batch_mail_count = batch
             .iter()
             .filter(|entry| matches!(entry.input, TurnInput::InterAgentCommunication(_)))
