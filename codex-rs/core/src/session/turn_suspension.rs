@@ -118,7 +118,9 @@ pub(super) async fn suspend_turn_and_shutdown(
         )
         .await;
     if let Some(context) = hosted_context {
-        session.record_pending_agent_mail(&context, &turn).await;
+        session
+            .record_pending_agent_mail(&context, &turn, /*save_attached_injections*/ true)
+            .await;
     }
     // Pending accepted input and interactive waiters live only in this process. Handoff
     // intentionally drops that state; persisting or replaying it needs a separate protocol.

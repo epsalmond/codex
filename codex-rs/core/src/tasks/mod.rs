@@ -1515,7 +1515,7 @@ impl Session {
         let last_agent_message = regular_output.and_then(|output| output.last_agent_message);
         let mut pending_input = self
             .input_queue
-            .take_pending_input_for_turn_state(turn_state.as_ref())
+            .take_grouped_pending_input(turn_state.as_ref())
             .await;
         // In wake mode, a task that never reads the mail `start_task` handed it returns all of
         // it, in order, so the wake below delivers it. A model turn records unread mail as
@@ -1550,6 +1550,7 @@ impl Session {
                 std::mem::take(&mut ts.token_usage_by_model),
             )
         };
+        let pending_input = InputQueueEntry::flatten_mailbox_batch(pending_input);
         let record_result = run_hooks_and_record_input_entries(
             self,
             &turn_context,
@@ -1964,14 +1965,25 @@ impl Session {
 
     /// Injection acknowledges queueing. After the task stops, save its mail
     /// before interruption or suspension discards the remaining input.
-    pub(crate) async fn record_pending_agent_mail(&self, context: &TurnContext, turn: &ActiveTurn) {
+    pub(crate) async fn record_pending_agent_mail(
+        &self,
+        context: &TurnContext,
+        turn: &ActiveTurn,
+        save_attached_injections: bool,
+    ) {
         let model_info = context.capture_current_model_info();
         let mut remaining_input = Vec::new();
-        for entry in self
+        let pending_input = self
             .input_queue
-            .take_pending_input_for_turn_state(&turn.turn_state)
-            .await
-        {
+            .take_grouped_pending_input(&turn.turn_state)
+            .await;
+        let pending_input = if save_attached_injections {
+            // Suspension drops the in-memory queue when handing off to another worker.
+            InputQueueEntry::flatten_mailbox_batch(pending_input)
+        } else {
+            pending_input
+        };
+        for entry in pending_input {
             match entry {
                 InputQueueEntry {
                     input: TurnInput::ResponseItem(item),
@@ -2118,8 +2130,16 @@ impl Session {
             .await;
 
         if reason == TurnAbortReason::Interrupted {
-            self.record_pending_agent_mail(&task.turn_context, active_turn)
-                .await;
+            // Unpaused wake-mode interruption discards ordinary typed mail. Save its accepted
+            // injections independently in that case, like suspension does.
+            let save_attached_injections = !self.input_queue.wakeups_paused()
+                && self.child_report_mode().await == Some(ChildReportMode::WakeOnReport);
+            self.record_pending_agent_mail(
+                &task.turn_context,
+                active_turn,
+                save_attached_injections,
+            )
+            .await;
             if record_interrupted_turn_marker {
                 self.record_interrupted_turn_history(
                     &task.turn_context,
