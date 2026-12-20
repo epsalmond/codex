@@ -1,0 +1,32 @@
+name: fork-homebrew-tap
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Exact tag of the already-published Codex Shake release.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Update Homebrew tap from published assets
+    if: github.repository == 'epsalmond/codex' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Verify published assets and update Homebrew tap
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash .github/scripts/update-homebrew-tap.sh "$RELEASE_TAG"

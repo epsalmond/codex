@@ -188,6 +188,7 @@ jobs:
           bash .github/scripts/test_fork_release_notes.sh
           bash .github/scripts/test_build_fork_deb.sh
           bash .github/scripts/test_render_brew_formula.sh
+          bash .github/scripts/test_update_homebrew_tap.sh
           python3 .github/scripts/test_check_issue_238_selection.py
           python3 -m unittest scripts/install/test_shake_install.py
 
