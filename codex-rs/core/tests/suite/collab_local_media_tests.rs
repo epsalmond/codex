@@ -16,9 +16,11 @@ async fn spawn_agent_attaches_executor_relative_local_media() -> Result<()> {
     skip_if_no_network!(Ok(()));
     // Two silent samples of unsigned 8-bit mono PCM.
     const WAV: &str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==";
-    let builder = test_codex().with_model_info_override(INHERITED_MODEL, |model| {
-        model.input_modalities.push(InputModality::Audio);
-    });
+    let builder = test_codex()
+        .with_config(enable_multi_agent_v1)
+        .with_model_info_override(INHERITED_MODEL, |model| {
+            model.input_modalities.push(InputModality::Audio);
+        });
     let harness = TestCodexHarness::with_auto_env_builder(builder).await?;
     harness
         .write_file("clip.wav", STANDARD.decode(WAV)?)
