@@ -32,10 +32,10 @@ impl Session {
                 .input_queue
                 .requeue_unread_mail_with_injections(&turn.turn_state, /*pause*/ true)
                 .await;
-            (
-                active.take().expect("active turn to fail"),
-                returned_injections,
-            )
+            let Some(active_turn) = active.take() else {
+                return;
+            };
+            (active_turn, returned_injections)
         };
         let Some(mut task) = active_turn.task.take() else {
             return;
