@@ -178,16 +178,27 @@ package_archive() {
     "$legacy_src/scripts/shake-savings-estimate.py" "$stage/"
   install -m 644 "$legacy_src/scripts/pricing_lib.py" "$legacy_src/pricing.json" "$stage/"
 
+  local required=(
+    codex-package.json
+    bin/codex
+    bin/codex-code-mode-host
+    codex-path/rg
+    codex
+    codex-code-mode-host
+    codex-shake-estimate
+    shake-savings-estimate.py
+    pricing_lib.py
+    pricing.json
+  )
   # The workflow can package a historical source with the current release
   # helper. Use the checked-out source to decide which resources it expects.
-  local resource_paths=()
   local skill_path=codex-resources/shake-skills/codex-shake-wait-for
   local skill_src="$repo_root/docs/shake-wait-for"
   if [[ -f "$repo_root/codex-rs/install-context/src/shake.rs" || -d "$skill_src" ]]; then
     mkdir -p "$stage/$skill_path/references"
     install -m 644 "$skill_src/SKILL.md" "$stage/$skill_path/SKILL.md"
     install -m 644 "$skill_src/references/recipes.md" "$stage/$skill_path/references/recipes.md"
-    resource_paths+=("$skill_path/SKILL.md" "$skill_path/references/recipes.md")
+    required+=("$skill_path/SKILL.md" "$skill_path/references/recipes.md")
   fi
   local estimate_path=codex-resources/shake-estimate
   local estimate_src="$repo_root/docs/shake-bench/estimate"
@@ -203,7 +214,7 @@ package_archive() {
     mkdir -p "$stage/$estimate_path/nenpi_contract"
     for file in "${estimate_files[@]}"; do
       install -m 644 "$estimate_src/$file" "$stage/$estimate_path/$file"
-      resource_paths+=("$estimate_path/$file")
+      required+=("$estimate_path/$file")
     done
   fi
   ln -s bin/codex "$stage/codex"
@@ -213,19 +224,6 @@ package_archive() {
     codex codex-code-mode-host codex-shake-estimate \
     shake-savings-estimate.py pricing_lib.py pricing.json
 
-  local required=(
-    codex-package.json
-    bin/codex
-    bin/codex-code-mode-host
-    codex-path/rg
-    "${resource_paths[@]}"
-    codex
-    codex-code-mode-host
-    codex-shake-estimate
-    shake-savings-estimate.py
-    pricing_lib.py
-    pricing.json
-  )
   # The package layout needs the bundled bubblewrap sandbox on Linux.
   if [[ "$target" == *linux* ]]; then
     required+=(codex-resources/bwrap)
