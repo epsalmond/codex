@@ -80,8 +80,8 @@ Settings: relative to window 1
   text: {"format":{"name":"codex_output_schema","schema":{"additionalProperties":false,"properties":{"outcome":{"enum":["allow","deny"],"type":"string"},"rationale":{"type":"string"},"risk_level":{"enum":["low","medium","high","critical"],"type":"string"},"user_authorization":{"enum":["unknown","low","medium","high"],"type":"string"}},"required":["outcome"],"type":"object"},"strict":false,"type":"json_schema"},"verbosity":"low"}
   tools: <removed>
 -- request 4 (turn) --
-00:additional_tools/developer (1; hash=4d9d6a03c0d3b77a):
-        - namespace/functions; hash=add22044e436b4e8
+00:additional_tools/developer (1; hash=409a614fca7d2ac4):
+        - namespace/functions; hash=a3bfa5eca335b32e
           - custom/exec
           - function/wait
 01:message/developer:

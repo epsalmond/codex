@@ -6,21 +6,19 @@ Scenario: Catalog instructions bracket the newer user message and completed tool
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (2; hash=bf3106ca64f66333):
+        - namespace/functions; hash=c029ca7873f54b52
           - custom/exec
-          - function/wait
+          - function/exec_terminate
           - function/request_user_input_async
           - function/list_agent_models
-        - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
-          - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
+          - function/close_agents
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
           - function/send_message
           - function/spawn_agent
-          - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/user:
@@ -50,7 +48,7 @@ Scenario: Catalog instructions bracket the newer user message and completed tool
 11:message/assistant:
     I will check who is available.
 12:function_call/collaboration.list_agents:{}
-13:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running"}]}
+13:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running","context":{"active_tokens":75000,"basis":"usag...at":<UNIX_S>},"pending_work":{"count":0,"jobs":[]}}]} [hash=d95dcd498dfa2e57]
 14:message/developer:
     Continue from the latest message, taking the summary into account.
 15:message/developer[2]:

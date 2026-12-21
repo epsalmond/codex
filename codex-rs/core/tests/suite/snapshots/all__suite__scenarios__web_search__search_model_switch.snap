@@ -14,11 +14,14 @@ Scenario: Search falls back on a failed model switch, retries on the next send, 
     [03] <tools>
         Deferred tool namespaces:
         - message_user: Ask the user questions.
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Use the fallback.
 
 ## Window 2 (after request 1: settings changed (tools))
@@ -31,17 +34,20 @@ Scenario: Search falls back on a failed model switch, retries on the next send, 
     [03] <tools>
         Deferred tool namespaces:
         - message_user: Ask the user questions.
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    Use the fallback.
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    Use the fallback.
+06:message/user:
     Retry and search.
 -- request 3 (turn) --
-05:function_call/mcp__codex_apps__search._service_web_run:{"n_results":2}
-06:function_call_output:Wall time: <DURATION> seconds
+07:function_call/mcp__codex_apps__search._service_web_run:{"n_results":2}
+08:function_call_output:Wall time: <DURATION> seconds
     Output: | Found.
 
 ## Window 3 (after request 3: settings changed (model, tools))
@@ -54,18 +60,21 @@ Scenario: Search falls back on a failed model switch, retries on the next send, 
     [03] <tools>
         Deferred tool namespaces:
         - message_user: Ask the user questions.
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
-03:message/user:
-    Use the fallback.
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
 04:message/user:
+    <ENVIRONMENT_CONTEXT>
+05:message/user:
+    Use the fallback.
+06:message/user:
     Retry and search.
-05:function_call/mcp__codex_apps__search._service_web_run:{"n_results":2}
-06:function_call_output:Wall time: <DURATION> seconds
+07:function_call/mcp__codex_apps__search._service_web_run:{"n_results":2}
+08:function_call_output:Wall time: <DURATION> seconds
     Output: | Found.
-07:message/developer:
+09:message/developer:
     <MODEL_SWITCH>
-08:message/user:
+10:message/user:
     Switch back.

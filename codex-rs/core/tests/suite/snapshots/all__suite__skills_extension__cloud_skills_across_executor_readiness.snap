@@ -15,7 +15,7 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (11; hash=e6a8a8e12b4a11a4):
+  tools (11; hash=0335ea4fbda94685):
     - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=0d38657e5736d8d2
     - function/write_stdin: Writes characters to an existing unified exec session owned by this agent and returns recent outp...; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=bb589a88bd0ab0fa
     - function/wait_for_environment: Wait for the selected environment.; args=[environment_id]; hash=aac8552da86b3b20
@@ -29,7 +29,7 @@ Settings:
       - function/send_message
       - function/spawn_agent
     - function/close_agents: Close agents you spawned, and their descendants, once you no longer need them. Closing is permane...; args=[targets]; hash=e5bc72874d41d04b
-    - namespace/skills: Tools in the skills namespace.; hash=998a720eb0f017bc
+    - namespace/skills: Tools in the skills namespace.; hash=f4922419d300728b
       - function/list
       - function/read
     - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7

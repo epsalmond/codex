@@ -16,10 +16,10 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (5; hash=9fc0630b25da3aed):
-        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=b47bc1b43da77fb4
+00:additional_tools/developer (5; hash=69eb63eea5f938ad):
+        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=b0e4ba7f8059cb27
           - custom/exec
-          - function/wait
+          - function/exec_terminate
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources
@@ -27,33 +27,39 @@ Settings:
           - function/read_mcp_resource
           - custom/apply_patch
           - function/view_image
+          - function/close_agents
           - function/echo
         - namespace/message_user: Ask the user questions.; hash=153f54647537e468
           - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
         - namespace/builds: Manage builds.; hash=b448d5fc4e852ee1
           - function/cancel
           - function/status
         - namespace/tickets: Manage tickets.; hash=ad3c7784224d304b
           - function/close
           - function/status
-        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer[2]:
-    [01] <PERMISSIONS_INSTRUCTIONS>
-    [02] <tools>
-        Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
-        </tools>
-03:message/user:
+02:message/developer:
+    <PERMISSIONS_INSTRUCTIONS>
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-04:message/user:
+06:message/user:
     Check the available tools.
 -- request 2 (turn) --
-05:message/developer:
+07:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-06:additional_tools/developer (2; hash=bc883cbf7286cee2):
-        - namespace/functions; hash=2fcf8452da655456
+08:additional_tools/developer (3; hash=fb409ebc35e3142d):
+        - namespace/functions; hash=508566c55cc1a007
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources
@@ -63,7 +69,8 @@ Settings:
           - function/view_image
         - namespace/builds: Manage builds.; hash=0f1ea23c792a5d4f
           - function/cancel
-07:message/developer:
+        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
+09:message/developer:
     The following tools are no longer available. Do not call them:
     - tickets.close
 
@@ -74,29 +81,29 @@ Settings:
 
     The following tools are now deferred. They are available through tool_search:
     - tickets.status
-08:message/developer:
+10:message/developer:
     <tools>
-    Added deferred tool namespaces:
+    Deferred tool namespaces:
     - builds: Manage builds.
     - message_user: Ask the user questions.
     - tickets: Manage tickets.
     </tools>
-09:message/user:
+11:message/user:
     Continue with the updated tools.
 -- request 3 (turn) --
-10:message/developer:
+12:message/developer:
     The following tools are no longer available. Do not call them:
     - builds.cancel
-11:message/user:
+13:message/user:
     Check which build tools remain.
 -- request 4 (turn) --
-12:message/user:
+14:message/user:
     Continue with the same tools.
 -- request 5 (turn) --
-13:message/developer:
+15:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-14:additional_tools/developer (4; hash=0b55eb102927f47b):
-        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=279e972d12913424
+16:additional_tools/developer (4; hash=76b5254f85b934cb):
+        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=a403e0e581bb451c
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources
@@ -111,12 +118,16 @@ Settings:
           - function/status
         - namespace/tickets: Manage tickets.; hash=fdd400176a971998
           - function/status
-15:message/developer:
+17:message/developer:
+    The following tools are no longer available. Do not call them:
+    - tool_search
+18:message/developer:
     <tools>
     Removed deferred tool namespaces:
     - builds: Manage builds.
     - message_user: Ask the user questions.
     - tickets: Manage tickets.
+    No deferred tool namespaces remain.
     </tools>
-16:message/user:
+19:message/user:
     Use the directly listed tools again.

@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=3499e3cfb649318d):
-        - namespace/functions; hash=6ccc2eb89945e81c
+00:additional_tools/developer (2; hash=bf3106ca64f66333):
+        - namespace/functions; hash=c029ca7873f54b52
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -146,8 +146,8 @@ Settings:
 ## Window 2 (after request 7: input diverged at item 02)
 Settings: same as window 1
 -- request 8 (turn) --
-00:additional_tools/developer (2; hash=3499e3cfb649318d):
-        - namespace/functions; hash=6ccc2eb89945e81c
+00:additional_tools/developer (2; hash=bf3106ca64f66333):
+        - namespace/functions; hash=c029ca7873f54b52
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -267,8 +267,8 @@ Settings: same as window 1
 ## Window 3 (after request 11: input diverged at item 07)
 Settings: same as window 1
 -- request 12 (turn) --
-00:additional_tools/developer (2; hash=3499e3cfb649318d):
-        - namespace/functions; hash=6ccc2eb89945e81c
+00:additional_tools/developer (2; hash=bf3106ca64f66333):
+        - namespace/functions; hash=c029ca7873f54b52
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -394,8 +394,8 @@ Settings: same as window 1
 ## Window 4 (after request 18: input diverged at item 10)
 Settings: same as window 1
 -- request 19 (turn) --
-00:additional_tools/developer (2; hash=3499e3cfb649318d):
-        - namespace/functions; hash=6ccc2eb89945e81c
+00:additional_tools/developer (2; hash=bf3106ca64f66333):
+        - namespace/functions; hash=c029ca7873f54b52
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
