@@ -66,6 +66,11 @@ impl Arg0PathEntryGuard {
 }
 
 pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
+    dispatch_special_invocation();
+    prepare_session_environment()
+}
+
+fn dispatch_special_invocation() {
     // Linux procfs retains the initial environment even after remove_var.
     let keys = [TERMINAL_RESUME_TOKEN_ENV, LEGACY_RESUME_TOKEN_ENV];
     #[cfg(target_os = "linux")]
@@ -162,7 +167,9 @@ pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
         };
         std::process::exit(exit_code);
     }
+}
 
+fn prepare_session_environment() -> Option<Arg0PathEntryGuard> {
     // This modifies the environment, which is not thread-safe, so do this
     // before creating any threads/the Tokio runtime.
     load_dotenv();
@@ -230,10 +237,27 @@ where
     F: FnOnce(Arg0DispatchPaths) -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>>,
 {
+    arg0_dispatch_or_else_with_standalone(|| None, main_fn)
+}
+
+/// Allow a standalone local command to run after alias dispatch and credential
+/// hardening, before loading dotenv, configuring PATH, or creating session files.
+pub fn arg0_dispatch_or_else_with_standalone<F, Fut>(
+    standalone: impl FnOnce() -> Option<anyhow::Result<()>>,
+    main_fn: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(Arg0DispatchPaths) -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    dispatch_special_invocation();
+    if let Some(result) = standalone() {
+        return result;
+    }
     // Retain the TempDir so it exists for the lifetime of the invocation of
     // this executable. Admittedly, we could invoke `keep()` on it, but it
     // would be nice to avoid leaving temporary directories behind, if possible.
-    let path_entry_guard = arg0_dispatch();
+    let path_entry_guard = prepare_session_environment();
     let current_exe = std::env::current_exe().ok();
 
     #[cfg(target_os = "linux")]
