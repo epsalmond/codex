@@ -160,12 +160,12 @@ def usage_sample(payload, moment, turn, group, steps, mixed, *, typed):
                  typed, None, group, steps, mixed)
 
 
-def record_command(thread, payload, coverage):
-    if payload.get("source") in ("user_shell", "unified_exec_interaction"):
+def record_command(commands, turn, call, command, completed_at, coverage):
+    if command.get("source") in ("user_shell", "unified_exec_interaction"):
         return
-    turn, call, process = (payload.get(key) for key in ("turn_id", "call_id", "process_id"))
-    duration = object_fields(payload.get("duration"))
-    end = integer(payload.get("completed_at_ms"))
+    process = command.get("process_id")
+    duration = object_fields(command.get("duration"))
+    end = integer(completed_at)
     seconds = integer(duration.get("secs"))
     nanos = integer(duration.get("nanos"))
     if not (isinstance(turn, str) and turn and isinstance(call, str) and call
@@ -175,7 +175,7 @@ def record_command(thread, payload, coverage):
     start = end - seconds * 1000 - nanos // 1_000_000
     if start >= 0:
         key = (turn, call, process if isinstance(process, str) else "")
-        thread.commands.setdefault(key, (start, end))
+        commands.setdefault(key, (start, end))
 
 
 def read_transcript(source, coverage):
@@ -188,6 +188,7 @@ def read_transcript(source, coverage):
     group = 0
     minimum_ordinal = None
     legacy = {}
+    legacy_commands = {}
     legacy_total = None
     ordinals = set()
     for raw in source:
@@ -262,7 +263,13 @@ def read_transcript(source, coverage):
                 if None not in counters:
                     legacy_total = counters
             elif item == "exec_command_end":
-                record_command(thread, payload, coverage)
+                record_command(legacy_commands, turn_id, payload.get("call_id"), payload,
+                               payload.get("completed_at_ms"), coverage)
+            elif item == "item_completed":
+                command = object_fields(payload.get("item"))
+                if command.get("type") == "CommandExecution" and payload.get("thread_id") == thread.owner:
+                    record_command(thread.commands, turn_id, command.get("id"), command,
+                                   payload.get("completed_at_ms"), coverage)
             continue
         if kind == "turn_context":
             continue
@@ -311,9 +318,14 @@ def read_transcript(source, coverage):
                     mixed = True
                 if role == "user" and text.startswith("<async_tool_completion>"):
                     parse_delivery(thread, text, moment, turn, coverage)
-    if thread is not None and not thread.usage and legacy:
-        thread.legacy = True
-        thread.usage = legacy
+    if thread is not None:
+        if legacy_commands:
+            # Paginated rollouts use ItemCompleted. A legacy event with the same
+            # identity represents the same command, regardless of record order.
+            thread.commands = legacy_commands | thread.commands
+        if not thread.usage and legacy:
+            thread.legacy = True
+            thread.usage = legacy
     return thread
 
 

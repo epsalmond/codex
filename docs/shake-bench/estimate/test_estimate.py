@@ -63,6 +63,16 @@ def command_end(minute, seconds, call_id="private-call", process_id="private-pro
                  completed_at_ms=NOW + round(minute * MINUTE), duration=dict(secs=seconds, nanos=0))
 
 
+def command_item(minute, seconds, call_id="private-call", process_id="private-process", *,
+                 owner="private-root", turn="turn-A", source="unified_exec_startup", persisted=None):
+    return event("item_completed", minute if persisted is None else persisted,
+                 thread_id=owner, turn_id=turn, completed_at_ms=NOW + round(minute * MINUTE),
+                 started_at_ms=NOW + round(minute * MINUTE) - seconds * 1000,
+                 item=dict(type="CommandExecution", id=call_id, process_id=process_id, source=source,
+                           status="completed", command=["example"], cwd="file:///example", parsed_cmd=[],
+                           duration=dict(secs=seconds, nanos=0), exit_code=0))
+
+
 def write(home, records, name="rollout-test.jsonl", archive=False):
     folder = home / ("archived_sessions" if archive else "sessions") / "2000"
     folder.mkdir(parents=True, exist_ok=True)
@@ -177,6 +187,37 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(alternatives["all"]["5"]["requests_missing_input"], 36)
         self.assertEqual(alternatives["excluding_over_3h"]["5"]["requests"], 3)
         self.assertEqual(alternatives["periods_over_3h"], 1)
+
+    def test_paginated_command_items_match_owner_turn_call_and_process(self):
+        write(self.home, [
+            meta(), event("task_started", -2, turn_id="turn-A"), usage(-1),
+            event("task_complete", 0, turn_id="turn-A"),
+            command_end(12.999, 9 * 60, "dual", "dual-process"),
+            command_item(13, 9 * 60, "dual", "dual-process"),
+            command_item(13, 15 * 60, persisted=13.003),
+            command_item(13, 15 * 60, "foreign", "foreign-process", owner="another-owner"),
+            command_item(13, 15 * 60, "wrong-turn", "different-process", turn="turn-Z"),
+            command_item(13, 15 * 60, "interaction", "interaction-process", source="unified_exec_interaction"),
+            event("task_started", 13.001, turn_id="turn-B"),
+            delivery(13.002),
+            delivery(13.002, "dual", "dual-process", identifier="dual-delivery"),
+            delivery(13.002, "foreign", "foreign-process", identifier="foreign-delivery"),
+            delivery(13.002, "wrong-turn", "different-process", identifier="different-turn-delivery"),
+            delivery(13.002, "dual", "different-process", identifier="different-process-delivery"),
+            usage(13.01, turn="turn-B"), event("task_complete", 14, turn_id="turn-B"),
+        ])
+        report = self.report()
+        root = report["by_owner"]["root"]
+        observed = root["observed_process_completion"]
+        self.assertEqual(observed["process_deliveries"], 5)
+        self.assertEqual(observed["deliveries_without_command_end"], 3)
+        self.assertEqual(observed["commands_at_least_5m"], 3)
+        self.assertEqual(observed["matched_commands_at_least_5m"], 2)
+        self.assertEqual(observed["unmatched_commands_at_least_5m"], 1)
+        self.assertEqual(root["observed_wake_timing"]["delivery_ms"],
+                         {"count": 2, "median_ms": 120, "p95_ms": 120})
+        self.assertEqual(root["hypothetical_cadence"]["all"]["5"]["requests"], 2)
+        self.assertEqual(report["coverage"]["foreign_records_skipped"], 1)
 
     def test_applied_shake_and_hypothetical_potential_remain_separate(self):
         write(self.home, [meta(), event("task_started", 0, turn_id="turn-A"),

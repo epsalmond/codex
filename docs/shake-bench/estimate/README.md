@@ -30,9 +30,11 @@ observations may reflect incomplete history.
   other tool work or assistant text. Legacy token counters can provide a
   narrower, explicitly counted fallback when per-response usage is absent.
 - **Observed process delivery and wake latency** match the owning thread,
-  launch turn, call and process, and exclude cell messages. Wake latency
-  requires an idle interval of at least five minutes and a subsequent turn
-  without intervening user input. The clock starts at recorded command
+  launch turn, call and process, and exclude cell messages. The estimate reads
+  command items in paginated rollouts and compatible older completion events,
+  counting a command once when both formats record the same identity. Wake
+  latency requires an idle interval of at least five minutes and a subsequent
+  turn without intervening user input. The clock starts at recorded command
   completion, after cleanup, and stops at the named record in the rollout.
 - **Hypothetical check cadence** tests 1, 5, 10 and 60 minutes between checks.
   It uses periods when matched commands were running and their owners were
