@@ -102,8 +102,11 @@ def open_trace(path):
             from compression import zstd
         except ImportError as error:
             raise UnsupportedCompression from error
-        with zstd.open(path, "rt", encoding="utf-8") as source:
-            yield source
+        try:
+            with zstd.open(path, "rt", encoding="utf-8") as source:
+                yield source
+        except zstd.ZstdError as error:
+            raise OSError("invalid zstd rollout") from error
     else:
         with path.open(encoding="utf-8") as source:
             yield source

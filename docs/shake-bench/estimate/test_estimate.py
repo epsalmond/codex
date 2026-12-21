@@ -113,9 +113,11 @@ class EstimateTests(unittest.TestCase):
             event("task_complete", 6, turn_id="turn-A"),
             meta("ignored-second-meta"),
         ])
-        write(self.home, records[:8])
+        copied_profile = self.home / "private-other-profile"
+        write(copied_profile, records[:8])
         write(self.home, records, "rollout-cold-resume.jsonl.gz", archive=True)
-        report = self.report()
+        report = self.report(self.home, copied_profile)
+        self.assertEqual(report["profile_homes"], 2)
         checks = report["by_owner"]["root"]["observed_checks"]
         self.assertEqual(checks["pure_poll_responses"], 1)
         self.assertEqual(checks["pure_poll_input_tokens"], 5000)
@@ -209,6 +211,22 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(report["coverage"]["legacy_usage_responses"], 3)
         self.assertEqual(report["coverage"]["legacy_only_threads_in_window"], 1)
         self.assertEqual(report["by_owner"]["root"]["observed_checks"]["pure_poll_responses"], 1)
+
+    def test_zstd_coverage_reflects_the_local_python_decoder(self):
+        sessions = self.home / "sessions"
+        sessions.mkdir()
+        file = sessions / "rollout-zstd.jsonl.zst"
+        try:
+            from compression import zstd
+        except ImportError:
+            file.write_bytes(b"unknown zstd")
+            self.assertEqual(self.report()["coverage"]["zstd_files_not_read"], 1)
+        else:
+            body = "\n".join(json.dumps(record) for record in [meta(), usage(1)]) + "\n"
+            file.write_bytes(zstd.compress(body.encode()))
+            self.assertEqual(self.report()["coverage"]["compressed_files_read"], 1)
+            file.write_bytes(b"invalid zstd")
+            self.assertEqual(self.report()["coverage"]["files_unreadable"], 1)
 
     def test_empty_json_is_share_safe_and_isolated_from_current_directory(self):
         (self.home / "argparse.py").write_text('raise RuntimeError("cwd import")\n')
