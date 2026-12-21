@@ -159,3 +159,16 @@ grep -Fq 'The .deb package is x86_64 only.' <<< "$arm_body"
 [[ "$(tail -n 1 <<< "$arm_body")" == "$(tail -n 1 <<< "$long_body")" ]]
 
 echo 'fork-release notes tests passed'
+
+# The new estimator gets a link only when present in the release source.
+mkdir -p "$fixture/docs/shake-bench/estimate"
+printf '# Estimator guide\n' > "$fixture/docs/shake-bench/estimate/README.md"
+git -C "$fixture" add docs/shake-bench/estimate/README.md
+git -C "$fixture" commit -qm 'Document the packaged estimator'
+estimator_commit=$(git -C "$fixture" rev-parse HEAD)
+new_body=$(render rust-v0.156.1 "$upstream_commit" "$previous_tag" "$estimator_commit")
+grep -Fq "[Measure your local Codex usage](https://github.com/epsalmond/codex/blob/$estimator_commit/docs/shake-bench/estimate/README.md)" <<< "$new_body"
+if grep -Fq 'Measure your local Codex usage' <<< "$body"; then
+  echo 'release without the estimator must omit the estimator guide link' >&2
+  exit 1
+fi

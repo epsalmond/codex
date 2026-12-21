@@ -1,24 +1,67 @@
-<p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
-<p align="center">
-  <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
-</p>
-</br>
-If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="https://developers.openai.com/codex/ide">install in your IDE.</a>
-</br>If you want the desktop app experience, run <code>codex app</code> or visit <a href="https://chatgpt.com/codex?app-landing-page=true">the Codex App page</a>.
-</br>If you are looking for the <em>cloud-based agent</em> from OpenAI, <strong>Codex Web</strong>, go to <a href="https://chatgpt.com/codex">chatgpt.com/codex</a>.</p>
+# Codex Shake
 
----
+Codex Shake is a fork of OpenAI's Codex CLI for long-running work. An
+eligible agent can resume when a non-interactive command or child agent
+finishes. Shake trims older tool output before compaction and keeps the
+original output in local artifacts the agent can retrieve.
 
 ## Quickstart
 
-This fork ships Codex CLI as `codex-shake`, installed beside the official
-`codex`. Fork releases cover Apple Silicon macOS and x86_64/ARM64 Linux. Windows
-x86_64 has a [development build](#windows-development-build); for other
-platforms, use [upstream Codex CLI](#installing-upstream-codex-cli).
+Start `codex-shake` and give it a build or test that normally takes time.
+
+> Run the project's test command once as a finite, non-interactive task.
+> While it runs, continue any independent work. When the result arrives,
+> report the exit status and inspect a relevant log excerpt if it failed.
+
+On Linux and macOS, builds that include the native waiter can retain combined
+stdout and stderr in a private log. Substitute the command for your project.
+
+```sh
+codex-shake wait-for run -- cargo test -p my-package
+```
+
+Use the project's wait wrapper when one exists. See the [waiting
+guide](docs/wait-for.md) for supported tools, optional guidance and manual
+collection when automatic delivery is unavailable.
+
+### Measure your own usage
+
+On a build that includes the unified offline estimator, with Python 3.11
+or newer on PATH, run:
+
+```sh
+codex-shake estimate --since 7d
+```
+
+The command reads local session files for the selected profile. It reports
+heuristic repeated-check flags, automatic deliveries, hypothetical polling
+cadences, and context reduction. Use `--json` for a shareable aggregate.
+Older fork builds may ship the [threshold
+simulator](docs/shake-bench/estimate/README.md#legacy-threshold-simulator)
+as `codex-shake-estimate --since 168`. The simulator answers a different
+question about context reduction.
+
+### What we measured
+
+Across two local profiles from December 14 through 18, 2026 PST, the
+result reached the conversation a median of **121 ms** after command
+completion in **101** matched cases where the agent had been between
+turns for at least five minutes. A five-minute hypothetical cadence
+produced **715** requests across a separate set of observed idle intervals,
+or **345** after excluding four intervals over three hours. A blocking
+collector can also avoid repeated model requests. See the [pinned
+evidence and methods](https://github.com/epsalmond/codex/blob/0186eb71515ac032cb39091a854a508c5310a579/docs/wait-for.md).
 
 ### Installing codex-shake
 
-Install the latest fork release with:
+Codex Shake installs beside the official `codex` and uses the same
+`~/.codex` by default, including configuration, sign-in, and sessions.
+Set `CODEX_HOME` to a separate directory if you want a separate profile.
+The fork ships Apple Silicon macOS and x86_64/ARM64 Linux builds. Windows
+x86_64 has a [development build](#windows-development-build).
+
+Install the newest published fork build, including prereleases, with the
+shell installer.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/epsalmond/codex/main/install.sh | sh
@@ -26,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/epsalmond/codex/main/install.sh | s
 
 The script installs releases under `~/.local/share/codex-shake` and adds
 `codex-shake` and `codex-shake-update` to `~/.local/bin`. Homebrew is also
-available:
+available.
 
 ```sh
 brew install epsalmond/codex-shake/codex-shake
@@ -43,8 +86,6 @@ list the changes in each build.
 
 Run `codex-shake` and sign in as described in
 [Using Codex with your ChatGPT plan](#using-codex-with-your-chatgpt-plan).
-`codex-shake` shares `~/.codex` (config, sign-in, and sessions) with the
-official `codex`.
 
 ### Building codex-shake from a commit
 
@@ -138,9 +179,8 @@ push build.
   it is blocked, to answer a question, or to deliver its final result; a task
   agent closes after its final report. See
   [typed subagent reports](#typed-subagent-reports).
-- **Automatic process and cell completion** delivers the result of a
-  background command or a running Code Mode script once it finishes, so the
-  model never polls for it. See
+- **Automatic process and cell completion** delivers eligible non-TTY
+  command and Code Mode results to the owning agent when they finish. See
   [automatic process and cell completion](#automatic-process-and-cell-completion).
 
 For prompts that put these to work, see
@@ -625,6 +665,10 @@ control_tool_hook_observation = false
 ```
 
 ### Installing upstream Codex CLI
+
+OpenAI also offers [IDE integrations](https://developers.openai.com/codex/ide),
+the [Codex desktop app](https://chatgpt.com/codex?app-landing-page=true),
+and [Codex Web](https://chatgpt.com/codex).
 
 The official OpenAI release installs as `codex`.
 

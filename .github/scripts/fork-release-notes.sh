@@ -86,6 +86,11 @@ if [[ $("${git_cmd[@]}" cat-file -t "$commit:docs/wait-for.md" 2>/dev/null) == b
     "$fork_repo" "$commit"
 fi
 
+if [[ $("${git_cmd[@]}" cat-file -t "$commit:docs/shake-bench/estimate/README.md" 2>/dev/null) == blob ]]; then
+  printf '[Measure your local Codex usage](https://github.com/%s/blob/%s/docs/shake-bench/estimate/README.md).\n' \
+    "$fork_repo" "$commit"
+fi
+
 # Legacy callers predate Linux ARM64 release assets. Only advertise them when
 # the publisher has verified both target-specific glibc metadata files.
 if [[ -n "$linux_arm_glibc" ]]; then

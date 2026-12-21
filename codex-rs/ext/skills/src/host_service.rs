@@ -14,6 +14,8 @@ use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::FileSystemEnvironmentAccessor;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::LOCAL_FS;
+use codex_install_context::InstallContext;
+use codex_install_context::shake::wait_for_skill_root;
 use codex_protocol::protocol::Product;
 use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -304,7 +306,11 @@ impl HostSkillsService {
             empty_remote_roots,
         )
         .await;
-        if !bundled_skills_enabled {
+        if bundled_skills_enabled {
+            if let Some(path) = wait_for_skill_root(InstallContext::current()) {
+                roots.push(HostSkillRoot::host(path, SkillScope::System, host));
+            }
+        } else {
             roots.retain(|root| root.scope != SkillScope::System);
         }
         roots
@@ -317,13 +323,13 @@ impl HostSkillsService {
         repository: Option<&dyn EnvironmentAccess>,
         request_root_snapshots: Option<&RequestSkillRootSnapshots>,
     ) -> HostSkillsSnapshot {
-        let bundled_skills_enabled = bundled_skills_enabled_from_stack(&input.config_layer_stack);
-        if bundled_skills_enabled {
-            self.ensure_system_skills_installed();
-        }
         let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
         let use_cwd_cache = repository.is_some();
-        let cache_snapshot_by_cwd = use_cwd_cache && input.effective_skill_roots.is_empty();
+        // Resolve the opt-in choice before looking up the cached snapshot. This
+        // lets a new session pick it up even when reusing a local daemon.
+        let cache_snapshot_by_cwd = use_cwd_cache
+            && input.effective_skill_roots.is_empty()
+            && !codex_install_context::shake::has_wait_for_skill(InstallContext::current());
         if cache_snapshot_by_cwd
             && !force_reload
             && let Some(snapshot) = self.cached_snapshot_for_cwd(&input.cwd)
@@ -337,20 +343,15 @@ impl HostSkillsService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         }
-        let mut roots = resolve_skill_roots(
-            repository,
-            &host,
-            &input.config_layer_stack,
-            &input.cwd,
-            repository,
-            input.effective_skill_roots.clone(),
-            self.extra_roots(),
-            Some(&self.empty_remote_roots),
-        )
-        .await;
-        if !bundled_skills_enabled {
-            roots.retain(|root| root.scope != SkillScope::System);
-        }
+        let roots = self
+            .skill_roots_for_config(
+                input,
+                repository,
+                repository,
+                &host,
+                Some(&self.empty_remote_roots),
+            )
+            .await;
         let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
         let snapshot = if use_cwd_cache {
             let cache_key = config_skills_cache_key(&roots, &skill_config_rules, input);

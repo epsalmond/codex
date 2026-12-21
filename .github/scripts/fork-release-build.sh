@@ -13,6 +13,7 @@
 #   fork-release-build.sh verify-version VERSION TAG SHA  (run in codex-rs/)
 #   fork-release-build.sh package-archive --repo-root DIR --target TRIPLE \
 #     --version VERSION --stage-dir DIR --archive FILE [--bwrap-bin PATH]
+#     [--exec-server-bin PATH] [--rg-bin PATH]
 #                                                     (run in codex-rs/)
 set -euo pipefail
 
@@ -135,6 +136,7 @@ verify_version() {
 # archive fail before it can be published or installed.
 package_archive() {
   local repo_root="" target="" source_version="" stage="" archive="" bwrap_bin=""
+  local exec_server_bin="" rg_bin=""
   while (($# > 0)); do
     case "$1" in
       --repo-root) repo_root=${2:?--repo-root requires a value}; shift 2 ;;
@@ -143,6 +145,8 @@ package_archive() {
       --stage-dir) stage=${2:?--stage-dir requires a value}; shift 2 ;;
       --archive) archive=${2:?--archive requires a value}; shift 2 ;;
       --bwrap-bin) bwrap_bin=${2:?--bwrap-bin requires a value}; shift 2 ;;
+      --exec-server-bin) exec_server_bin=${2:?--exec-server-bin requires a value}; shift 2 ;;
+      --rg-bin) rg_bin=${2:?--rg-bin requires a value}; shift 2 ;;
       *) die "package-archive: unknown argument: $1" ;;
     esac
   done
@@ -162,17 +166,17 @@ package_archive() {
   if [[ -n "$bwrap_bin" ]]; then
     package_args+=(--bwrap-bin "$bwrap_bin")
   fi
-  python3 "$repo_root/scripts/build_codex_package.py" "${package_args[@]}"
-  install -m 755 docs/shake-bench/scripts/codex-shake-estimate \
-    docs/shake-bench/scripts/shake-savings-estimate.py "$stage/"
-  install -m 644 docs/shake-bench/scripts/pricing_lib.py \
-    docs/shake-bench/pricing.json "$stage/"
-  ln -s bin/codex "$stage/codex"
-  ln -s bin/codex-code-mode-host "$stage/codex-code-mode-host"
-  tar -C "$stage" -czf "$archive" \
-    codex-package.json bin codex-path codex-resources \
-    codex codex-code-mode-host codex-shake-estimate \
-    shake-savings-estimate.py pricing_lib.py pricing.json
+  if [[ -n "$exec_server_bin" ]]; then
+    package_args+=(--exec-server-bin "$exec_server_bin")
+  fi
+  if [[ -n "$rg_bin" ]]; then
+    package_args+=(--rg-bin "$rg_bin")
+  fi
+  CODEX_REPO_ROOT="$repo_root" python3 "$repo_root/scripts/build_codex_package.py" "${package_args[@]}"
+  local legacy_src="$repo_root/codex-rs/docs/shake-bench"
+  install -m 755 "$legacy_src/scripts/codex-shake-estimate" \
+    "$legacy_src/scripts/shake-savings-estimate.py" "$stage/"
+  install -m 644 "$legacy_src/scripts/pricing_lib.py" "$legacy_src/pricing.json" "$stage/"
 
   local required=(
     codex-package.json
@@ -186,6 +190,40 @@ package_archive() {
     pricing_lib.py
     pricing.json
   )
+  # The workflow can package a historical source with the current release
+  # helper. Use the checked-out source to decide which resources it expects.
+  local skill_path=codex-resources/shake-skills/codex-shake-wait-for
+  local skill_src="$repo_root/docs/shake-wait-for"
+  if [[ -f "$repo_root/codex-rs/install-context/src/shake.rs" || -d "$skill_src" ]]; then
+    mkdir -p "$stage/$skill_path/references"
+    install -m 644 "$skill_src/SKILL.md" "$stage/$skill_path/SKILL.md"
+    install -m 644 "$skill_src/references/recipes.md" "$stage/$skill_path/references/recipes.md"
+    required+=("$skill_path/SKILL.md" "$skill_path/references/recipes.md")
+  fi
+  local estimate_path=codex-resources/shake-estimate
+  local estimate_src="$repo_root/docs/shake-bench/estimate"
+  if [[ -f "$repo_root/codex-rs/cli/src/estimate.rs" || -d "$estimate_src" ]]; then
+    local estimate_files=(
+      estimate.py
+      nenpi_contract/__init__.py
+      nenpi_contract/activity_model.py
+      nenpi_contract/command_classification.py
+      nenpi_contract/LICENSE
+    )
+    local file
+    mkdir -p "$stage/$estimate_path/nenpi_contract"
+    for file in "${estimate_files[@]}"; do
+      install -m 644 "$estimate_src/$file" "$stage/$estimate_path/$file"
+      required+=("$estimate_path/$file")
+    done
+  fi
+  ln -s bin/codex "$stage/codex"
+  ln -s bin/codex-code-mode-host "$stage/codex-code-mode-host"
+  tar -C "$stage" -czf "$archive" \
+    codex-package.json bin codex-path codex-resources \
+    codex codex-code-mode-host codex-shake-estimate \
+    shake-savings-estimate.py pricing_lib.py pricing.json
+
   # The package layout needs the bundled bubblewrap sandbox on Linux.
   if [[ "$target" == *linux* ]]; then
     required+=(codex-resources/bwrap)

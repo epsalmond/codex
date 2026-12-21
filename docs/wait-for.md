@@ -44,6 +44,54 @@ turn, at least ten seconds before the earlier command's recorded completion.
 The count covers successful reads and excludes waits, polls and
 still-running results.
 
+## Run a command with a private log
+
+With a Codex Shake build that includes `wait-for run`, run a build or
+watcher once and keep its combined stdout and stderr in a private file.
+The waiter supports Linux and macOS.
+
+```sh
+codex-shake wait-for run -- cargo test -p my-package
+```
+
+Pass the executable and arguments after `--`. The waiter runs them directly
+with stdin closed. For pipelines or shell expansions, pass an explicit
+shell. Use the project’s build wrapper or CI watcher when it already
+provides the needed behavior.
+
+The terminal summary includes the command status, exit code, elapsed time,
+output size and log path. Logs live under
+`${XDG_STATE_HOME:-$HOME/.local/state}/codex-shake/wait-for/`. Read the
+relevant excerpt only when needed and delete retained logs when finished.
+When the state directory is read-only or blocked by the sandbox, the waiter
+uses a private directory under the system temporary directory. The log is
+retained after exit, subject to the system's temporary-file cleanup policy.
+`SIGINT` and `SIGTERM` cancel the command’s owned process group and return
+130 and 143 respectively. Use a supervisor for a command that needs to
+outlive its caller or creates independent process groups.
+
+The child’s exit code is preserved. A signal exit uses 128 plus the signal
+number. The summary labels errors before execution as `launch_error`
+(126, or 127 for a missing executable) and waiter failures as
+`runner_error` (125).
+
+## Optional waiting guidance
+
+A supported interactive session may show a one-time tip. Choose the packaged
+skill or record your preference from another shell.
+
+```sh
+codex-shake wait-for guidance bundled
+codex-shake wait-for guidance existing
+codex-shake wait-for guidance skip
+```
+
+Use `bundled` to include the skill in fresh sessions with bundled skills
+enabled. Use `existing` when your project or personal instructions already
+cover waiting, or `skip` to dismiss the offer. The fork stores your choice
+in its local state directory. The [recipes](shake-wait-for/references/recipes.md)
+cover revision-pinned CI, reviews, merge observation and deployments.
+
 ## Try it with GitHub Actions
 
 With an authenticated [GitHub CLI](https://cli.github.com/), ask the agent
@@ -53,6 +101,7 @@ number with the PR number or workflow run ID.
 ```sh
 gh pr checks 123 --watch
 gh run watch 456789 --exit-status --compact
+codex-shake wait-for run -- gh run watch 456789 --exit-status --compact
 ```
 
 [`gh pr checks --watch`](https://cli.github.com/manual/gh_pr_checks) follows
@@ -117,17 +166,16 @@ examples in a skill or project runbook.
 > automatic delivery is available, continue independent work or end the turn.
 > Verify the final result before proceeding.
 
-## What belongs in a general `wait-for` helper?
+## Choose a status watcher
 
-These proposed modes group external helpers from the sampled setup.
-Codex Shake does not ship these commands.
+For status checks on external services, choose a watcher with the right
+revision and stopping condition. The sampled setup used these helpers.
 
-| Proposed mode            | Existing helpers                                                 | What one invocation should do                                                                               |
-| ------------------------ | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `run -- COMMAND`         | `wait-for-build`                                                 | Run once, save a private log and return the exit code and log path.                                         |
-| `checks` or `run-status` | `wait-for-status gh-checks`, `wait-for-status gh-run`, `ci-logs` | Watch a PR or run, handle pending checks and return a short failure excerpt with the full log location.     |
-| `review` or `pr`         | `wait-for-codex-review`, `pr-monitor`                            | Track the expected commit and return when a review, failed check or changed head needs attention.           |
-| `merged` or `deployed`   | `wait-for-status gh-merge`, deployment watchers                  | Confirm the merge or deployment for the intended revision and distinguish a queued request from completion. |
+| Target | Existing helpers | What to verify |
+| ------ | ---------------- | -------------- |
+| PR checks or workflow run | `gh pr checks --watch`, `gh run watch`, `wait-for-status` | Verify the intended commit and check set. A workflow failure log is available via `gh run view RUN_ID --log-failed`. |
+| Review | `wait-for-codex-review`, `pr-monitor` | Track the expected commit and watch for a review, failed check or changed head. |
+| Merge or deployment | `wait-for-status gh-merge`, project deployment watchers | Confirm the merge or active revision. A queued request is still pending. |
 
 Each mode needs a target, a stopping condition and an explicit result. A
 watcher may retry reads with backoff. Keep the original build, merge or
@@ -205,3 +253,17 @@ median of 65 minutes old. Of the estimated input tokens, 99.37% had been
 cached **when the prior requests ran**. Future cache hits, quota usage, cost
 and time savings require separate measurements. The underlying session
 logs remain private.
+
+## What to compare next
+
+For a controlled comparison, pair runs with the same task, model, and acceptance
+tests. Record whether a child inherits its parent's history, how much rebriefing
+it needs, and total recorded input and output across the tree. The history
+defaults differ at the source revisions below and both are configurable.
+[Codex Shake spawn defaults](https://github.com/epsalmond/codex/blob/c6c14497712f97f097a395d9bd2d279823b8fb8b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs#L244-L257).
+[Upstream spawn defaults](https://github.com/openai/codex/blob/fe973433d0067549b7a9ac483af722466478017d/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs#L239-L252).
+
+Measure cache rebuilds and recovery from Shake separately. Include failed
+parent turns with children still running, and record when the user actually
+gets a complete answer. Comparisons of semantic navigation should use the
+same repository revision and acceptance test.

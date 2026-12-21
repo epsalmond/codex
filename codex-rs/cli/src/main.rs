@@ -7,7 +7,7 @@ use codex_app_server_daemon::BootstrapOptions as AppServerBootstrapOptions;
 use codex_app_server_daemon::LifecycleCommand as AppServerLifecycleCommand;
 use codex_app_server_daemon::RemoteControlMode as AppServerRemoteControlMode;
 use codex_arg0::Arg0DispatchPaths;
-use codex_arg0::arg0_dispatch_or_else;
+use codex_arg0::arg0_dispatch_or_else_with_standalone;
 use codex_cli::cloud_config;
 use codex_cli::read_access_token_from_stdin;
 use codex_cli::read_api_key_from_stdin;
@@ -57,6 +57,7 @@ mod daemon_telemetry;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop_app;
 mod doctor;
+mod estimate;
 #[cfg(test)]
 #[path = "exec_args_tests.rs"]
 mod exec_args_tests;
@@ -75,6 +76,7 @@ mod remote_control_cmd;
 mod sandbox_setup;
 mod sandbox_uninstall;
 mod state_db_recovery;
+mod wait_for;
 #[cfg(not(windows))]
 mod wsl_paths;
 
@@ -193,6 +195,12 @@ enum Subcommand {
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
     Doctor(DoctorCommand),
+
+    /// Run a local command once and retain a private log (Linux and macOS).
+    WaitFor(wait_for::WaitForCli),
+
+    /// Estimate repeated checks, process delivery and context reduction from local rollouts.
+    Estimate(estimate::EstimateCli),
 
     /// Run commands within a Codex-provided sandbox.
     Sandbox(SandboxCommand),
@@ -1178,25 +1186,63 @@ fn main() -> anyhow::Result<()> {
     // arg0_dispatch strips the credential before any helpers or threads start.
     let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
-    arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if std::env::args_os().nth(1).as_deref()
-            == Some(std::ffi::OsStr::new("--codex-run-as-sandbox-launcher"))
-        {
-            anyhow::ensure!(
-                std::env::args_os().len() == 2,
-                "--codex-run-as-sandbox-launcher does not accept additional arguments"
-            );
-            return codex_cli::shared_sandbox_launcher::run(arg0_paths.codex_linux_sandbox_exe)
-                .await;
+    arg0_dispatch_or_else_with_standalone(
+        standalone_command,
+        move |arg0_paths: Arg0DispatchPaths| async move {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if std::env::args_os().nth(1).as_deref()
+                == Some(std::ffi::OsStr::new("--codex-run-as-sandbox-launcher"))
+            {
+                anyhow::ensure!(
+                    std::env::args_os().len() == 2,
+                    "--codex-run-as-sandbox-launcher does not accept additional arguments"
+                );
+                return codex_cli::shared_sandbox_launcher::run(arg0_paths.codex_linux_sandbox_exe)
+                    .await;
+            }
+            // Finish polling the large subcommand dispatcher before polling interactive TUI events.
+            let dispatch = dispatch_cli(arg0_paths, remote_control_disabled, resume_token);
+            if let Some(tui) = Box::pin(dispatch).await? {
+                tui.await?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn standalone_command() -> Option<anyhow::Result<()>> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("wait-for") => {
+            return Some(wait_for::WaitForCli::parse_from(std::env::args_os().skip(1)).run());
         }
-        // Finish polling the large subcommand dispatcher before polling interactive TUI events.
-        let dispatch = dispatch_cli(arg0_paths, remote_control_disabled, resume_token);
-        if let Some(tui) = Box::pin(dispatch).await? {
-            tui.await?;
+        Some("estimate") => {
+            return Some(estimate::EstimateCli::parse_from(std::env::args_os().skip(1)).run());
         }
-        Ok(())
-    })
+        _ => {}
+    }
+    // Let clap distinguish the standalone subcommand from a prompt or option
+    // value with the same spelling. Other commands keep their usual startup.
+    if args
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "wait-for" || arg == "estimate")
+        && let Ok(parsed) = MultitoolCli::try_parse_from(std::env::args_os())
+    {
+        match parsed.subcommand {
+            Some(Subcommand::WaitFor(_)) => reject_standalone_options("wait-for"),
+            Some(Subcommand::Estimate(_)) => reject_standalone_options("estimate"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn reject_standalone_options(name: &str) -> ! {
+    clap::Error::raw(
+        clap::error::ErrorKind::UnknownArgument,
+        format!("run `codex-shake {name}` without global options"),
+    )
+    .exit()
 }
 
 // ProxyCommand needs to send EOF to OpenSSH while it can still read stdin.
@@ -1302,6 +1348,8 @@ async fn dispatch_cli(
     };
     let open_agents_overview = matches!(&subcommand, Some(Subcommand::Agents(_)));
     match subcommand {
+        Some(Subcommand::WaitFor(_)) => reject_standalone_options("wait-for"),
+        Some(Subcommand::Estimate(_)) => reject_standalone_options("estimate"),
         None | Some(Subcommand::Agents(_)) => {
             prepend_config_flags(
                 &mut interactive.config_overrides,
@@ -2607,6 +2655,8 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::Logout(_)) => Some("logout"),
         Some(Subcommand::Completion(_)) => Some("completion"),
         Some(Subcommand::Update(_)) => Some("update"),
+        Some(Subcommand::WaitFor(_)) => Some("wait-for"),
+        Some(Subcommand::Estimate(_)) => Some("estimate"),
         Some(Subcommand::Sandbox(_)) => Some("sandbox"),
         Some(Subcommand::Debug(_)) => Some("debug"),
         Some(Subcommand::Execpolicy(_)) => Some("execpolicy"),
