@@ -30,7 +30,10 @@ async fn getting_started_disappears_on_first_submission() -> Result<()> {
             task_tools_available: false,
         };
         assert!(app.chat_widget.mark_fresh_task(&started));
-        assert_eq!(app.chat_widget.wait_for_guidance_tip_enabled(), show_tooltips);
+        assert_eq!(
+            app.chat_widget.wait_for_guidance_tip_enabled(),
+            show_tooltips
+        );
         app.chat_widget.handle_thread_session(started.session);
         app.chat_widget
             .restore_user_message_to_composer(input.into());
