@@ -359,8 +359,9 @@ def overlaps(left, right):
             j += 1
 
 
-def records_for_roots(roots, coverage):
+def records_for_roots(roots, coverage, start):
     chosen = {}
+    ranks = {}
     for root in roots:
         paths = sorted(root.rglob("rollout-*.jsonl*"))
         for path in paths:
@@ -385,13 +386,16 @@ def records_for_roots(roots, coverage):
             coverage["files_read"] += 1
             if path.suffix in (".gz", ".zst"):
                 coverage["compressed_files_read"] += 1
-            current = chosen.get(thread.owner)
-            if current:
+            current = ranks.get(thread.owner)
+            if current is not None:
                 coverage["duplicate_thread_files_skipped"] += 1
             # Copies can be point-in-time snapshots. Keep the newest event stream,
-            # with a more complete usage set winning ties. Avoid merging replays.
-            if current is None or (thread.latest, len(thread.usage)) > (current.latest, len(current.usage)):
-                chosen[thread.owner] = thread
+            # with a more complete typed usage set winning ties. Avoid merging replays.
+            rank = (thread.latest, not thread.legacy, len(thread.usage))
+            if current is None or rank > current:
+                ranks[thread.owner] = rank
+                if thread.latest >= start:
+                    chosen[thread.owner] = thread
     return chosen.values()
 
 
@@ -671,8 +675,8 @@ def build_report(homes, start, end):
             defaultdict(list), zeroes((*SHAKE_FIELDS, *("markers_" + kind for kind in SHAKE_MARKERS.values()))),
             zeroes(("prompt_groups_with_candidate", "largest_candidate_input_drop_tokens")),
         )
-    for thread in records_for_roots(roots, coverage):
-        if thread.latest < start or not any(
+    for thread in records_for_roots(roots, coverage, start):
+        if not any(
             start <= moment < end for moment in chain(
                 (sample.time for sample in thread.usage.values()),
                 (row[0] for row in thread.turns.values()), (row[1] for row in thread.commands.values()),
