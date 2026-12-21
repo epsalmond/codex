@@ -124,9 +124,18 @@ async fn interrupted_native_injections_recover_in_delivery_order() {
             .await;
     }
 
-    let turn = session.active_turn.lock().await.take().expect("active turn");
+    let turn = session
+        .active_turn
+        .lock()
+        .await
+        .take()
+        .expect("active turn");
     session
-        .record_pending_agent_mail(&turn_context, &turn, /*save_attached_injections*/ false)
+        .record_pending_agent_mail(
+            &turn_context,
+            &turn,
+            /*save_attached_injections*/ false,
+        )
         .await;
 
     let history = session.clone_history().await;
