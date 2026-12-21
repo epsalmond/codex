@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import UTC, datetime
 import gzip
 import json
@@ -10,7 +11,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from estimate import MINUTE, build_report, simulate
+from estimate import MINUTE, build_report, read_transcript, simulate
 from nenpi_contract.command_classification import classify_steps
 
 NOW = 1_800_000_000_000
@@ -73,6 +74,12 @@ def command_item(minute, seconds, call_id="private-call", process_id="private-pr
                            duration=dict(secs=seconds, nanos=0), exit_code=0))
 
 
+def user_item(minute, identifier, *, turn="turn-A", owner="private-root", text="synthetic prompt"):
+    return event("item_completed", minute, thread_id=owner, turn_id=turn,
+                 completed_at_ms=NOW + round(minute * MINUTE),
+                 item=dict(type="UserMessage", id=identifier, content=[dict(type="text", text=text)]))
+
+
 def write(home, records, name="rollout-test.jsonl", archive=False):
     folder = home / ("archived_sessions" if archive else "sessions") / "2000"
     folder.mkdir(parents=True, exist_ok=True)
@@ -101,6 +108,126 @@ class EstimateTests(unittest.TestCase):
             with self.subTest(case=case.get("id")):
                 self.assertEqual(classify_steps(case["steps"], **(fixture["defaults"] | case.get("options", {}))),
                                  case["expect"])
+
+    def test_cell_coverage_counts_unique_deliveries_in_selected_thread_and_window(self):
+        cell = {"kind": "cell"}
+        partial = [meta(), delivery(1, identifier="losing-copy", **cell)]
+        write(self.home, partial)
+        write(self.home, [
+            meta(), delivery(-1, identifier="before", **cell),
+            delivery(1, identifier="shared", **cell), delivery(2, identifier="shared", **cell),
+            delivery(3, identifier="shared"),
+            delivery(4, identifier="foreign", owner="another-owner", **cell),
+            row("compacted", 5, {"replacement_history": [delivery(5, identifier="nested", **cell)]}),
+            delivery(30, identifier="exclusive-end", **cell),
+        ], "rollout-latest.jsonl.gz", archive=True)
+        write(self.home, [meta("another-owner"), delivery(2, identifier="shared", owner="another-owner", **cell)],
+              "rollout-another-owner.jsonl")
+        report = self.report()
+        self.assertEqual(report["coverage"]["cell_deliveries_excluded"], 2)
+        self.assertEqual(report["by_owner"]["root"]["observed_process_completion"]["process_deliveries"], 1)
+
+    def test_intervening_raw_patch_and_dynamic_code_mode_write_reset_checks(self):
+        for name, value in [("apply_patch", "*** Begin Patch"),
+                            ("exec", "await tools.apply_patch(patchText);"),
+                            ("exec", "await tools.apply_patch({patch: patchText});")]:
+            with self.subTest(value=value):
+                write(self.home, [
+                    meta(), event("task_started", 0, turn_id="turn-A"),
+                    call(1, "first"), usage(1), result(1.1, "first"),
+                    call(2, "second"), usage(2), result(2.1, "second"),
+                    row("response_item", 3, dict(type="custom_tool_call", call_id="write", name=name, input=value)),
+                    usage(3), result(3.1, "write", code=True),
+                    call(4, "third"), usage(4), result(4.1, "third"),
+                ])
+                self.assertEqual(self.report()["by_owner"]["root"]["observed_checks"]["pure_poll_responses"], 0)
+
+    def test_only_distinct_model_responses_establish_repetition(self):
+        records = [meta(), event("task_started", 0, turn_id="turn-A")]
+        for minute in range(1, 4):
+            identifiers = [f"call-{minute}-{n}" for n in range(3)]
+            records.extend([*(call(minute, identifier) for identifier in identifiers), usage(minute),
+                            *(result(minute + 0.1, identifier) for identifier in identifiers)])
+        write(self.home, records)
+        checks = self.report()["by_owner"]["root"]["observed_checks"]
+        self.assertEqual(checks["pure_poll_responses"], 1)
+        self.assertEqual(checks["mixed_responses"], 0)
+        for record in records:
+            payload = record["payload"]
+            if payload.get("type") == "function_call_output" and payload.get("call_id") == "call-1-2":
+                payload["output"] = "completed"
+        write(self.home, records)
+        checks = self.report()["by_owner"]["root"]["observed_checks"]
+        self.assertEqual(checks["pure_poll_responses"], 0)
+        self.assertEqual(checks["watch_responses"], 1)
+
+    def test_orphan_batch_does_not_attach_to_next_usage_after_turn_context(self):
+        write(self.home, [
+            meta(), event("task_started", 0, turn_id="turn-A"),
+            call(1, "first"), usage(1), result(1.1, "first"),
+            call(2, "second"), usage(2), result(2.1, "second"),
+            call(3, "orphan"), row("turn_context", 3.1, {"turn_id": "turn-A"}),
+            usage(4), result(4.1, "orphan"),
+        ])
+        report = self.report()
+        self.assertEqual(report["by_owner"]["root"]["observed_checks"]["pure_poll_responses"], 0)
+        self.assertEqual(report["coverage"]["unmatched_tool_batches"], 1)
+
+    def test_native_model_tools_make_a_check_response_mixed(self):
+        for kind in ("web_search_call", "tool_search_call", "image_generation_call", "agent_message"):
+            with self.subTest(kind=kind):
+                write(self.home, [
+                    meta(), event("task_started", 0, turn_id="turn-A"),
+                    call(1, "first"), usage(1), result(1.1, "first"),
+                    call(2, "second"), usage(2), result(2.1, "second"),
+                    call(3, "third"), row("response_item", 3, {"type": kind}),
+                    usage(3), result(3.1, "third"),
+                ])
+                checks = self.report()["by_owner"]["root"]["observed_checks"]
+                self.assertEqual(checks["pure_poll_responses"], 0)
+                self.assertEqual(checks["mixed_responses"], 1)
+
+    def test_paginated_user_messages_split_three_prompts_and_deduplicate_legacy(self):
+        records = [meta()]
+        for minute in range(1, 4):
+            turn = f"turn-{minute}"
+            records.extend([event("task_started", minute, turn_id=turn),
+                            user_item(minute, turn, turn=turn),
+                            event("user_message", minute + 0.001, message="synthetic prompt"),
+                            call(minute + 0.01, turn), usage(minute + 0.01, turn=turn),
+                            result(minute + 0.02, turn), event("task_complete", minute + 0.03, turn_id=turn)])
+        thread = read_transcript(map(json.dumps, records), Counter())
+        self.assertEqual(len(thread.user_inputs), 3)
+        write(self.home, [record for record in records if record["payload"].get("type") != "user_message"])
+        self.assertEqual(self.report()["by_owner"]["root"]["observed_checks"]["pure_poll_responses"], 0)
+
+    def test_paginated_user_input_interrupts_only_owned_wake_and_shake(self):
+        records = [
+            meta(), event("task_started", -2, turn_id="turn-A"), usage(-1),
+            event("task_complete", 0, turn_id="turn-A"),
+            command_item(13, 15 * 60), event("task_started", 13.001, turn_id="turn-B"),
+            user_item(13.0015, "first", turn="turn-B", owner="another-owner"),
+            delivery(13.002), usage(13.01, turn="turn-B"),
+            row("compacted", 14, {"message": "[shake] context reduced surgically (automatic)"}),
+            user_item(14.01, "second", turn="turn-B", owner="another-owner"),
+            usage(15, turn="turn-B", tokens=4000), event("task_complete", 16, turn_id="turn-B"),
+        ]
+        write(self.home, records)
+        report = self.report()["by_owner"]["root"]
+        self.assertEqual(report["observed_wake_timing"]["delivery_ms"]["count"], 1)
+        self.assertEqual(report["applied_shake"]["comparable_pairs"], 1)
+        for record in records:
+            if record["payload"].get("thread_id") == "another-owner":
+                record["payload"]["thread_id"] = "private-root"
+        write(self.home, records)
+        report = self.report()["by_owner"]["root"]
+        self.assertEqual(report["observed_wake_timing"]["delivery_ms"]["count"], 0)
+        self.assertEqual(report["applied_shake"]["ambiguous_pair"], 1)
+
+    def test_invalid_deflate_block_is_unreadable(self):
+        path = write(self.home, [], "rollout-corrupt.jsonl.gz")
+        path.write_bytes(bytes.fromhex("1f8b08000000000000ff07"))
+        self.assertEqual(self.report()["coverage"]["files_unreadable"], 1)
 
     def test_counts_each_response_once_and_discards_foreign_and_replayed_steps(self):
         records = [meta(), event("task_started", -20, turn_id="turn-A")]

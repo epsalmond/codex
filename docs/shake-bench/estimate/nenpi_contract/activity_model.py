@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from .command_classification import Step, tool_leaf, tool_step
+from .command_classification import Step, WRITE_TOOLS, tool_leaf, tool_step
 
 
 _JS_TOKEN = re.compile(
@@ -109,6 +109,10 @@ class ProjectedOperation:
     step: Step
 
 
+def unknown_tool_step(name):
+    return Step(write=tool_leaf(name) in WRITE_TOOLS)
+
+
 def exec_operations(code):
     if not isinstance(code, str):
         return [ProjectedOperation(Step())]
@@ -117,14 +121,14 @@ def exec_operations(code):
     for i in range(len(tokens) - 3):
         if tokens[i:i+2] != ["tools", "."] or tokens[i+3] != "(":
             continue
+        name = tokens[i+2]
         opening = i + 4
         if opening >= len(tokens) or tokens[opening] != "{":
-            found.append(ProjectedOperation(Step()))
+            found.append(ProjectedOperation(unknown_tool_step(name)))
             continue
         args, names, uncertain = _object_properties(tokens, opening, numbers=True)
         if uncertain or any(key not in args for key in names):
-            found.append(ProjectedOperation(Step()))
+            found.append(ProjectedOperation(unknown_tool_step(name)))
         else:
-            name = tokens[i+2]
             found.append(ProjectedOperation(tool_step(name, args)))
     return found or [ProjectedOperation(Step())]

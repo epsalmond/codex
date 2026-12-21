@@ -23,18 +23,20 @@ enables zstd reads. Unsupported files and missing joins are counted. Recent
 rollouts can contain richer events than older ones. A missing match or zero
 observations may reflect incomplete history.
 
-- **Observed repeated checks** use the pinned Nenpi classification rules
-  within a thread and prompt group. Each flagged response belongs to one
-  category. Pure polls compare earlier matching results, watches show repeat
-  checks with changing or unavailable results, and mixed responses include
-  other tool work or assistant text. Legacy token counters can provide a
-  narrower, explicitly counted fallback when per-response usage is absent.
+- **Heuristic repeated-check flags** use the pinned Nenpi classifier within a
+  thread and prompt group. A `pure_poll` flag means the last two matching
+  results agreed. A `watch` flag means earlier results varied or were
+  unavailable. A mixed response includes other work or multiple kinds of
+  flags. Repeated reads can be legitimate. The flags describe recorded
+  behavior and cannot establish why a call ran or what a different workflow
+  would save.
 - **Observed process delivery and wake latency** match the owning thread,
   launch turn, call and process, and exclude cell messages. The estimate reads
   command items in paginated rollouts and compatible older completion events,
   counting a command once when both formats record the same identity. Wake
   latency requires an idle interval of at least five minutes and a subsequent
-  turn without intervening user input. The clock starts at recorded command
+  turn without intervening user input. Coverage counts unique Code Mode cell
+  messages in the selected window. The clock starts at recorded command
   completion, after cleanup, and stops at the named record in the rollout.
 - **Hypothetical check cadence** tests 1, 5, 10 and 60 minutes between checks.
   It uses periods when matched commands were running and their owners were
@@ -74,3 +76,11 @@ are from Nenpi commit `0d9b97d4fb4251283824609a4cab11f5d7d47107`.
 `nenpi_contract/activity_model.py` adapts the literal Code Mode reader from
 Nenpi's `tool_activity.py` and `activity_model.py`. The release package
 includes the [MIT licence](nenpi_contract/LICENSE).
+
+This estimator supports Codex rollouts and uses a separate response-attribution
+policy. Each earlier model response contributes at most one match for a target.
+A response containing a write clears its check history because tool order
+within a response may be ambiguous. Unattributed tool batches are excluded.
+Code Mode projection uses literal calls and treats unrecognized arguments as
+unknown. Legacy token counters provide a narrower fallback when per-response
+usage is absent. The resulting totals can differ from Nenpi's full reports.

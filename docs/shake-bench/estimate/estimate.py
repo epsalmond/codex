@@ -19,12 +19,21 @@ import os
 from pathlib import Path
 import re
 from statistics import median
+import zlib
 
 # With Python -I the script directory is intentionally absent from sys.path.
 # Import only our packaged, pinned normalization contract from this directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nenpi_contract.activity_model import exec_operations
-from nenpi_contract.command_classification import Step, classify, merge_steps, result_key, tool_step
+from nenpi_contract.activity_model import exec_operations, unknown_tool_step
+from nenpi_contract.command_classification import (
+    Step,
+    THRESHOLD,
+    WINDOW_STEPS,
+    _judge,
+    merge_steps,
+    result_key,
+    tool_step,
+)
 
 CADENCES = (1, 5, 10, 60)
 MINUTE = 60_000
@@ -35,6 +44,7 @@ STUB_TOKENS = 120
 MIN_OUTPUT_TOKENS = 512
 CALLS = {"custom_tool_call", "function_call", "local_shell_call"}
 OUTPUTS = {f"{call}_output" for call in CALLS}
+OTHER_MODEL_WORK = {"agent_message", "tool_search_call", "web_search_call", "image_generation_call"}
 SHAKE_MARKERS = {
     " (automatic, cold resume)": "automatic_cold_resume",
     " (automatic, escalated)": "automatic_escalated",
@@ -83,6 +93,7 @@ class Thread:
     turns: dict = field(default_factory=dict)
     commands: dict = field(default_factory=dict)
     deliveries: dict = field(default_factory=dict)
+    cells: dict = field(default_factory=dict)
     results: dict = field(default_factory=dict)
     result_tokens: dict = field(default_factory=dict)
     user_inputs: list = field(default_factory=list)
@@ -118,26 +129,26 @@ class UnsupportedCompression(Exception):
 
 def parse_command_step(payload, cwd):
     name = payload.get("name", "local_shell_call")
-    if payload.get("type") == "local_shell_call":
-        action = object_fields(payload.get("action"))
-        nested = object_fields(action.get("exec"))
-        return tool_step("local_shell_call", nested or action, cwd), False
     if not isinstance(name, str):
         return Step(), True
-    if payload.get("type") == "custom_tool_call" and name.split(".")[-1] == "exec":
-        ops = exec_operations(payload.get("input"))
-        return merge_steps([operation.step for operation in ops]), len(ops) > 1
-    values = payload.get("arguments", payload.get("input", payload.get("action", {})))
-    if isinstance(values, str):
-        try:
+    try:
+        if payload.get("type") == "local_shell_call":
+            action = object_fields(payload.get("action"))
+            nested = object_fields(action.get("exec"))
+            return tool_step("local_shell_call", nested or action, cwd), False
+        if payload.get("type") == "custom_tool_call" and name.split(".")[-1] == "exec":
+            ops = exec_operations(payload.get("input"))
+            return merge_steps([operation.step for operation in ops]), len(ops) > 1
+        values = payload.get("arguments", payload.get("input", payload.get("action")))
+        if isinstance(values, str):
             values = json.loads(values)
-        except ValueError:
-            return Step(), True
-    if not isinstance(values, dict):
-        return Step(), True
-    if any(values.get(key) is not None and not isinstance(values[key], str) for key in ("cwd", "workdir")):
-        return Step(), True
-    return tool_step(name, values, cwd), False
+        if isinstance(values, dict) and all(
+            values.get(key) is None or isinstance(values[key], str) for key in ("cwd", "workdir")
+        ):
+            return tool_step(name, values, cwd), False
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        pass
+    return unknown_tool_step(name), True
 
 
 def response_text(payload):
@@ -178,6 +189,21 @@ def record_command(commands, turn, call, command, completed_at, coverage):
         commands.setdefault(key, (start, end))
 
 
+def user_event(item, canonical, payload, turn, owner, moment):
+    if item == "user_message":
+        return moment, turn, payload.get("message"), payload.get("client_id"), None
+    if canonical.get("type") == "UserMessage" and payload.get("thread_id") == owner:
+        content = canonical.get("content")
+        text = "".join(
+            part["text"]
+            for part in map(object_fields, content if isinstance(content, list) else [])
+            if part.get("type") == "text" and isinstance(part.get("text"), str)
+        )
+        return (integer(payload.get("completed_at_ms")) or moment, payload.get("turn_id"),
+                text, canonical.get("client_id"), canonical.get("id"))
+    return None
+
+
 def read_transcript(source, coverage):
     thread = None
     cwd = ""
@@ -191,6 +217,8 @@ def read_transcript(source, coverage):
     legacy_commands = {}
     legacy_total = None
     ordinals = set()
+    user_ids = set()
+    last_user = None
     for raw in source:
         try:
             record = object_fields(json.loads(raw))
@@ -234,22 +262,40 @@ def read_transcript(source, coverage):
                 if suffix in SHAKE_MARKERS:
                     thread.shakes.append((moment, group, SHAKE_MARKERS[suffix]))
             group, steps, saw_output, mixed = group + 1, {}, False, False
+            last_user = None
             continue
         if kind == "event_msg":
             turn_id = payload.get("turn_id")
+            canonical = object_fields(payload.get("item")) if item == "item_completed" else {}
             if item in ("task_started", "turn_started") and isinstance(turn_id, str):
                 turn = turn_id
                 thread.turns.setdefault(turn, [moment, None])
                 steps, saw_output, mixed = {}, False, False
+                last_user = None
             elif item in ("task_complete", "turn_complete", "turn_aborted") and isinstance(turn_id, str):
                 interval = thread.turns.get(turn_id)
                 if interval is not None and interval[1] is None:
                     interval[1] = moment
                 if turn_id == turn:
                     turn, steps, saw_output, mixed = "", {}, False, False
-            elif item == "user_message":
-                thread.user_inputs.append(moment)
-                group += 1
+                    last_user = None
+            elif user := user_event(item, canonical, payload, turn, thread.owner, moment):
+                when, user_turn, text, client_id, item_id = user
+                identities = {(kind, value) for kind, value in (("client", client_id), ("item", item_id))
+                              if isinstance(value, str) and value}
+                previous_format = "item_completed" if item == "user_message" else "user_message"
+                # Older copies may carry both representations with no client ID.
+                # Pair consecutive equivalent inputs within a turn.
+                if last_user == (previous_format, user_turn, text):
+                    thread.user_inputs[-1] = min(thread.user_inputs[-1], when)
+                    last_user = None
+                elif not user_ids.intersection(identities):
+                    thread.user_inputs.append(when)
+                    group += 1
+                    coverage["unmatched_tool_batches"] += bool(steps)
+                    steps, saw_output, mixed = {}, False, False
+                    last_user = (item, user_turn, text)
+                user_ids.update(identities)
             elif item == "token_count":
                 info = object_fields(payload.get("info"))
                 total = object_fields(info.get("total_token_usage"))
@@ -260,18 +306,19 @@ def read_transcript(source, coverage):
                     if candidate is not None and (steps or mixed):
                         legacy[(ordinal, moment, len(legacy))] = candidate
                         steps, saw_output, mixed = {}, False, False
+                        last_user = None
                 if None not in counters:
                     legacy_total = counters
             elif item == "exec_command_end":
                 record_command(legacy_commands, turn_id, payload.get("call_id"), payload,
                                payload.get("completed_at_ms"), coverage)
-            elif item == "item_completed":
-                command = object_fields(payload.get("item"))
-                if command.get("type") == "CommandExecution" and payload.get("thread_id") == thread.owner:
-                    record_command(thread.commands, turn_id, command.get("id"), command,
-                                   payload.get("completed_at_ms"), coverage)
+            elif canonical.get("type") == "CommandExecution" and payload.get("thread_id") == thread.owner:
+                record_command(thread.commands, turn_id, canonical.get("id"), canonical,
+                               payload.get("completed_at_ms"), coverage)
             continue
         if kind == "turn_context":
+            coverage["unmatched_tool_batches"] += bool(steps)
+            steps, saw_output, mixed = {}, False, False
             continue
         if kind == "token_usage_record":
             response = payload.get("response_id")
@@ -286,21 +333,20 @@ def read_transcript(source, coverage):
                     thread.usage.setdefault(response, sample)
             if usage_turn == turn:
                 steps, saw_output, mixed = {}, False, False
+                last_user = None
             continue
         if kind != "response_item":
             continue
-        call_id = payload.get("call_id", payload.get("id"))
+        call_id = payload.get("call_id") or payload.get("id")
         if isinstance(item, str) and item in CALLS and isinstance(call_id, str):
             if saw_output:
                 # A prior tool response without recorded usage is ambiguous.
                 coverage["unmatched_tool_batches"] += bool(steps)
                 steps, saw_output, mixed = {}, False, False
-            try:
-                step, is_mixed = parse_command_step(payload, cwd)
-            except (ValueError, TypeError, RecursionError, OverflowError):
-                step, is_mixed = Step(), True
+            step, is_mixed = parse_command_step(payload, cwd)
             steps.setdefault(call_id, step)
             mixed |= is_mixed
+            last_user = None
         elif isinstance(item, str) and item in OUTPUTS and isinstance(call_id, str):
             output = payload.get("output")
             try:
@@ -311,11 +357,15 @@ def read_transcript(source, coverage):
             except (ValueError, TypeError, RecursionError, OverflowError):
                 coverage["unreadable_tool_results"] += 1
             saw_output = bool(steps)
+        elif isinstance(item, str) and item in OTHER_MODEL_WORK:
+            mixed = True
+            last_user = None
         elif item == "message":
             role = payload.get("role")
             for text in response_text(payload):
                 if role == "assistant" and text.strip():
                     mixed = True
+                    last_user = None
                 if role == "user" and text.startswith("<async_tool_completion>"):
                     parse_delivery(thread, text, moment, turn, coverage)
     if thread is not None:
@@ -335,17 +385,18 @@ def parse_delivery(thread, text, moment, turn, coverage):
     if metadata.get("owner") != thread.owner:
         coverage["foreign_deliveries_skipped"] += 1
         return
-    if metadata.get("kind") == "cell":
-        coverage["cell_deliveries_excluded"] += 1
+    identifier = metadata.get("id")
+    if metadata.get("kind") == "cell" and identifier:
+        thread.cells.setdefault(identifier, moment)
         return
     key = tuple(metadata.get(name) for name in ("turn", "call", "process"))
-    if metadata.get("kind") != "process" or not metadata.get("id") or not all(key):
+    if metadata.get("kind") != "process" or not identifier or not all(key):
         coverage["unknown_delivery_format"] += 1
         return
-    if metadata["id"] in thread.deliveries:
+    if identifier in thread.deliveries:
         coverage["duplicate_delivery_ids_skipped"] += 1
         return
-    thread.deliveries[metadata["id"]] = (key, moment, turn)
+    thread.deliveries[identifier] = (key, moment, turn)
 
 def merged_ranges(intervals):
     ranges = []
@@ -389,7 +440,7 @@ def records_for_roots(roots, coverage, start):
             except UnsupportedCompression:
                 coverage["zstd_files_not_read"] += 1
                 continue
-            except (OSError, UnicodeError, EOFError):
+            except (OSError, UnicodeError, EOFError, zlib.error):
                 coverage["files_unreadable"] += 1
                 continue
             if thread is None:
@@ -411,37 +462,56 @@ def records_for_roots(roots, coverage, start):
     return chosen.values()
 
 
+def batch_history(steps):
+    """Keep at most one occurrence per signature and recipe target in a response."""
+    signatures = {}
+    recipes = set()
+    history = []
+    for step in steps:
+        if step.signature:
+            original = signatures.setdefault(step.signature, len(history))
+            if original < len(history):
+                if history[original].result != step.result:
+                    history[original] = replace(history[original], result=None)
+                step = replace(step, signature="")
+        if step.family:
+            target = (step.family, step.source)
+            if target in recipes:
+                step = replace(step, family="", source="")
+            recipes.add(target)
+        history.append(step)
+    return history
+
+
 def measure_checks(thread, usage, start, end, rows):
-    groups = defaultdict(list)
+    groups = defaultdict(lambda: deque(maxlen=WINDOW_STEPS))
     for sample in usage:
-        groups[sample.group].extend(
-            (sample, replace(step, result=thread.results.get(call_id)))
-            for call_id, step in sample.steps.items()
-        )
-    for series in groups.values():
-        votes = defaultdict(list)
-        verdicts = classify([step for _, step in series])
-        for (sample, _), verdict in zip(series, verdicts):
-            votes[sample.time, id(sample)].append(verdict)
-        for sample, _ in series:
-            verdicts = votes.pop((sample.time, id(sample)), None)
-            if not verdicts or not start <= sample.time < end:
-                continue
-            checks = [verdict.kind for verdict in verdicts if verdict.polling]
-            if not checks:
-                if any(verdict.recipe_id for verdict in verdicts):
-                    rows["recipe_only_responses"] += 1
-                continue
-            if sample.mixed or len(checks) < len(verdicts) or len(set(checks)) > 1:
-                category = "mixed"
-            else:
-                category = checks[0]
-            rows[category + "_responses"] += 1
-            rows[category + "_input_tokens"] += sample.tokens
-            if sample.cached is None:
-                rows[category + "_unknown_cache_responses"] += 1
-            else:
-                rows[category + "_cached_input_tokens"] += sample.cached
+        if not sample.steps:
+            continue
+        recent = groups[sample.group]
+        batch = [replace(step, result=thread.results.get(call_id)) for call_id, step in sample.steps.items()]
+        if any(step.write for step in batch):
+            recent.clear()
+            continue
+        verdicts = [_judge(step, recent, THRESHOLD) for step in batch]
+        recent.extend(batch_history(batch))
+        if not start <= sample.time < end:
+            continue
+        checks = [verdict.kind for verdict in verdicts if verdict.polling]
+        if not checks:
+            if any(verdict.recipe_id for verdict in verdicts):
+                rows["recipe_only_responses"] += 1
+            continue
+        if sample.mixed or len(checks) < len(verdicts) or len(set(checks)) > 1:
+            category = "mixed"
+        else:
+            category = checks[0]
+        rows[category + "_responses"] += 1
+        rows[category + "_input_tokens"] += sample.tokens
+        if sample.cached is None:
+            rows[category + "_unknown_cache_responses"] += 1
+        else:
+            rows[category + "_cached_input_tokens"] += sample.cached
 
 
 def first_after(times, moment):
@@ -654,8 +724,8 @@ SHAKE_FIELDS = ("unpaired", "ambiguous_pair", "comparable_pairs", "pairs_without
                 "pairs_with_read_count_proxy", "extra_uncached_input_tokens", "post_shake_calls",
                 "equal_weight_payback_reached")
 ASSUMPTIONS = (
-    "A repeated-check verdict uses the pinned Nenpi threshold of 3 and lookback of 30 tool calls within one owner and prompt group. Mixed responses include other tool work or assistant text.",
-    "Process delivery counts exclude Code Mode cell messages. Wake timing requires an owned command end, five minutes immediately between turns, and a following turn without a user message.",
+    "Repeated-check flags use Nenpi's signatures, a threshold of 3 distinct responses and a lookback of 30 normalized tool calls per owner and prompt group. Mixed flags include responses with other work. Repeated reads can be legitimate.",
+    "Process delivery counts exclude Code Mode cell messages. Coverage counts unique cell deliveries in the window. Wake timing requires an owned command end, five minutes immediately between turns, and a following turn without a user message.",
     "Cadence alternatives use only matched commands finishing in the window. They union overlaps per owner and count checks strictly before each idle wait ends. Prior input includes cached tokens.",
     "Applied Shake pairs use adjacent recorded inputs in the same prompt and model. The illustrative payback compares one extra uncached token with one avoided input token, and assumes cold-resume cache expiry.",
     "Potential context reduction estimates output size at four characters per token and protects 16,000 recent tokens. Outputs below 512 tokens are ignored. Eligible outputs become 120-token placeholders.",
@@ -688,11 +758,13 @@ def build_report(homes, start, end):
             zeroes(("prompt_groups_with_candidate", "largest_candidate_input_drop_tokens")),
         )
     for thread in records_for_roots(roots, coverage, start):
+        coverage["cell_deliveries_excluded"] += sum(start <= moment < end for moment in thread.cells.values())
         if not any(
             start <= moment < end for moment in chain(
                 (sample.time for sample in thread.usage.values()),
                 (row[0] for row in thread.turns.values()), (row[1] for row in thread.commands.values()),
-                (row[1] for row in thread.deliveries.values()), (row[0] for row in thread.shakes),
+                (row[1] for row in thread.deliveries.values()), thread.cells.values(),
+                (row[0] for row in thread.shakes),
             )
         ):
             continue
@@ -731,7 +803,7 @@ def print_text(report):
     print("\nCoverage")
     for key, value in report["coverage"].items():
         print(f"  {key.replace('_', ' ')} = {value:,}")
-    labels = {"observed_checks": "Observed repeated checks", "observed_process_completion": "Observed process completion",
+    labels = {"observed_checks": "Heuristic repeated-check flags", "observed_process_completion": "Observed process completion",
               "observed_wake_timing": "Observed wake timing (ms)", "hypothetical_cadence": "Hypothetical request cadence",
               "applied_shake": "Applied Shake and illustrative payback", "potential_context_reduction": "Potential context reduction"}
     for role, results in report["by_owner"].items():

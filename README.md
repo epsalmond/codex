@@ -33,8 +33,8 @@ or newer on PATH, run:
 codex-shake estimate --since 7d
 ```
 
-The command reads local session files for the selected profile and prints
-separate counts for repeated checks, automatic deliveries, possible polling
+The command reads local session files for the selected profile. It reports
+heuristic repeated-check flags, automatic deliveries, hypothetical polling
 cadences, and context reduction. Use `--json` for a shareable aggregate.
 Older fork builds may ship the [threshold
 simulator](docs/shake-bench/estimate/README.md#legacy-threshold-simulator)
