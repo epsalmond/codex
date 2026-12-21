@@ -257,3 +257,52 @@ async fn non_tty_watcher_delivers_status_with_and_without_automatic_completion()
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uses_a_private_temp_log_when_state_is_read_only() -> Result<()> {
+    let fixture = TempDir::new()?;
+    let output = Command::new(cargo_bin("codex")?)
+        .args(["wait-for", "run", "--", "/bin/sh", "-c", "printf fallback"])
+        .env("XDG_STATE_HOME", "/sys")
+        .env("TMPDIR", fixture.path())
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{stdout}\n{:?}", output.stderr);
+    let path = stdout
+        .trim_end()
+        .split_once(" log=")
+        .context("missing log")?
+        .1;
+    let path: std::path::PathBuf = serde_json::from_str(path)?;
+    let parent = path.parent().context("missing log directory")?;
+    assert_eq!(parent.parent(), Some(fixture.path()));
+    assert_eq!(fs::metadata(parent)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(path)?, "fallback");
+    Ok(())
+}
+
+#[test]
+fn records_guidance_outside_codex_home_and_requires_the_bundle_to_enable_it() -> Result<()> {
+    let fixture = TempDir::new()?;
+    let executable = cargo_bin("codex")?;
+    let codex_home = fixture.path().join("codex");
+    let preference = fixture.path().join("codex-shake/wait-for-guidance-v1");
+    for choice in ["existing", "skip", "bundled"] {
+        let output = Command::new(&executable)
+            .args(["wait-for", "guidance", choice])
+            .env("CODEX_HOME", &codex_home)
+            .env("XDG_STATE_HOME", fixture.path())
+            .output()?;
+        assert_eq!(output.status.success(), choice != "bundled", "{output:?}");
+        let expected = if choice == "existing" {
+            "existing\n"
+        } else {
+            "skip\n"
+        };
+        assert_eq!(fs::read_to_string(&preference)?, expected);
+        assert!(!codex_home.exists());
+    }
+    Ok(())
+}

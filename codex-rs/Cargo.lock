@@ -5347,6 +5347,7 @@ dependencies = [
  "codex-core-plugin-common",
  "codex-exec-server",
  "codex-extension-api",
+ "codex-install-context",
  "codex-mcp",
  "codex-models-manager",
  "codex-otel",

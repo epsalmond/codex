@@ -167,6 +167,11 @@ package_archive() {
     docs/shake-bench/scripts/shake-savings-estimate.py "$stage/"
   install -m 644 docs/shake-bench/scripts/pricing_lib.py \
     docs/shake-bench/pricing.json "$stage/"
+  local skill_path=codex-resources/shake-skills/codex-shake-wait-for
+  mkdir -p "$stage/$skill_path/references"
+  install -m 644 "$repo_root/docs/shake-wait-for/SKILL.md" "$stage/$skill_path/SKILL.md"
+  install -m 644 "$repo_root/docs/shake-wait-for/references/recipes.md" \
+    "$stage/$skill_path/references/recipes.md"
   ln -s bin/codex "$stage/codex"
   ln -s bin/codex-code-mode-host "$stage/codex-code-mode-host"
   tar -C "$stage" -czf "$archive" \
@@ -179,6 +184,8 @@ package_archive() {
     bin/codex
     bin/codex-code-mode-host
     codex-path/rg
+    "$skill_path/SKILL.md"
+    "$skill_path/references/recipes.md"
     codex
     codex-code-mode-host
     codex-shake-estimate

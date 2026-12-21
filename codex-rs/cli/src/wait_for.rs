@@ -1,6 +1,10 @@
 use std::ffi::OsString;
 
 use clap::Parser;
+use codex_install_context::InstallContext;
+use codex_install_context::shake::WaitForGuidance;
+use codex_install_context::shake::has_wait_for_skill;
+use codex_install_context::shake::set_wait_for_guidance;
 
 #[derive(Debug, Parser)]
 #[command(bin_name = "codex-shake wait-for")]
@@ -17,25 +21,57 @@ enum WaitForCommand {
         #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
         command: Vec<OsString>,
     },
+    /// Choose whether to include the opt-in waiting skill in fresh sessions.
+    Guidance {
+        #[arg(value_enum)]
+        choice: GuidanceChoice,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum GuidanceChoice {
+    Bundled,
+    Existing,
+    Skip,
 }
 
 impl WaitForCli {
     pub(crate) fn run(self) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            let WaitForCommand::Run { command } = self.command;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            std::process::exit(runtime.block_on(unix::run(&command)));
-        }
-        #[cfg(not(unix))]
-        {
-            let WaitForCommand::Run { command } = self.command;
-            drop(command);
-            anyhow::bail!("wait-for run currently requires Linux or macOS");
+        match self.command {
+            WaitForCommand::Run { command } => run_command(command),
+            WaitForCommand::Guidance { choice } => {
+                let choice = match choice {
+                    GuidanceChoice::Bundled => WaitForGuidance::Bundled,
+                    GuidanceChoice::Existing => WaitForGuidance::Existing,
+                    GuidanceChoice::Skip => WaitForGuidance::Skip,
+                };
+                anyhow::ensure!(
+                    choice != WaitForGuidance::Bundled
+                        || has_wait_for_skill(InstallContext::current()),
+                    "this Codex Shake build does not include the wait-for skill"
+                );
+                set_wait_for_guidance(choice)?;
+                println!(
+                    "Wait-for guidance set to {} for fresh sessions.",
+                    choice.as_str()
+                );
+                Ok(())
+            }
         }
     }
+}
+
+#[cfg(unix)]
+fn run_command(command: Vec<OsString>) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::process::exit(runtime.block_on(unix::run(&command)));
+}
+
+#[cfg(not(unix))]
+fn run_command(_command: Vec<OsString>) -> anyhow::Result<()> {
+    anyhow::bail!("wait-for run currently requires Linux or macOS");
 }
 
 #[cfg(unix)]
@@ -50,12 +86,13 @@ mod unix {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::Duration;
     use std::time::Instant;
 
-    use codex_utils_absolute_path::AbsolutePathBufGuard;
+    use codex_install_context::shake::state_directory;
     use codex_utils_pty::process_group::detach_from_tty;
     use codex_utils_pty::process_group::interrupt_process_group;
     use codex_utils_pty::process_group::kill_process_group;
@@ -99,22 +136,37 @@ mod unix {
     }
 
     fn private_log() -> io::Result<(File, PathBuf)> {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                AbsolutePathBufGuard::home_directory().map(|home| home.join(".local/state"))
-            })
-            .ok_or_else(|| io::Error::other("set XDG_STATE_HOME to an absolute state directory"))?;
-        let root = state.join("codex-shake/wait-for");
+        let log = state_directory().and_then(|state| state_log(&state.join("wait-for")));
+        match log {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                let directory = tempfile::Builder::new()
+                    .prefix("codex-shake-wait-for-")
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()?;
+                open_log(directory)
+            }
+            other => other,
+        }
+    }
+
+    fn state_log(root: &Path) -> io::Result<(File, PathBuf)> {
         fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
-            .create(&root)?;
+            .create(root)?;
         let directory = tempfile::Builder::new()
             .prefix("run-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(root)?;
+        open_log(directory)
+    }
+
+    fn open_log(directory: tempfile::TempDir) -> io::Result<(File, PathBuf)> {
         let path = directory.path().join("command.log");
         let log = OpenOptions::new()
             .write(true)

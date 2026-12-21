@@ -63,6 +63,9 @@ The terminal summary includes the command status, exit code, elapsed time,
 output size and log path. Logs live under
 `${XDG_STATE_HOME:-$HOME/.local/state}/codex-shake/wait-for/`. Read the
 relevant excerpt only when needed and delete retained logs when finished.
+When the state directory is read-only or blocked by the sandbox, the waiter
+uses a private directory under the system temporary directory. The log is
+retained after exit, subject to the system's temporary-file cleanup policy.
 `SIGINT` and `SIGTERM` cancel the command’s owned process group and return
 130 and 143 respectively. Use a supervisor for a command that needs to
 outlive its caller or creates independent process groups.
@@ -71,6 +74,23 @@ The child’s exit code is preserved. A signal exit uses 128 plus the signal
 number. The summary labels errors before execution as `launch_error`
 (126, or 127 for a missing executable) and waiter failures as
 `runner_error` (125).
+
+## Optional waiting guidance
+
+A supported interactive session may show a one-time tip. Choose the packaged
+skill or record your preference from another shell.
+
+```sh
+codex-shake wait-for guidance bundled
+codex-shake wait-for guidance existing
+codex-shake wait-for guidance skip
+```
+
+Use `bundled` to include the skill in fresh sessions with bundled skills
+enabled. Use `existing` when your project or personal instructions already
+cover waiting, or `skip` to dismiss the offer. The fork stores your choice
+in its local state directory. The [recipes](shake-wait-for/references/recipes.md)
+cover revision-pinned CI, reviews, merge observation and deployments.
 
 ## Try it with GitHub Actions
 

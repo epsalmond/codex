@@ -68,13 +68,13 @@ impl ChatWidget {
     pub(crate) fn mark_fresh_task(
         &mut self,
         started: &crate::app_server_session::AppServerStartedThread,
-    ) {
-        if started.turns.is_empty()
+    ) -> bool {
+        let eligible = started.turns.is_empty()
             && started.session.forked_from_id.is_none()
             && !started.blocks_direct_input
             && self.initial_user_message.is_none()
-            && !self.is_user_turn_pending_or_running()
-        {
+            && !self.is_user_turn_pending_or_running();
+        if eligible {
             if self.show_welcome_banner && self.local_settings.tui.show_tooltips {
                 self.transcript.getting_started = Some(history_cell::getting_started());
                 self.bump_active_cell_revision();
@@ -84,6 +84,12 @@ impl ChatWidget {
         } else {
             self.bottom_pane.dismiss_composer_sparkle();
         }
+        eligible
+    }
+
+    pub(crate) fn wait_for_guidance_tip_enabled(&self) -> bool {
+        self.local_settings.tui.show_tooltips
+            && codex_config::bundled_skills_enabled_from_stack(&self.config.config_layer_stack)
     }
 
     pub(crate) fn set_sparkle_terminal_focus(&mut self, focused: bool) {

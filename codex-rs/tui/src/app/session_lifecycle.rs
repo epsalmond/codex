@@ -28,6 +28,7 @@ use codex_app_server_protocol::ThreadNameUpdatedNotification;
 use codex_app_server_protocol::ThreadPrepareApprovedPlanParams;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use std::collections::HashSet;
+use std::io::IsTerminal;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResumeOrigin {
@@ -73,6 +74,25 @@ pub(super) struct LoadedSubagentBackfill {
 }
 
 impl App {
+    fn mark_fresh_task(&mut self, started: &AppServerStartedThread) {
+        if self.chat_widget.mark_fresh_task(started)
+            && self.chat_widget.wait_for_guidance_tip_enabled()
+            && !self.app_server_target.uses_remote_workspace()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && codex_install_context::shake::should_show_wait_for_guidance(
+                codex_install_context::InstallContext::current(),
+            )
+        {
+            self.chat_widget.add_info_message(
+                "Codex Shake can offer guidance for waiting on long-running commands.".to_string(),
+                Some(
+                    "In another shell, run codex-shake wait-for guidance followed by bundled, existing, or skip. Bundled guidance starts with your next fresh session.".to_string(),
+                ),
+            );
+        }
+    }
+
     pub(super) async fn open_agent_picker(&mut self, app_server: &mut AppServerSession) {
         let backfill = if self.task_root.is_none() {
             self.backfill_loaded_subagent_threads(app_server).await
@@ -1241,7 +1261,7 @@ impl App {
             .set_queue_submissions_until_session_configured(/*queue*/ false);
         match result {
             Ok(started) => {
-                self.chat_widget.mark_fresh_task(&started);
+                self.mark_fresh_task(&started);
                 let thread_id = started.session.thread_id;
                 if started.task_tools_available {
                     app_server.remember_task_tool_thread(thread_id);
@@ -1924,7 +1944,7 @@ impl App {
             presentation,
             ThreadAttachPresentation::Fresh | ThreadAttachPresentation::FreshWithDraft
         ) {
-            self.chat_widget.mark_fresh_task(&started);
+            self.mark_fresh_task(&started);
             // FreshWithDraft inherits its provisional replay at the handoff.
             if matches!(presentation, ThreadAttachPresentation::Fresh) {
                 self.chat_widget
