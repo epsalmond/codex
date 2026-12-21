@@ -14,13 +14,16 @@ Scenario: An acknowledged child final queued during parent sampling survives int
     [02] <tools>
         Deferred tool namespaces:
         - message_user: Ask the user questions.
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
     <ENVIRONMENT_CONTEXT>
-03:message/user:
+05:message/user:
     Start work.
 -- request 2 (turn) --
-04:agent_message
-05:message/user:
+06:agent_message
+07:message/user:
     Continue work.

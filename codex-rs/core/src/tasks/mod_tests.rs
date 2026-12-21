@@ -10,6 +10,10 @@ use super::emit_compact_metric;
 use super::emit_turn_memory_metric;
 use super::emit_turn_network_proxy_metric;
 use super::hold_next_turn_start;
+use crate::PendingAgentMessage;
+use crate::agent_communication::AgentCommunicationContext;
+use crate::agent_communication::AgentCommunicationKind;
+use crate::agent_communication::MessageDelivery;
 use crate::session::TurnInput;
 use crate::session::multi_agents::ChildReportMode;
 use crate::session::session::Session;
@@ -55,6 +59,7 @@ use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -62,6 +67,100 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 struct PendingTask;
+
+#[tokio::test]
+async fn interrupted_native_injections_recover_in_delivery_order() {
+    let (session, turn_context, _receiver) = make_session_and_context_with_rx().await;
+    let queue = &session.input_queue;
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let worker = AgentPath::try_from("/root/worker").expect("agent path");
+    let message = |text: &str, trigger_turn| {
+        let mut communication = InterAgentCommunication::new(
+            worker.clone(),
+            AgentPath::root(),
+            Vec::new(),
+            text.to_owned(),
+            trigger_turn,
+        );
+        communication.id = Some(ResponseItemId::with_suffix("agent", text));
+        communication
+    };
+    let injected = |text| {
+        PendingAgentMessage::new(
+            message(text, /*trigger_turn*/ false),
+            Some(MessageDelivery::client_injection()),
+        )
+    };
+    let first = injected("first");
+    let second = injected("second");
+    queue
+        .enqueue_mailbox_communication(first.clone(), Default::default())
+        .await;
+    // The sampler claims this delivery but stops before it records its batch.
+    let (drained, _) = queue
+        .drain_pending_input_with_recovery_owner(&session.active_turn)
+        .await;
+    assert_eq!(drained.len(), 1);
+    drop(drained);
+
+    let ordinary = PendingAgentMessage::from(message("ordinary", /*trigger_turn*/ false));
+    let receipt_count = Arc::new(AtomicUsize::new(0));
+    let tracked = message("tracked", /*trigger_turn*/ true);
+    let delivery = MessageDelivery::publish(
+        &AgentCommunicationContext::new(AgentCommunicationKind::Result, ThreadId::new()),
+        tracked.id.clone(),
+        &[],
+        Some(&receipt_count),
+    );
+    let tracked = PendingAgentMessage::new(tracked, Some(delivery));
+    for mail in [
+        ordinary.clone(),
+        second.clone(),
+        tracked.clone(),
+        first.clone(),
+    ] {
+        queue
+            .enqueue_mailbox_communication(mail, Default::default())
+            .await;
+    }
+
+    let turn = session
+        .active_turn
+        .lock()
+        .await
+        .take()
+        .expect("active turn");
+    session
+        .record_pending_agent_mail(
+            &turn_context,
+            &turn,
+            /*save_attached_injections*/ false,
+        )
+        .await;
+
+    let history = session.clone_history().await;
+    let recorded = history
+        .raw_items()
+        .filter(|item| matches!(item, ResponseItem::AgentMessage { .. }))
+        .map(ResponseItem::id)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded, vec![first.id.as_ref(), second.id.as_ref()]);
+    assert!(
+        queue
+            .take_grouped_pending_input(&turn.turn_state)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        queue.drain_mailbox_input_items().await.0,
+        [
+            TurnInput::InterAgentCommunication(ordinary),
+            TurnInput::InterAgentCommunication(tracked.clone()),
+        ]
+    );
+    assert!(tracked.awaits_result_write());
+    assert_eq!(receipt_count.load(Ordering::Acquire), 1);
+}
 
 #[tokio::test]
 async fn subagent_lifecycle_counts_each_regular_attempt_with_bounded_labels() {
