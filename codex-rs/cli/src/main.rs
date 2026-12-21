@@ -57,6 +57,7 @@ mod daemon_telemetry;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop_app;
 mod doctor;
+mod estimate;
 #[cfg(test)]
 #[path = "exec_args_tests.rs"]
 mod exec_args_tests;
@@ -197,6 +198,9 @@ enum Subcommand {
 
     /// Run a local command once and retain a private log (Linux and macOS).
     WaitFor(wait_for::WaitForCli),
+
+    /// Estimate repeated checks, process delivery and context reduction from local rollouts.
+    Estimate(estimate::EstimateCli),
 
     /// Run commands within a Codex-provided sandbox.
     Sandbox(SandboxCommand),
@@ -1208,23 +1212,27 @@ fn main() -> anyhow::Result<()> {
 
 fn standalone_command() -> Option<anyhow::Result<()>> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "wait-for") {
-        return Some(wait_for::WaitForCli::parse_from(std::env::args_os().skip(1)).run());
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("wait-for") => {
+            return Some(wait_for::WaitForCli::parse_from(std::env::args_os().skip(1)).run());
+        }
+        Some("estimate") => {
+            return Some(estimate::EstimateCli::parse_from(std::env::args_os().skip(1)).run());
+        }
+        _ => {}
     }
     // Let clap distinguish the standalone subcommand from a prompt or option
     // value with the same spelling. Other commands keep their usual startup.
     if args
         .take_while(|arg| arg != "--")
-        .any(|arg| arg == "wait-for")
-        && matches!(
-            MultitoolCli::try_parse_from(std::env::args_os()),
-            Ok(MultitoolCli {
-                subcommand: Some(Subcommand::WaitFor(_)),
-                ..
-            })
-        )
+        .any(|arg| arg == "wait-for" || arg == "estimate")
+        && let Ok(parsed) = MultitoolCli::try_parse_from(std::env::args_os())
     {
-        reject_standalone_options("wait-for");
+        match parsed.subcommand {
+            Some(Subcommand::WaitFor(_)) => reject_standalone_options("wait-for"),
+            Some(Subcommand::Estimate(_)) => reject_standalone_options("estimate"),
+            _ => {}
+        }
     }
     None
 }
@@ -1341,6 +1349,7 @@ async fn dispatch_cli(
     let open_agents_overview = matches!(&subcommand, Some(Subcommand::Agents(_)));
     match subcommand {
         Some(Subcommand::WaitFor(_)) => reject_standalone_options("wait-for"),
+        Some(Subcommand::Estimate(_)) => reject_standalone_options("estimate"),
         None | Some(Subcommand::Agents(_)) => {
             prepend_config_flags(
                 &mut interactive.config_overrides,
@@ -2647,6 +2656,7 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::Completion(_)) => Some("completion"),
         Some(Subcommand::Update(_)) => Some("update"),
         Some(Subcommand::WaitFor(_)) => Some("wait-for"),
+        Some(Subcommand::Estimate(_)) => Some("estimate"),
         Some(Subcommand::Sandbox(_)) => Some("sandbox"),
         Some(Subcommand::Debug(_)) => Some("debug"),
         Some(Subcommand::Execpolicy(_)) => Some("execpolicy"),
