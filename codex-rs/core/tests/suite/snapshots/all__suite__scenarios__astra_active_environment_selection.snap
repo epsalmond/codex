@@ -6,8 +6,8 @@ Scenario: Astra sees two environments with different permissions. One workspace 
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=40fc0463c0ce588d):
-        - namespace/functions; hash=f267b6d0796bb274
+00:additional_tools/developer (2; hash=e50dc2141d01520f):
+        - namespace/functions; hash=8e3cd45117d5cb5a
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async

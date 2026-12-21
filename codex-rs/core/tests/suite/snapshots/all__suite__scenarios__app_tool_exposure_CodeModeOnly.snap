@@ -15,8 +15,8 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (6; hash=884c0e9d6c816fca):
-    - custom/exec: Run JavaScript code to orchestrate/compose tool calls - Evaluates the provided JavaScript code in...; hash=893d5ae8c539ebbd
+  tools (6; hash=2ae433fe2eadc8d0):
+    - custom/exec: Run JavaScript code to orchestrate/compose tool calls - Evaluates the provided JavaScript code in...; hash=5db6db66236539f7
     - function/exec_terminate: Stops a running `exec` cell and returns its output so far. A running cell's final result is deliv...; args=[cell_id]; hash=4ded6e8fceba1e98
     - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
     - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38

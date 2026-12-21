@@ -26,8 +26,8 @@ Scenario: Live and direct Guardian review receive the same permission request.
 
 ## Window 2 (after request 1: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 2 (turn) --
-00:additional_tools/developer (1; hash=e3828b7cbc1acb6e):
-        - namespace/functions; hash=30fb2cb9e52c6d2c
+00:additional_tools/developer (1; hash=9099c33a312555e8):
+        - namespace/functions; hash=903e6c295757e9c6
           - custom/exec
           - function/wait
 01:message/developer:
@@ -116,8 +116,8 @@ Scenario: Live and direct Guardian review receive the same permission request.
 
 ## Window 4 (after request 3: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 4 (turn) --
-00:additional_tools/developer (1; hash=e3828b7cbc1acb6e):
-        - namespace/functions; hash=30fb2cb9e52c6d2c
+00:additional_tools/developer (1; hash=9099c33a312555e8):
+        - namespace/functions; hash=903e6c295757e9c6
           - custom/exec
           - function/wait
 01:message/developer:

@@ -6,8 +6,8 @@ Scenario: Code Mode appends complete changed tool entries and namespace instruct
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=1863c04c5af46be0):
-        - namespace/functions; hash=6ae517ae8c4168a9
+00:additional_tools/developer (2; hash=e264266f36e95c5e):
+        - namespace/functions; hash=cc9e1ef7f5f28557
           - custom/exec
           - function/exec_terminate
           - function/list_agent_models
@@ -140,8 +140,8 @@ Scenario: Code Mode appends complete changed tool entries and namespace instruct
 
 ## Window 2 (after request 10: settings changed (model))
 -- request 11 (turn) --
-00:additional_tools/developer (2; hash=1863c04c5af46be0):
-        - namespace/functions; hash=6ae517ae8c4168a9
+00:additional_tools/developer (2; hash=e264266f36e95c5e):
+        - namespace/functions; hash=cc9e1ef7f5f28557
           - custom/exec
           - function/exec_terminate
           - function/list_agent_models
@@ -264,8 +264,8 @@ Scenario: Code Mode appends complete changed tool entries and namespace instruct
     Re-enable echo service entries: echo and cwd.
 26:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-27:additional_tools/developer (1; hash=b96c69170087a30a):
-        - namespace/functions; hash=611ffc7c4c1e0d9a
+27:additional_tools/developer (1; hash=a19235cb7139f45e):
+        - namespace/functions; hash=727fafac15094caa
           - custom/exec
 28:message/developer:
     <model_instructions>
@@ -276,8 +276,8 @@ Scenario: Code Mode appends complete changed tool entries and namespace instruct
 
 ## Window 3 (after request 11: settings changed (model))
 -- request 12 (turn) --
-00:additional_tools/developer (2; hash=1863c04c5af46be0):
-        - namespace/functions; hash=6ae517ae8c4168a9
+00:additional_tools/developer (2; hash=e264266f36e95c5e):
+        - namespace/functions; hash=cc9e1ef7f5f28557
           - custom/exec
           - function/exec_terminate
           - function/list_agent_models
@@ -400,8 +400,8 @@ Scenario: Code Mode appends complete changed tool entries and namespace instruct
     Re-enable echo service entries: echo and cwd.
 26:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-27:additional_tools/developer (1; hash=b96c69170087a30a):
-        - namespace/functions; hash=611ffc7c4c1e0d9a
+27:additional_tools/developer (1; hash=a19235cb7139f45e):
+        - namespace/functions; hash=727fafac15094caa
           - custom/exec
 28:message/developer:
     <model_instructions>
@@ -420,8 +420,8 @@ Scenario: Code Mode appends complete changed tool entries and namespace instruct
 
 ## Window 4 (after request 13: input diverged at item 00)
 -- request 14 (turn) --
-00:additional_tools/developer (2; hash=3e3eb0ad19872dad):
-        - namespace/functions; hash=97cc054e04d50a1c
+00:additional_tools/developer (2; hash=5ef1c4e250de50e1):
+        - namespace/functions; hash=50ae5c202b5f3784
           - custom/exec
           - function/exec_terminate
           - function/list_agent_models
