@@ -32,6 +32,7 @@ use codex_otel::TURN_TOKEN_USAGE_METRIC;
 use codex_otel::TURN_TOOL_CALL_METRIC;
 use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
 use codex_protocol::AgentPath;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::AudioReference;
@@ -329,9 +330,18 @@ async fn shutdown_rejects_reserved_task_before_run_and_preserves_mail() {
     );
 }
 
+#[test_case::test_case(false; "native")]
+#[test_case::test_case(true; "hosted")]
 #[tokio::test]
-async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
-    let (session, _turn, _rx) = make_session_and_context_with_rx().await;
+async fn shutdown_rejects_inflight_wake_and_requeues_mail(hosted: bool) {
+    let (session, context, _rx) =
+        make_session_and_context_with_auth_and_config_and_session_source_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            SessionSource::Cli,
+            |config| config.multi_agent_v2.disable_native_tools = hosted,
+        )
+        .await;
     session.services.local_agent_runtime.enable_wake_mode();
     session
         .services
@@ -345,6 +355,26 @@ async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
         .input_queue
         .enqueue_mailbox_communication(communication, Default::default())
         .await;
+    let mut expected = vec![mail];
+    if hosted {
+        let mut correction = InterAgentCommunication::new(
+            AgentPath::try_from("/root/worker").expect("agent path"),
+            AgentPath::root(),
+            Vec::new(),
+            "correction must survive shutdown admission".into(),
+            /*trigger_turn*/ false,
+        )
+        .to_model_input_item();
+        correction.set_id(Some(ResponseItemId::with_suffix("amsg", "correction")));
+        assert_eq!(
+            session
+                .inject_client_response_items(vec![correction.clone()], &context)
+                .await
+                .expect("queue hosted correction"),
+            0
+        );
+        expected.push(TurnInput::ResponseItem(correction.into()));
+    }
     let mut hold = hold_next_turn_start(session.thread_id(), TurnStartHoldPoint::WakeBeforeInstall);
     let starting_session = Arc::clone(&session);
     let start =
@@ -382,7 +412,7 @@ async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
     assert!(session.active_turn.lock().await.is_none());
     assert_eq!(
         session.input_queue.drain_mailbox_input_items().await.0,
-        vec![mail]
+        expected
     );
     assert_eq!(
         session
@@ -392,6 +422,59 @@ async fn shutdown_rejects_inflight_wake_and_requeues_mail() {
             .snapshot()
             .active_root_turns,
         0
+    );
+}
+
+#[tokio::test]
+async fn replacing_hosted_task_returns_followup_and_correction_in_order() {
+    let (session, context, _rx) =
+        make_session_and_context_with_auth_and_config_and_session_source_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            SessionSource::Cli,
+            |config| config.multi_agent_v2.disable_native_tools = true,
+        )
+        .await;
+    let followup = shutdown_test_mail();
+    let TurnInput::InterAgentCommunication(mail) = &followup else {
+        unreachable!();
+    };
+    session
+        .input_queue
+        .enqueue_mailbox_communication(mail.clone(), Default::default())
+        .await;
+    let mut correction = mail.to_model_input_item();
+    correction.set_id(Some(ResponseItemId::with_suffix("amsg", "correction")));
+    assert_eq!(
+        session
+            .inject_client_response_items(vec![correction.clone()], &context)
+            .await
+            .expect("queue hosted correction"),
+        0
+    );
+    session.spawn_task(context, Vec::new(), PendingTask).await;
+
+    // The admitted original never reads its input. Its replacement should receive
+    // the mailbox entries together.
+    let replacement = session.new_default_turn().await;
+    session
+        .spawn_task(Arc::clone(&replacement), Vec::new(), PendingTask)
+        .await;
+    let state = session
+        .input_queue
+        .turn_state_for_sub_id(&session.active_turn, &replacement.sub_id)
+        .await
+        .expect("replacement task");
+    let received = session
+        .input_queue
+        .take_pending_input_for_turn_state(&state)
+        .await
+        .into_iter()
+        .map(|entry| entry.input)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        received,
+        [followup, TurnInput::ResponseItem(correction.into())]
     );
 }
 

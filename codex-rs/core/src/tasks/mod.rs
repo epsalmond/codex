@@ -478,10 +478,21 @@ impl Session {
                 .await;
         }
         let turn_state = Arc::clone(&reservation.turn_state);
-        let mail_start_options = self
-            .input_queue
-            .drain_mailbox_into_turn_state(turn_state.as_ref(), &reservation.mail_start_options)
-            .await;
+        let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+        let mail_start_options = if hosted {
+            let (_, options, _) = self.input_queue.preview_deliverable_mail().await;
+            if reservation.mail_start_options.parent_turn_id.is_some()
+                || reservation.mail_start_options.root_turn_id.is_some()
+            {
+                reservation.mail_start_options.clone()
+            } else {
+                options
+            }
+        } else {
+            self.input_queue
+                .drain_mailbox_into_turn_state(turn_state.as_ref(), &reservation.mail_start_options)
+                .await
+        };
         // The delivering turn reports the mail's requester lineage: the drain derived these
         // ids from the triggering mails' start options. A wake turn already set them during
         // its start and wins.
@@ -503,6 +514,9 @@ impl Session {
             .set_root_turn_id(turn_context.sub_id.clone());
         {
             let mut turn_state = turn_state.lock().await;
+            if hosted {
+                turn_state.mail_start_options = mail_start_options;
+            }
             turn_state.token_usage_at_turn_start = token_usage_at_turn_start.clone();
         }
         self.emit_turn_start_lifecycle(
@@ -557,19 +571,11 @@ impl Session {
             })
             .map(|reporting| reporting.handoffs.token());
         debug_assert!(turn.task.is_none());
-        // Keep mail in its queue until a task owns it. Suspension can save it if it wins this lock.
-        let (pending_items, _) = self.input_queue.drain_mailbox_input_items().await;
-        // A follow-up can carry injections from a previous turn. Claim their IDs before admission.
-        for input in &pending_items {
-            if let TurnInput::ResponseItem(item) = input
-                && let Some(id) = item.item.id()
-            {
-                turn.injected_mail_ids.insert(id.clone());
-            }
+        if !hosted {
+            self.input_queue
+                .attach_mailbox_at_task_registration(turn)
+                .await;
         }
-        self.input_queue
-            .extend_pending_input_for_turn_state(&turn_state, pending_items)
-            .await;
         // Record lineage only when the task starts: settings changes can invalidate a reservation.
         crate::cyber_access_program::record_prediction_source(self, &turn_context);
         self.record_started_turn(
@@ -579,6 +585,13 @@ impl Session {
         .await;
         self.bind_realtime_handoffs_to_turn(&input, &turn_context.sub_id)
             .await;
+        if hosted {
+            // A replacement, shutdown, or cancelled start can still recover queued mail
+            // until this point. Removing it and installing the task have no intervening await.
+            self.input_queue
+                .attach_mailbox_at_task_registration(turn)
+                .await;
+        }
         // Installing a task reopens input admission on this slot.
         turn.finishing = None;
         if task_kind == TaskKind::Regular
@@ -931,10 +944,14 @@ impl Session {
             self.clear_taskless_turn(&turn_state).await;
             return PendingWorkStartResult::Stale;
         }
-        let (mut input, mut start_options, wakeup_generation) = self
-            .input_queue
-            .drain_mailbox_input_items_with_wakeup_generation()
-            .await;
+        let hosted = config.multi_agent_v2.disable_native_tools;
+        let (mut input, mut start_options, wakeup_generation) = if hosted {
+            self.input_queue.preview_deliverable_mail().await
+        } else {
+            self.input_queue
+                .drain_mailbox_input_items_with_wakeup_generation()
+                .await
+        };
         // Unread mail can turn out to be held trigger-turn mail; a pause leaves nothing to wake.
         if input.is_empty() && matches!(cause, PendingWorkCause::Mailbox) {
             self.abandon_root_turn_lifecycle(&sub_id);
@@ -1028,9 +1045,11 @@ impl Session {
         // and the replacing turn, if any, takes the mail and the completion.
         let Some(binding) = binding else {
             self.abandon_root_turn_lifecycle(&turn_context.sub_id);
-            self.input_queue
-                .return_to_mailbox_with_start_options(&mut input, retained_start_options)
-                .await;
+            if !hosted {
+                self.input_queue
+                    .return_to_mailbox_with_start_options(&mut input, retained_start_options)
+                    .await;
+            }
             self.clear_taskless_turn(&turn_state).await;
             return PendingWorkStartResult::Stale;
         };
@@ -1038,8 +1057,19 @@ impl Session {
             self.abandon_root_turn_lifecycle(&turn_context.sub_id);
             // Binding already discards fenced coordinator reports. Ordinary accepted mail must
             // survive failed startup, without automatically repeating a deterministic rejection.
+            let mut has_attached_injections = false;
+            if hosted {
+                let reports: Vec<_> = input
+                    .iter()
+                    .filter_map(Self::coordinator_report_id)
+                    .collect();
+                if !reports.is_empty() {
+                    has_attached_injections =
+                        self.input_queue.discard_failed_wake_reports(&reports).await;
+                }
+            }
             input.retain(|item| Self::coordinator_report_id(item).is_none());
-            let has_accepted_mail = !input.is_empty();
+            let has_accepted_mail = !input.is_empty() || has_attached_injections;
             let has_held_work =
                 has_accepted_mail || matches!(cause, PendingWorkCause::OwnedCompletion(_));
             let initiator = input.iter().rev().find_map(|item| match item {
@@ -1057,7 +1087,7 @@ impl Session {
                 && self
                     .input_queue
                     .suppress_automatic_starts(wakeup_generation);
-            if has_held_work {
+            if !hosted && has_held_work {
                 self.input_queue
                     .return_to_mailbox_with_start_options(&mut input, retained_start_options)
                     .await;
@@ -1099,10 +1129,13 @@ impl Session {
         }
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
-        // Task completion must still save this mail if pre-turn compaction fails.
-        self.input_queue
-            .extend_pending_input_for_turn_state(turn_state.as_ref(), input)
-            .await;
+        // Native wake input has been removed from the mailbox. Keep it available if pre-turn
+        // compaction fails. Hosted wake input remains queued until registration.
+        if !hosted {
+            self.input_queue
+                .extend_pending_input_for_turn_state(turn_state.as_ref(), input)
+                .await;
+        }
         let _held =
             turn_start_hold::wait_if_held(self.thread_id(), TurnStartHoldPoint::WakeBeforeInstall)
                 .await;
@@ -1170,8 +1203,15 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "return mailbox injections before releasing active-turn ownership"
+    )]
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
-        let active = self.take_active_turn(self.active_turn.lock().await, &reason);
+        let active = self.active_turn.lock().await;
+        self.requeue_mail_on_replacement(active.as_ref(), &reason)
+            .await;
+        let active = self.take_active_turn(active, &reason);
         self.abort_taken_tasks(active, reason).await;
     }
 
@@ -1254,6 +1294,10 @@ impl Session {
         true
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "return mailbox injections before releasing active-turn ownership"
+    )]
     async fn take_named_active_turn(
         &self,
         turn_id: &str,
@@ -1270,7 +1314,23 @@ impl Session {
         ) {
             self.mark_interrupted();
         }
+        self.requeue_mail_on_replacement(active.as_ref(), reason)
+            .await;
         active.take()
+    }
+
+    async fn requeue_mail_on_replacement(
+        &self,
+        turn: Option<&ActiveTurn>,
+        reason: &TurnAbortReason,
+    ) {
+        if *reason == TurnAbortReason::Replaced
+            && let Some(turn) = turn
+        {
+            self.input_queue
+                .requeue_unread_mail_with_injections(&turn.turn_state, /*pause*/ false)
+                .await;
+        }
     }
 
     pub(crate) async fn finish_turn_abort(
@@ -1455,7 +1515,7 @@ impl Session {
         let last_agent_message = regular_output.and_then(|output| output.last_agent_message);
         let mut pending_input = self
             .input_queue
-            .take_pending_input_for_turn_state(turn_state.as_ref())
+            .take_grouped_pending_input(turn_state.as_ref())
             .await;
         // In wake mode, a task that never reads the mail `start_task` handed it returns all of
         // it, in order, so the wake below delivers it. A model turn records unread mail as
@@ -1490,6 +1550,7 @@ impl Session {
                 std::mem::take(&mut ts.token_usage_by_model),
             )
         };
+        let pending_input = InputQueueEntry::flatten_mailbox_batch(pending_input);
         let record_result = run_hooks_and_record_input_entries(
             self,
             &turn_context,
@@ -1904,18 +1965,30 @@ impl Session {
 
     /// Injection acknowledges queueing. After the task stops, save its mail
     /// before interruption or suspension discards the remaining input.
-    pub(crate) async fn record_pending_agent_mail(&self, context: &TurnContext, turn: &ActiveTurn) {
+    pub(crate) async fn record_pending_agent_mail(
+        &self,
+        context: &TurnContext,
+        turn: &ActiveTurn,
+        save_attached_injections: bool,
+    ) {
         let model_info = context.capture_current_model_info();
         let mut remaining_input = Vec::new();
-        for entry in self
+        let pending_input = self
             .input_queue
-            .take_pending_input_for_turn_state(&turn.turn_state)
-            .await
-        {
+            .take_grouped_pending_input(&turn.turn_state)
+            .await;
+        let pending_input = if save_attached_injections {
+            // Suspension drops the in-memory queue when handing off to another worker.
+            InputQueueEntry::flatten_mailbox_batch(pending_input)
+        } else {
+            pending_input
+        };
+        for entry in pending_input {
             match entry {
                 InputQueueEntry {
                     input: TurnInput::ResponseItem(item),
                     additional_context,
+                    ..
                 } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
                     if let Some(additional_context) = additional_context {
                         record_delivered_additional_context(
@@ -2057,8 +2130,16 @@ impl Session {
             .await;
 
         if reason == TurnAbortReason::Interrupted {
-            self.record_pending_agent_mail(&task.turn_context, active_turn)
-                .await;
+            // Unpaused wake-mode interruption discards ordinary typed mail. Save its accepted
+            // injections independently in that case, like suspension does.
+            let save_attached_injections = !self.input_queue.wakeups_paused()
+                && self.child_report_mode().await == Some(ChildReportMode::WakeOnReport);
+            self.record_pending_agent_mail(
+                &task.turn_context,
+                active_turn,
+                save_attached_injections,
+            )
+            .await;
             if record_interrupted_turn_marker {
                 self.record_interrupted_turn_history(
                     &task.turn_context,

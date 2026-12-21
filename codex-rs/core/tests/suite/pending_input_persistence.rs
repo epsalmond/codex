@@ -16,6 +16,15 @@ use codex_core::SuspendTurnOutcome;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
+use codex_core::test_support::TurnStartHoldPoint;
+use codex_core::test_support::hold_next_turn_start;
+use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::TurnLifecycleContributor;
+use codex_extension_api::TurnStartInput;
+use codex_extension_api::TurnStartPhase;
+use codex_features::AgentPolling;
 use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
@@ -26,7 +35,9 @@ use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SandboxPolicy;
@@ -58,6 +69,7 @@ use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreFuture;
 use codex_thread_store::ThreadStoreResult;
 use codex_thread_store::UpdateThreadMetadataParams;
+use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
@@ -70,6 +82,7 @@ use serde_json::json;
 use test_case::test_case;
 use tokio::sync::Barrier;
 use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -530,11 +543,43 @@ async fn hosted_suspension_preserves_pending_agent_mail_once() -> anyhow::Result
     Ok(())
 }
 
-#[test_case(InferenceCompletion::Response; "next_turn")]
-#[test_case(InferenceCompletion::Interrupt; "interrupt_during_task_checkpoint")]
+#[derive(Default)]
+struct FollowupStartGate {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl TurnLifecycleContributor for FollowupStartGate {
+    fn turn_start_phase(&self, _: &ExtensionData) -> TurnStartPhase {
+        TurnStartPhase::RegularTaskStart
+    }
+
+    fn on_turn_start<'a>(&'a self, _: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HostedCompletion {
+    Response,
+    Interrupt,
+    FailBeforeAdmission,
+    BlockedResume,
+}
+
+#[test_case(HostedCompletion::Response; "next_turn")]
+#[test_case(HostedCompletion::Interrupt; "interrupt_during_task_checkpoint")]
+#[test_case(HostedCompletion::FailBeforeAdmission; "fail_before_admission")]
+#[test_case(HostedCompletion::BlockedResume; "blocked_resume")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_corrections_stay_in_order_between_turns(
-    completion: InferenceCompletion,
+    completion: HostedCompletion,
 ) -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
     let mut answer = responses::ev_assistant_message("answer", "Done.");
@@ -561,11 +606,32 @@ async fn hosted_corrections_stay_in_order_between_turns(
         checkpoints,
         next_flush: Mutex::default(),
     });
-    let test = test_codex()
+    let start_gate = Arc::new(FollowupStartGate::default());
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.turn_lifecycle_contributor(start_gate.clone());
+    let mut builder = test_codex()
         .with_model("gpt-5.4")
-        .with_thread_store(store.clone())
-        .build_with_auto_env(&server)
-        .await?;
+        .with_extensions(Arc::new(extensions.build()))
+        .with_thread_store(store.clone());
+    if matches!(completion, HostedCompletion::BlockedResume) {
+        builder = builder
+            .with_pre_build_hook(|home| {
+                let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
+                    "type": "command",
+                    "command": r#"case "$(cat)" in *'Do not resume yet'*) printf '%s\n' '{"decision":"block","reason":"blocked by hook"}';; esac"#,
+                }]}]}});
+                std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hooks");
+            })
+            .with_config(|config| {
+                config
+                    .features
+                    .enable(Feature::MultiAgentV2)
+                    .expect("enable multi-agent V2");
+                config.multi_agent_v2.agent_polling = AgentPolling::Disabled;
+                trust_discovered_hooks(config);
+            });
+    }
+    let test = builder.build_with_auto_env(&server).await?;
     let mut options = test.start_thread_options().await;
     options.config.features.enable(Feature::MultiAgentV2)?;
     options.config.multi_agent_v2.disable_native_tools = true;
@@ -581,7 +647,9 @@ async fn hosted_corrections_stay_in_order_between_turns(
     options
         .thread_extension_init
         .insert(InheritedSessionId(test.session_configured.session_id));
-    let worker = test.thread_manager.start_thread(options).await?.thread;
+    let worker = test.thread_manager.start_thread(options).await?;
+    let worker_id = worker.thread_id;
+    let worker = worker.thread;
     let flush = Arc::new(Barrier::new(/*n*/ 2));
     *store.next_flush.lock().await = Some(flush.clone());
     worker
@@ -637,38 +705,123 @@ async fn hosted_corrections_stay_in_order_between_turns(
             mail("Use stable").to_model_input_item(),
         ])
         .await?;
+    let mut hold = hold_next_turn_start(worker_id, TurnStartHoldPoint::WakeBeforeInstall);
     store.armed.store(true, Ordering::SeqCst);
     flush.wait().await;
     wait_for_successful_turn(&worker).await;
-    // The follow-up now owns the mail but hasn't recorded it yet.
-    let (_, grant) = attempts.recv().await.expect("follow-up admission");
-    worker.inject_response_items(vec![correction]).await?;
-    assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
-    let checkpoint = checkpoint_requests
-        .recv()
-        .await
-        .expect("follow-up checkpoint");
-    match completion {
-        InferenceCompletion::Response => checkpoint.complete.send(()).expect("release checkpoint"),
-        InferenceCompletion::Interrupt => {
+    timeout(Duration::from_secs(10), hold.reached()).await?;
+    // The follow-up is still taskless. A retry and a distinct correction both belong behind it.
+    let mut late = mail("Use staging");
+    late.id = Some(ResponseItemId::with_suffix("amsg", "late-correction"));
+    let late = late.to_model_input_item();
+    worker
+        .inject_response_items(vec![correction.clone(), late.clone()])
+        .await?;
+    let history = worker.conversation_history_snapshot().await;
+    assert!(
+        !history
+            .items()
+            .any(|item| item.id() == correction.id() || item.id() == late.id())
+    );
+    hold.release();
+    // The registered follow-up owns both IDs while it waits for admission.
+    let (request, grant) = attempts.recv().await.expect("follow-up admission");
+    worker
+        .inject_response_items(vec![correction.clone(), late.clone()])
+        .await?;
+    let submit_prompt = |text: &str| {
+        worker.start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: text.into(),
+            text_elements: vec![],
+        }]))
+    };
+    if matches!(
+        completion,
+        HostedCompletion::FailBeforeAdmission | HostedCompletion::BlockedResume
+    ) {
+        // The host fails the registered follow-up without granting it. The next turn
+        // must recover the late correction even though only the earlier one gets retried.
+        store.armed.store(false, Ordering::SeqCst);
+        worker
+            .submit(Op::FailTurn {
+                turn_id: request.turn_id.clone(),
+                error: ErrorEvent {
+                    message: "host failed the follow-up before admission".into(),
+                    codex_error_info: None,
+                    misalignment: None,
+                },
+            })
+            .await?;
+        wait_for_event(&worker, |event| {
+            matches!(event, EventMsg::TurnComplete(turn)
+                if turn.turn_id == request.turn_id && turn.error.is_some())
+        })
+        .await;
+        drop(grant);
+        worker.inject_response_items(vec![correction]).await?;
+        if matches!(completion, HostedCompletion::BlockedResume) {
+            let TurnInputSubmission::Started { turn_id, .. } =
+                submit_prompt("Do not resume yet").await?
+            else {
+                anyhow::bail!("blocked prompt must take over the queued follow-up");
+            };
+            let (request, grant) = attempts.recv().await.expect("blocked prompt admission");
+            assert_eq!(request.turn_id, turn_id);
+            assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+            let mut blocked = false;
+            wait_for_event(&worker, |event| {
+                if let EventMsg::HookCompleted(hook) = event
+                    && hook.turn_id.as_ref() == Some(&turn_id)
+                {
+                    assert_eq!(hook.run.status, HookRunStatus::Blocked, "{:?}", hook.run);
+                    blocked = true;
+                }
+                matches!(event, EventMsg::TurnComplete(turn) if turn.turn_id == turn_id)
+            })
+            .await;
+            assert!(
+                blocked,
+                "resume prompt must be rejected by UserPromptSubmit"
+            );
+        } else {
+            submit_prompt("Continue").await?;
+            let (_, grant) = attempts.recv().await.expect("resume admission");
+            assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+            wait_for_successful_turn(&worker).await;
+        }
+    } else {
+        start_gate.armed.store(true, Ordering::SeqCst);
+        assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+        // Retry after admission, before the regular task records either correction.
+        timeout(Duration::from_secs(10), start_gate.entered.notified()).await?;
+        worker.inject_response_items(vec![correction, late]).await?;
+        start_gate.release.notify_one();
+        let checkpoint = checkpoint_requests
+            .recv()
+            .await
+            .expect("follow-up checkpoint");
+        if matches!(completion, HostedCompletion::Interrupt) {
             // Hold the write past task cancellation, after the mailbox has drained.
             worker.submit(Op::Interrupt).await?;
             wait_for_event(&worker, |event| matches!(event, EventMsg::TurnAborted(_))).await;
             drop(checkpoint);
-            worker
-                .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                    text: "Continue".into(),
-                    text_elements: vec![],
-                }]))
-                .await?;
+            submit_prompt("Continue").await?;
             let (_, grant) = attempts.recv().await.expect("resume admission");
             assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+        } else {
+            checkpoint.complete.send(()).expect("release checkpoint");
         }
+        wait_for_successful_turn(&worker).await;
     }
-    wait_for_successful_turn(&worker).await;
     worker.shutdown_and_wait().await?;
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .message_input_texts("user")
+            .iter()
+            .all(|text| text != "Do not resume yet")
+    );
     let items = requests[1].inputs_of_type("agent_message");
     let messages: Vec<_> = items
         .iter()
@@ -681,6 +834,7 @@ async fn hosted_corrections_stay_in_order_between_turns(
             "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nCheck main",
             "Use release",
             "Use stable",
+            "Use staging",
         ]
     );
     Ok(())

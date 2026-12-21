@@ -11,24 +11,31 @@ use codex_protocol::protocol::TurnCompleteEvent;
 use std::sync::Arc;
 
 impl Session {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "return mailbox injections before releasing active-turn ownership"
+    )]
     pub(crate) async fn fail_turn_if_active(self: &Arc<Self>, turn_id: &str, error: ErrorEvent) {
         if !error.affects_turn_status() {
             return;
         }
-        let active_turn = {
+        let (mut active_turn, returned_injections) = {
             let mut active = self.active_turn.lock().await;
-            if active
-                .as_ref()
-                .and_then(|turn| turn.task.as_ref())
-                .is_some_and(|task| task.turn_context.sub_id == turn_id)
-            {
-                active.take()
-            } else {
-                None
-            }
-        };
-        let Some(mut active_turn) = active_turn else {
-            return;
+            let Some(turn) = active.as_ref().filter(|turn| {
+                turn.task
+                    .as_ref()
+                    .is_some_and(|task| task.turn_context.sub_id == turn_id)
+            }) else {
+                return;
+            };
+            let returned_injections = self
+                .input_queue
+                .requeue_unread_mail_with_injections(&turn.turn_state, /*pause*/ true)
+                .await;
+            let Some(active_turn) = active.take() else {
+                return;
+            };
+            (active_turn, returned_injections)
         };
         let Some(mut task) = active_turn.task.take() else {
             return;
@@ -78,12 +85,14 @@ impl Session {
             .into_iter()
             .map(|entry| entry.input)
             .collect();
-        if pending
+        let returned_pending_mail = pending
             .iter()
-            .any(|item| matches!(item, TurnInput::InterAgentCommunication(_)))
-        {
+            .any(|item| matches!(item, TurnInput::InterAgentCommunication(_)));
+        if returned_pending_mail {
             self.input_queue.pause_wakeups();
             self.input_queue.return_to_mailbox(&mut pending).await;
+        }
+        if returned_injections || returned_pending_mail {
             self.emit_agent_wakeups_updated().await;
         }
         self.send_event(&context, EventMsg::Error(error.clone()))

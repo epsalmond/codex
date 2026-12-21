@@ -1516,12 +1516,18 @@ pub(crate) async fn run_hooks_and_record_drained_inputs(
     let initial_input = initial_input.unwrap_or_default();
     // A forced interrupt can drop the drained batch while a checkpoint is waiting.
     // Record hosted follow-ups and their injected corrections before that wait.
-    let batch_hosted_mail = persist_context == PersistContext::SteeredUserInput
+    let batch_hosted_mail = matches!(
+        persist_context,
+        PersistContext::TurnStart | PersistContext::SteeredUserInput
+    )
         && turn_context.config.multi_agent_v2.disable_native_tools
-        && pending_input.iter().any(|entry| matches!(
-            &entry.input,
-            TurnInput::ResponseItem(item) if matches!(item.item, ResponseItem::AgentMessage { .. })
-        ));
+        && initial_input
+            .iter()
+            .chain(pending_input.iter().map(|entry| &entry.input))
+            .any(|input| matches!(
+                input,
+                TurnInput::ResponseItem(item) if matches!(item.item, ResponseItem::AgentMessage { .. })
+            ));
     let mut checkpoint_agent_mail = false;
     let mut blocked_input = false;
     let mut accepted_user_input = false;
@@ -1599,6 +1605,9 @@ pub(crate) async fn run_hooks_and_record_drained_inputs(
                 .await;
                 record_additional_contexts(sess, turn_context, hook_outcome.additional_contexts)
                     .await;
+                if let Some(report_id) = Session::coordinator_report_id(input_item) {
+                    sess.mark_coordinator_report_recorded(report_id);
+                }
                 checkpoint_agent_mail = true;
                 continue;
             }

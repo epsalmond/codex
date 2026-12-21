@@ -274,7 +274,9 @@ impl Session {
                 .try_enqueue_after_followup(&mut items)
                 .await
         {
-            if let Some(turn) = active.as_mut() {
+            // A taskless reservation leaves the IDs in the mailbox. The task claims them
+            // together with the queued items when it registers.
+            if let Some(turn) = active.as_mut().filter(|turn| turn.task.is_some()) {
                 turn.injected_mail_ids.extend(mail_ids);
             }
             return Ok(0);
