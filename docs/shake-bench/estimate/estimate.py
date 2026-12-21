@@ -44,7 +44,12 @@ STUB_TOKENS = 120
 MIN_OUTPUT_TOKENS = 512
 CALLS = {"custom_tool_call", "function_call", "local_shell_call"}
 OUTPUTS = {f"{call}_output" for call in CALLS}
-OTHER_MODEL_WORK = {"agent_message", "tool_search_call", "web_search_call", "image_generation_call"}
+OTHER_MODEL_WORK = {
+    "agent_message",
+    "tool_search_call",
+    "web_search_call",
+    "image_generation_call",
+}
 SHAKE_MARKERS = {
     " (automatic, cold resume)": "automatic_cold_resume",
     " (automatic, escalated)": "automatic_escalated",
@@ -143,7 +148,8 @@ def parse_command_step(payload, cwd):
         if isinstance(values, str):
             values = json.loads(values)
         if isinstance(values, dict) and all(
-            values.get(key) is None or isinstance(values[key], str) for key in ("cwd", "workdir")
+            values.get(key) is None or isinstance(values[key], str)
+            for key in ("cwd", "workdir")
         ):
             return tool_step(name, values, cwd), False
     except (ValueError, TypeError, RecursionError, OverflowError):
@@ -167,8 +173,18 @@ def usage_sample(payload, moment, turn, group, steps, mixed, *, typed):
     cached = integer(payload.get("cached_input_tokens"))
     if cached is not None and cached > tokens:
         cached = None
-    return Usage(moment, turn, tokens, cached, integer(payload.get("output_tokens")),
-                 typed, None, group, steps, mixed)
+    return Usage(
+        moment,
+        turn,
+        tokens,
+        cached,
+        integer(payload.get("output_tokens")),
+        typed,
+        None,
+        group,
+        steps,
+        mixed,
+    )
 
 
 def record_command(commands, turn, call, command, completed_at, coverage):
@@ -179,8 +195,16 @@ def record_command(commands, turn, call, command, completed_at, coverage):
     end = integer(completed_at)
     seconds = integer(duration.get("secs"))
     nanos = integer(duration.get("nanos"))
-    if not (isinstance(turn, str) and turn and isinstance(call, str) and call
-            and end and seconds is not None and nanos is not None and nanos < 1_000_000_000):
+    if not (
+        isinstance(turn, str)
+        and turn
+        and isinstance(call, str)
+        and call
+        and end
+        and seconds is not None
+        and nanos is not None
+        and nanos < 1_000_000_000
+    ):
         coverage["command_ends_missing_join_fields"] += 1
         return
     start = end - seconds * 1000 - nanos // 1_000_000
@@ -199,8 +223,13 @@ def user_event(item, canonical, payload, turn, owner, moment):
             for part in map(object_fields, content if isinstance(content, list) else [])
             if part.get("type") == "text" and isinstance(part.get("text"), str)
         )
-        return (integer(payload.get("completed_at_ms")) or moment, payload.get("turn_id"),
-                text, canonical.get("client_id"), canonical.get("id"))
+        return (
+            integer(payload.get("completed_at_ms")) or moment,
+            payload.get("turn_id"),
+            text,
+            canonical.get("client_id"),
+            canonical.get("id"),
+        )
     return None
 
 
@@ -233,7 +262,12 @@ def read_transcript(source, coverage):
             if not isinstance(owner, str) or not owner:
                 return None
             source_kind = payload.get("source")
-            role = "child" if payload.get("parent_thread_id") or "subagent" in object_fields(source_kind) else "root"
+            role = (
+                "child"
+                if payload.get("parent_thread_id")
+                or "subagent" in object_fields(source_kind)
+                else "root"
+            )
             thread = Thread(owner, role)
             cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
             minimum_ordinal = integer(payload.get("subagent_history_start_ordinal"))
@@ -241,7 +275,9 @@ def read_transcript(source, coverage):
         if thread is None or moment is None or kind == "session_meta":
             continue
         ordinal = integer(record.get("ordinal"))
-        if minimum_ordinal is not None and (ordinal is None or ordinal < minimum_ordinal):
+        if minimum_ordinal is not None and (
+            ordinal is None or ordinal < minimum_ordinal
+        ):
             coverage["inherited_records_skipped"] += 1
             continue
         if ordinal is not None:
@@ -266,24 +302,37 @@ def read_transcript(source, coverage):
             continue
         if kind == "event_msg":
             turn_id = payload.get("turn_id")
-            canonical = object_fields(payload.get("item")) if item == "item_completed" else {}
+            canonical = (
+                object_fields(payload.get("item")) if item == "item_completed" else {}
+            )
             if item in ("task_started", "turn_started") and isinstance(turn_id, str):
                 turn = turn_id
                 thread.turns.setdefault(turn, [moment, None])
                 steps, saw_output, mixed = {}, False, False
                 last_user = None
-            elif item in ("task_complete", "turn_complete", "turn_aborted") and isinstance(turn_id, str):
+            elif item in (
+                "task_complete",
+                "turn_complete",
+                "turn_aborted",
+            ) and isinstance(turn_id, str):
                 interval = thread.turns.get(turn_id)
                 if interval is not None and interval[1] is None:
                     interval[1] = moment
                 if turn_id == turn:
                     turn, steps, saw_output, mixed = "", {}, False, False
                     last_user = None
-            elif user := user_event(item, canonical, payload, turn, thread.owner, moment):
+            elif user := user_event(
+                item, canonical, payload, turn, thread.owner, moment
+            ):
                 when, user_turn, text, client_id, item_id = user
-                identities = {(kind, value) for kind, value in (("client", client_id), ("item", item_id))
-                              if isinstance(value, str) and value}
-                previous_format = "item_completed" if item == "user_message" else "user_message"
+                identities = {
+                    (kind, value)
+                    for kind, value in (("client", client_id), ("item", item_id))
+                    if isinstance(value, str) and value
+                }
+                previous_format = (
+                    "item_completed" if item == "user_message" else "user_message"
+                )
                 # Older copies may carry both representations with no client ID.
                 # Pair consecutive equivalent inputs within a turn.
                 if last_user == (previous_format, user_turn, text):
@@ -299,10 +348,19 @@ def read_transcript(source, coverage):
             elif item == "token_count":
                 info = object_fields(payload.get("info"))
                 total = object_fields(info.get("total_token_usage"))
-                counters = tuple(integer(total.get(key)) for key in ("input_tokens", "output_tokens"))
+                counters = tuple(
+                    integer(total.get(key)) for key in ("input_tokens", "output_tokens")
+                )
                 if turn and info and None not in counters and counters != legacy_total:
-                    candidate = usage_sample(object_fields(info.get("last_token_usage")),
-                                             moment, turn, group, steps, mixed, typed=False)
+                    candidate = usage_sample(
+                        object_fields(info.get("last_token_usage")),
+                        moment,
+                        turn,
+                        group,
+                        steps,
+                        mixed,
+                        typed=False,
+                    )
                     if candidate is not None and (steps or mixed):
                         legacy[(ordinal, moment, len(legacy))] = candidate
                         steps, saw_output, mixed = {}, False, False
@@ -310,11 +368,26 @@ def read_transcript(source, coverage):
                 if None not in counters:
                     legacy_total = counters
             elif item == "exec_command_end":
-                record_command(legacy_commands, turn_id, payload.get("call_id"), payload,
-                               payload.get("completed_at_ms"), coverage)
-            elif canonical.get("type") == "CommandExecution" and payload.get("thread_id") == thread.owner:
-                record_command(thread.commands, turn_id, canonical.get("id"), canonical,
-                               payload.get("completed_at_ms"), coverage)
+                record_command(
+                    legacy_commands,
+                    turn_id,
+                    payload.get("call_id"),
+                    payload,
+                    payload.get("completed_at_ms"),
+                    coverage,
+                )
+            elif (
+                canonical.get("type") == "CommandExecution"
+                and payload.get("thread_id") == thread.owner
+            ):
+                record_command(
+                    thread.commands,
+                    turn_id,
+                    canonical.get("id"),
+                    canonical,
+                    payload.get("completed_at_ms"),
+                    coverage,
+                )
             continue
         if kind == "turn_context":
             coverage["unmatched_tool_batches"] += bool(steps)
@@ -324,9 +397,15 @@ def read_transcript(source, coverage):
             response = payload.get("response_id")
             usage_turn = payload.get("turn_id")
             if isinstance(response, str) and response and isinstance(usage_turn, str):
-                sample = usage_sample(object_fields(payload.get("usage")), moment, usage_turn,
-                                      group, steps if usage_turn == turn else {},
-                                      mixed if usage_turn == turn else False, typed=True)
+                sample = usage_sample(
+                    object_fields(payload.get("usage")),
+                    moment,
+                    usage_turn,
+                    group,
+                    steps if usage_turn == turn else {},
+                    mixed if usage_turn == turn else False,
+                    typed=True,
+                )
                 if sample is not None:
                     model = payload.get("model")
                     sample.model = model if isinstance(model, str) and model else None
@@ -352,7 +431,11 @@ def read_transcript(source, coverage):
             try:
                 thread.results.setdefault(call_id, result_key(output))
                 # Rough size for the hypothetical context policy only.
-                size = len(output) if isinstance(output, str) else len(json.dumps(output, ensure_ascii=False))
+                size = (
+                    len(output)
+                    if isinstance(output, str)
+                    else len(json.dumps(output, ensure_ascii=False))
+                )
                 thread.result_tokens.setdefault(call_id, (moment, (size + 3) // 4))
             except (ValueError, TypeError, RecursionError, OverflowError):
                 coverage["unreadable_tool_results"] += 1
@@ -397,6 +480,7 @@ def parse_delivery(thread, text, moment, turn, coverage):
         coverage["duplicate_delivery_ids_skipped"] += 1
         return
     thread.deliveries[identifier] = (key, moment, turn)
+
 
 def merged_ranges(intervals):
     ranges = []
@@ -489,7 +573,10 @@ def measure_checks(thread, usage, start, end, rows):
         if not sample.steps:
             continue
         recent = groups[sample.group]
-        batch = [replace(step, result=thread.results.get(call_id)) for call_id, step in sample.steps.items()]
+        batch = [
+            replace(step, result=thread.results.get(call_id))
+            for call_id, step in sample.steps.items()
+        ]
         if any(step.write for step in batch):
             recent.clear()
             continue
@@ -521,11 +608,16 @@ def first_after(times, moment):
 
 def measure_waits(thread, usage, start, end, observed, waits, timing):
     commands = thread.commands
-    candidates = {key for key, (begin, finish) in commands.items()
-                  if start <= finish < end and finish - begin >= LONG}
+    candidates = {
+        key
+        for key, (begin, finish) in commands.items()
+        if start <= finish < end and finish - begin >= LONG
+    }
     observed["commands_at_least_5m"] += len(candidates)
     matched = {}
-    for key, delivered, _ in sorted(thread.deliveries.values(), key=lambda item: item[1]):
+    for key, delivered, _ in sorted(
+        thread.deliveries.values(), key=lambda item: item[1]
+    ):
         recorded = commands.get(key)
         if recorded is not None and recorded[1] <= delivered < end:
             matched.setdefault(key, delivered)
@@ -535,8 +627,10 @@ def measure_waits(thread, usage, start, end, observed, waits, timing):
                 observed["deliveries_without_command_end"] += 1
     observed["matched_commands_at_least_5m"] += len(candidates.intersection(matched))
     observed["unmatched_commands_at_least_5m"] += len(candidates.difference(matched))
-    busy = merged_ranges((begin, finish if finish is not None else max(begin, end))
-                         for begin, finish in thread.turns.values())
+    busy = merged_ranges(
+        (begin, finish if finish is not None else max(begin, end))
+        for begin, finish in thread.turns.values()
+    )
     if not busy:
         return
     starts = sorted(interval[0] for interval in thread.turns.values())
@@ -545,7 +639,9 @@ def measure_waits(thread, usage, start, end, observed, waits, timing):
     by_turn = defaultdict(list)
     for sample in usage:
         by_turn[sample.turn].append(sample.time)
-    completed = sorted(finish for _, finish in thread.turns.values() if finish is not None)
+    completed = sorted(
+        finish for _, finish in thread.turns.values() if finish is not None
+    )
     idle = [(previous[1], following[0]) for previous, following in zip(busy, busy[1:])]
     if completed and busy[-1][1] < end:
         idle.append((busy[-1][1], end))
@@ -558,13 +654,20 @@ def measure_waits(thread, usage, start, end, observed, waits, timing):
         delivered = matched[key]
         following = first_after(starts, finish)
         user_input = first_after(users, finish)
-        if following is None or following > delivered or (user_input is not None and user_input <= delivered):
+        if (
+            following is None
+            or following > delivered
+            or (user_input is not None and user_input <= delivered)
+        ):
             observed["long_idle_without_supported_wake"] += 1
             continue
         # Require the recorded result to belong to the following turn's interval.
-        turns = [turn_id for turn_id, interval in thread.turns.items()
-                 if interval[0] == following
-                 and (interval[1] is None or interval[1] >= delivered)]
+        turns = [
+            turn_id
+            for turn_id, interval in thread.turns.items()
+            if interval[0] == following
+            and (interval[1] is None or interval[1] >= delivered)
+        ]
         if len(turns) != 1:
             observed["long_idle_without_supported_wake"] += 1
             continue
@@ -573,18 +676,29 @@ def measure_waits(thread, usage, start, end, observed, waits, timing):
         sampled = first_after(by_turn[turns[0]], delivered)
         if sampled is not None and (user_input is None or user_input > sampled):
             timing["next_usage_ms"].append(sampled - finish)
-    live = merged_ranges((max(begin, start), finish) for key, (begin, finish) in commands.items()
-                         if key in matched and start <= finish < end)
+    live = merged_ranges(
+        (max(begin, start), finish)
+        for key, (begin, finish) in commands.items()
+        if key in matched and start <= finish < end
+    )
     for begin, finish in overlaps(live, idle):
         previous = bisect_right(usage_times, begin) - 1
         proxy = usage[previous] if previous >= 0 else None
-        waits.append((finish - begin, proxy.tokens if proxy is not None else None,
-                      proxy.cached if proxy is not None else None))
+        waits.append(
+            (
+                finish - begin,
+                proxy.tokens if proxy is not None else None,
+                proxy.cached if proxy is not None else None,
+            )
+        )
 
 
 def simulate(waits):
     result = {}
-    for label, selected in (("all", waits), ("excluding_over_3h", [wait for wait in waits if wait[0] <= OUTLIER])):
+    for label, selected in (
+        ("all", waits),
+        ("excluding_over_3h", [wait for wait in waits if wait[0] <= OUTLIER]),
+    ):
         rows = {}
         for minutes in CADENCES:
             requests = tokens = cached = unknown_input = unknown_cache = periods = 0
@@ -600,9 +714,14 @@ def simulate(waits):
                     unknown_cache += scheduled
                 else:
                     cached += scheduled * cached_proxy
-            rows[str(minutes)] = dict(requests=requests, waits=periods, input_token_proxy=tokens,
-                                      cached_input_token_proxy=cached, requests_missing_input=unknown_input,
-                                      requests_missing_cache=unknown_cache)
+            rows[str(minutes)] = dict(
+                requests=requests,
+                waits=periods,
+                input_token_proxy=tokens,
+                cached_input_token_proxy=cached,
+                requests_missing_input=unknown_input,
+                requests_missing_cache=unknown_cache,
+            )
         result[label] = rows
     result["periods_over_3h"] = sum(wait[0] > OUTLIER for wait in waits)
     return result
@@ -625,11 +744,16 @@ def measure_shake(thread, usage, start, end, observed):
         previous_shake = shakes[index - 1][0] if index else -1
         next_shake = shakes[index + 1][0] if index + 1 < len(shakes) else end
         next_user = first_after(users, before.time + 1)
-        if (before.time <= previous_shake or after.time >= min(end, next_shake)
-                or (next_user is not None and next_user <= after.time)
-                or not before.model or before.model != after.model
-                or not before.typed or not after.typed
-                or after.group != before.group + 1):
+        if (
+            before.time <= previous_shake
+            or after.time >= min(end, next_shake)
+            or (next_user is not None and next_user <= after.time)
+            or not before.model
+            or before.model != after.model
+            or not before.typed
+            or not after.typed
+            or after.group != before.group + 1
+        ):
             observed["ambiguous_pair"] += 1
             continue
         observed["comparable_pairs"] += 1
@@ -642,12 +766,16 @@ def measure_shake(thread, usage, start, end, observed):
         if before.cached is None or after.cached is None:
             observed["pairs_missing_cache"] += 1
             continue
-        extra = 0 if kind == "automatic_cold_resume" else max(
-            0, after.tokens - after.cached - (before.tokens - before.cached)
+        extra = (
+            0
+            if kind == "automatic_cold_resume"
+            else max(0, after.tokens - after.cached - (before.tokens - before.cached))
         )
         calls = 0
         for later in usage[after_index:]:
-            if later.time >= min(end, next_shake, next_user if next_user is not None else end):
+            if later.time >= min(
+                end, next_shake, next_user if next_user is not None else end
+            ):
                 break
             if later.group != after.group or later.model != after.model:
                 break
@@ -655,7 +783,9 @@ def measure_shake(thread, usage, start, end, observed):
         observed["pairs_with_read_count_proxy"] += 1
         observed["extra_uncached_input_tokens"] += extra
         observed["post_shake_calls"] += calls
-        observed["equal_weight_payback_reached"] += calls >= max(1, math.ceil(extra / reduction))
+        observed["equal_weight_payback_reached"] += calls >= max(
+            1, math.ceil(extra / reduction)
+        )
 
 
 def measure_potential(thread, usage, start, end, potential):
@@ -671,20 +801,35 @@ def measure_potential(thread, usage, start, end, potential):
         previous = None
         best = 0
         for sample in series:
-            if previous is not None and (sample.model != previous.model or sample.tokens < previous.tokens):
+            if previous is not None and (
+                sample.model != previous.model or sample.tokens < previous.tokens
+            ):
                 pending.clear()
                 eligible = 0
-            while pending and pending[0][0] < sample.time and sample.tokens - pending[0][1] >= PROTECT_TOKENS:
+            while (
+                pending
+                and pending[0][0] < sample.time
+                and sample.tokens - pending[0][1] >= PROTECT_TOKENS
+            ):
                 _, _, amount = pending.popleft()
                 eligible += amount
             if start <= sample.time < end:
                 best = max(best, min(eligible, max(0, sample.tokens - PROTECT_TOKENS)))
-            results = sorted(thread.result_tokens[call_id] for call_id in sample.steps
-                             if call_id in thread.result_tokens)
+            results = sorted(
+                thread.result_tokens[call_id]
+                for call_id in sample.steps
+                if call_id in thread.result_tokens
+            )
             if results and sample.output is not None:
-                result_end = sample.tokens + sample.output + sum(size for _, size in results)
+                result_end = (
+                    sample.tokens + sample.output + sum(size for _, size in results)
+                )
                 # Establish age only once the entire result batch has arrived.
-                amount = sum(size - STUB_TOKENS for _, size in results if size >= MIN_OUTPUT_TOKENS)
+                amount = sum(
+                    size - STUB_TOKENS
+                    for _, size in results
+                    if size >= MIN_OUTPUT_TOKENS
+                )
                 if amount > 0:
                     pending.append((results[-1][0], result_end, amount))
             previous = sample
@@ -699,30 +844,72 @@ def latency(values):
     if not values:
         return dict(count=0, median_ms=None, p95_ms=None)
     values = sorted(values)
-    return dict(count=len(values), median_ms=median(values),
-                p95_ms=values[math.ceil(0.95 * len(values)) - 1])
+    return dict(
+        count=len(values),
+        median_ms=median(values),
+        p95_ms=values[math.ceil(0.95 * len(values)) - 1],
+    )
 
 
 COVERAGE_FIELDS = (
-    "profile_homes_missing_rollouts", "files_considered", "files_read", "compressed_files_read",
-    "zstd_files_not_read", "files_unreadable", "non_regular_files_skipped",
-    "missing_first_session_metadata", "duplicate_thread_files_skipped", "malformed_lines",
-    "foreign_records_skipped", "foreign_deliveries_skipped", "inherited_records_skipped",
-    "duplicate_ordinals_skipped", "duplicate_delivery_ids_skipped", "cell_deliveries_excluded",
-    "unknown_delivery_format", "command_ends_missing_join_fields", "unmatched_tool_batches",
-    "unreadable_tool_results", "root_threads_in_window", "child_threads_in_window",
-    "threads_without_attributable_usage", "legacy_only_threads_in_window",
-    "typed_usage_responses", "legacy_usage_responses",
+    "profile_homes_missing_rollouts",
+    "files_considered",
+    "files_read",
+    "compressed_files_read",
+    "zstd_files_not_read",
+    "files_unreadable",
+    "non_regular_files_skipped",
+    "missing_first_session_metadata",
+    "duplicate_thread_files_skipped",
+    "malformed_lines",
+    "foreign_records_skipped",
+    "foreign_deliveries_skipped",
+    "inherited_records_skipped",
+    "duplicate_ordinals_skipped",
+    "duplicate_delivery_ids_skipped",
+    "cell_deliveries_excluded",
+    "unknown_delivery_format",
+    "command_ends_missing_join_fields",
+    "unmatched_tool_batches",
+    "unreadable_tool_results",
+    "root_threads_in_window",
+    "child_threads_in_window",
+    "threads_without_attributable_usage",
+    "legacy_only_threads_in_window",
+    "typed_usage_responses",
+    "legacy_usage_responses",
 )
-CHECK_FIELDS = tuple(kind + "_" + field for kind in ("pure_poll", "watch", "mixed")
-                     for field in ("responses", "input_tokens", "cached_input_tokens", "unknown_cache_responses"))
-DELIVERY_FIELDS = ("process_deliveries", "deliveries_without_command_end", "commands_at_least_5m",
-                   "matched_commands_at_least_5m", "unmatched_commands_at_least_5m",
-                   "long_idle_without_supported_wake")
-SHAKE_FIELDS = ("unpaired", "ambiguous_pair", "comparable_pairs", "pairs_without_reduction",
-                "pairs_with_reduction", "observed_input_drop_tokens", "pairs_missing_cache",
-                "pairs_with_read_count_proxy", "extra_uncached_input_tokens", "post_shake_calls",
-                "equal_weight_payback_reached")
+CHECK_FIELDS = tuple(
+    kind + "_" + field
+    for kind in ("pure_poll", "watch", "mixed")
+    for field in (
+        "responses",
+        "input_tokens",
+        "cached_input_tokens",
+        "unknown_cache_responses",
+    )
+)
+DELIVERY_FIELDS = (
+    "process_deliveries",
+    "deliveries_without_command_end",
+    "commands_at_least_5m",
+    "matched_commands_at_least_5m",
+    "unmatched_commands_at_least_5m",
+    "long_idle_without_supported_wake",
+)
+SHAKE_FIELDS = (
+    "unpaired",
+    "ambiguous_pair",
+    "comparable_pairs",
+    "pairs_without_reduction",
+    "pairs_with_reduction",
+    "observed_input_drop_tokens",
+    "pairs_missing_cache",
+    "pairs_with_read_count_proxy",
+    "extra_uncached_input_tokens",
+    "post_shake_calls",
+    "equal_weight_payback_reached",
+)
 ASSUMPTIONS = (
     "Repeated-check flags use Nenpi's signatures, a threshold of 3 distinct responses and a lookback of 30 normalized tool calls per owner and prompt group. Mixed flags include responses with other work. Repeated reads can be legitimate.",
     "Process delivery counts exclude Code Mode cell messages. Coverage counts unique cell deliveries in the window. Wake timing requires an owned command end, five minutes immediately between turns, and a following turn without a user message.",
@@ -745,30 +932,48 @@ def build_report(homes, start, end):
     coverage = zeroes(COVERAGE_FIELDS)
     roots = []
     for home in homes:
-        profile_roots = [root for name in ("sessions", "archived_sessions")
-                         if (root := home / name).is_dir()]
+        profile_roots = [
+            root
+            for name in ("sessions", "archived_sessions")
+            if (root := home / name).is_dir()
+        ]
         roots.extend(profile_roots)
         if not profile_roots:
             coverage["profile_homes_missing_rollouts"] += 1
     sections = {}
     for role in ("root", "child"):
         sections[role] = (
-            zeroes((*CHECK_FIELDS, "recipe_only_responses")), zeroes(DELIVERY_FIELDS), [],
-            defaultdict(list), zeroes((*SHAKE_FIELDS, *("markers_" + kind for kind in SHAKE_MARKERS.values()))),
-            zeroes(("prompt_groups_with_candidate", "largest_candidate_input_drop_tokens")),
+            zeroes((*CHECK_FIELDS, "recipe_only_responses")),
+            zeroes(DELIVERY_FIELDS),
+            [],
+            defaultdict(list),
+            zeroes(
+                (*SHAKE_FIELDS, *("markers_" + kind for kind in SHAKE_MARKERS.values()))
+            ),
+            zeroes(
+                ("prompt_groups_with_candidate", "largest_candidate_input_drop_tokens")
+            ),
         )
     for thread in records_for_roots(roots, coverage, start):
-        coverage["cell_deliveries_excluded"] += sum(start <= moment < end for moment in thread.cells.values())
+        coverage["cell_deliveries_excluded"] += sum(
+            start <= moment < end for moment in thread.cells.values()
+        )
         if not any(
-            start <= moment < end for moment in chain(
+            start <= moment < end
+            for moment in chain(
                 (sample.time for sample in thread.usage.values()),
-                (row[0] for row in thread.turns.values()), (row[1] for row in thread.commands.values()),
-                (row[1] for row in thread.deliveries.values()), thread.cells.values(),
+                (row[0] for row in thread.turns.values()),
+                (row[1] for row in thread.commands.values()),
+                (row[1] for row in thread.deliveries.values()),
+                thread.cells.values(),
                 (row[0] for row in thread.shakes),
             )
         ):
             continue
-        usage = sorted((row for row in thread.usage.values() if row.time < end), key=lambda row: row.time)
+        usage = sorted(
+            (row for row in thread.usage.values() if row.time < end),
+            key=lambda row: row.time,
+        )
         coverage[thread.role + "_threads_in_window"] += 1
         in_window = sum(sample.time >= start for sample in usage)
         coverage["threads_without_attributable_usage"] += not in_window
@@ -785,15 +990,24 @@ def build_report(homes, start, end):
     summary = {}
     for role, (checks, observed, waits, times, applied, potential) in sections.items():
         summary[role] = dict(
-            observed_checks=dict(checks), observed_process_completion=dict(observed),
-            observed_wake_timing={key: latency(times[key]) for key in
-                                  ("next_turn_ms", "delivery_ms", "next_usage_ms")},
-            hypothetical_cadence=simulate(waits), applied_shake=dict(applied),
+            observed_checks=dict(checks),
+            observed_process_completion=dict(observed),
+            observed_wake_timing={
+                key: latency(times[key])
+                for key in ("next_turn_ms", "delivery_ms", "next_usage_ms")
+            },
+            hypothetical_cadence=simulate(waits),
+            applied_shake=dict(applied),
             potential_context_reduction=dict(potential),
         )
-    return dict(schema_version=1, window=dict(start_utc=iso_time(start), end_utc_exclusive=iso_time(end)),
-                profile_homes=len(homes), coverage=dict(coverage), by_owner=summary,
-                assumptions=ASSUMPTIONS)
+    return dict(
+        schema_version=1,
+        window=dict(start_utc=iso_time(start), end_utc_exclusive=iso_time(end)),
+        profile_homes=len(homes),
+        coverage=dict(coverage),
+        by_owner=summary,
+        assumptions=ASSUMPTIONS,
+    )
 
 
 def print_text(report):
@@ -803,9 +1017,14 @@ def print_text(report):
     print("\nCoverage")
     for key, value in report["coverage"].items():
         print(f"  {key.replace('_', ' ')} = {value:,}")
-    labels = {"observed_checks": "Heuristic repeated-check flags", "observed_process_completion": "Observed process completion",
-              "observed_wake_timing": "Observed wake timing (ms)", "hypothetical_cadence": "Hypothetical request cadence",
-              "applied_shake": "Applied Shake and illustrative payback", "potential_context_reduction": "Potential context reduction"}
+    labels = {
+        "observed_checks": "Heuristic repeated-check flags",
+        "observed_process_completion": "Observed process completion",
+        "observed_wake_timing": "Observed wake timing (ms)",
+        "hypothetical_cadence": "Hypothetical request cadence",
+        "applied_shake": "Applied Shake and illustrative payback",
+        "potential_context_reduction": "Potential context reduction",
+    }
     for role, results in report["by_owner"].items():
         print(f"\n{role.title()} threads")
         for section, values in results.items():
@@ -814,15 +1033,23 @@ def print_text(report):
                 for label in ("all", "excluding_over_3h"):
                     print(f"    {label.replace('_', ' ')}")
                     for minutes, row in values[label].items():
-                        print(f"      {minutes} min · {row['requests']:,} requests in {row['waits']:,} waits"
-                              f" · {row['input_token_proxy']:,} input proxy"
-                              f" ({row['cached_input_token_proxy']:,} cached)"
-                              f" · missing input/cache for {row['requests_missing_input']:,}/{row['requests_missing_cache']:,} requests")
+                        print(
+                            f"      {minutes} min · {row['requests']:,} requests in {row['waits']:,} waits"
+                            f" · {row['input_token_proxy']:,} input proxy"
+                            f" ({row['cached_input_token_proxy']:,} cached)"
+                            f" · missing input/cache for {row['requests_missing_input']:,}/{row['requests_missing_cache']:,} requests"
+                        )
                 print(f"    Periods over 3h = {values['periods_over_3h']:,}")
             elif section == "observed_wake_timing":
                 for metric, row in values.items():
-                    sample = f"median {row['median_ms']}, p95 {row['p95_ms']}" if row["count"] else "unavailable"
-                    print(f"    {metric.removesuffix('_ms').replace('_', ' ')} · {sample} · n={row['count']:,}")
+                    sample = (
+                        f"median {row['median_ms']}, p95 {row['p95_ms']}"
+                        if row["count"]
+                        else "unavailable"
+                    )
+                    print(
+                        f"    {metric.removesuffix('_ms').replace('_', ' ')} · {sample} · n={row['count']:,}"
+                    )
             else:
                 for key, value in values.items():
                     print(f"    {key.replace('_', ' ')} = {value:,}")
@@ -833,9 +1060,18 @@ def print_text(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--since", default="7d", help="Relative window, for example 7d or 12h")
-    parser.add_argument("--codex-home", type=Path, action="append", help="Profile home. Repeat to combine homes.")
-    parser.add_argument("--json", action="store_true", help="Print a share-safe JSON aggregate")
+    parser.add_argument(
+        "--since", default="7d", help="Relative window, for example 7d or 12h"
+    )
+    parser.add_argument(
+        "--codex-home",
+        type=Path,
+        action="append",
+        help="Profile home. Repeat to combine homes.",
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Print a share-safe JSON aggregate"
+    )
     args = parser.parse_args()
     matched = re.fullmatch(r"([1-9][0-9]{0,5})([dhm])", args.since)
     if matched is None:
@@ -849,8 +1085,15 @@ def main():
         parser.error("--since starts before the supported calendar range")
     default_home = os.environ.get("CODEX_HOME") or "~/.codex"
     try:
-        homes = sorted({path.expanduser().resolve() for path in args.codex_home or [Path(default_home)]})
-        report = build_report(homes, timestamp(start.isoformat()), timestamp(end.isoformat()))
+        homes = sorted(
+            {
+                path.expanduser().resolve()
+                for path in args.codex_home or [Path(default_home)]
+            }
+        )
+        report = build_report(
+            homes, timestamp(start.isoformat()), timestamp(end.isoformat())
+        )
     except (OSError, RuntimeError, ValueError):
         parser.error("could not read the selected profile homes")
     if args.json:

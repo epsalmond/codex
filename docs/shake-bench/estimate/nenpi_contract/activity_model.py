@@ -73,7 +73,9 @@ def _object_properties(tokens, opening, *, numbers=False):
                 value = ast.literal_eval("".join(prop[2:]))
             except (SyntaxError, ValueError):
                 value = None
-            if isinstance(value, list) and all(isinstance(v, (str, int)) for v in value):
+            if isinstance(value, list) and all(
+                isinstance(v, (str, int)) for v in value
+            ):
                 fields[key] = value
         if len(prop) == 3:
             value = _literal(prop[2])
@@ -119,9 +121,9 @@ def exec_operations(code):
     tokens = [m.group() for m in _JS_TOKEN.finditer(code) if m.lastgroup != "comment"]
     found = []
     for i in range(len(tokens) - 3):
-        if tokens[i:i+2] != ["tools", "."] or tokens[i+3] != "(":
+        if tokens[i : i + 2] != ["tools", "."] or tokens[i + 3] != "(":
             continue
-        name = tokens[i+2]
+        name = tokens[i + 2]
         opening = i + 4
         if opening >= len(tokens) or tokens[opening] != "{":
             found.append(ProjectedOperation(unknown_tool_step(name)))
