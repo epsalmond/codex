@@ -731,6 +731,11 @@ async fn injected_child_final_survives_parent_interrupt() -> Result<()> {
     let builder = test_codex().with_config(|config| {
         config
             .features
+            .enable(Feature::MultiAgentV2)
+            .expect("route plaintext injection through the native mailbox");
+        config.multi_agent_v2.disable_native_tools = false;
+        config
+            .features
             .disable(Feature::InstantInterrupt)
             .expect("keep mail queued during sampling");
         // Mail must be durable even when no interruption marker is written.

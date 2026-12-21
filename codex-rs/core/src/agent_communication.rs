@@ -34,6 +34,7 @@ pub(crate) enum AgentCommunicationKind {
     Followup,
     Result,
     CompletionWatcher,
+    ClientInjection,
 }
 
 impl AgentCommunicationKind {
@@ -43,6 +44,7 @@ impl AgentCommunicationKind {
             Self::Message | Self::ParentMessage => "message",
             Self::Followup => "followup",
             Self::Result | Self::CompletionWatcher => "result",
+            Self::ClientInjection => "client_injection",
         }
     }
 }
@@ -196,6 +198,10 @@ impl PendingAgentMessage {
         self.kind() == Some(AgentCommunicationKind::Result)
     }
 
+    pub(crate) fn is_client_injection(&self) -> bool {
+        self.kind() == Some(AgentCommunicationKind::ClientInjection)
+    }
+
     pub(crate) fn awaits_result_write(&self) -> bool {
         self.delivery
             .as_ref()
@@ -248,6 +254,14 @@ pub(crate) struct MessageDelivery {
 }
 
 impl MessageDelivery {
+    pub(crate) fn client_injection() -> Self {
+        Self {
+            kind: AgentCommunicationKind::ClientInjection,
+            source_tool_call_id: None,
+            publication: None,
+        }
+    }
+
     pub(crate) fn publish(
         context: &AgentCommunicationContext,
         message_id: Option<ResponseItemId>,

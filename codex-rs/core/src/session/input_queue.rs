@@ -405,6 +405,19 @@ impl InputQueue {
             .collect()
     }
 
+    /// Take the native client injections that sampling has not drained yet.
+    pub(crate) async fn take_mailbox_client_injections(&self) -> Vec<crate::PendingAgentMessage> {
+        let mut mailbox = self.mailbox_pending_mails.lock().await;
+        let (injections, remaining): (VecDeque<_>, VecDeque<_>) = mailbox
+            .drain(..)
+            .partition(|mail| mail.communication.is_client_injection());
+        *mailbox = remaining;
+        injections
+            .into_iter()
+            .map(|mail| mail.communication)
+            .collect()
+    }
+
     /// Returns whether mail is ready for delivery. Paused wakeups hold trigger-turn mail.
     pub(crate) async fn has_pending_mailbox_items(&self) -> bool {
         let paused = self.wakeups_paused();

@@ -2002,6 +2002,13 @@ impl Session {
                     self.record_annotated_conversation_items(context, &model_info, vec![item])
                         .await;
                 }
+                InputQueueEntry {
+                    input: TurnInput::InterAgentCommunication(communication),
+                    ..
+                } if communication.is_client_injection() => {
+                    self.record_inter_agent_communication(context, &model_info, communication)
+                        .await;
+                }
                 entry => remaining_input.push(entry),
             }
         }
@@ -2009,6 +2016,11 @@ impl Session {
         self.input_queue
             .extend_pending_input_for_turn_state(&turn.turn_state, remaining_input)
             .await;
+        // Native injections not yet claimed by the task follow the recovery copies above.
+        for communication in self.input_queue.take_mailbox_client_injections().await {
+            self.record_inter_agent_communication(context, &model_info, communication)
+                .await;
+        }
     }
 
     pub(super) async fn cancel_running_task(

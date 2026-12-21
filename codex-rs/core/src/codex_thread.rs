@@ -1,6 +1,7 @@
 use crate::WithTurnExtensionData;
 use crate::agent::AgentStatus;
 use crate::agent::api::AgentControl;
+use crate::agent_communication::MessageDelivery;
 use crate::config::ConstraintResult;
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianReviewEvidence;
@@ -713,6 +714,16 @@ impl CodexThread {
         op: Op,
         trace: Option<W3cTraceContext>,
     ) -> CodexResult<String> {
+        self.submit_with_message_delivery(op, trace, /*message_delivery*/ None)
+            .await
+    }
+
+    async fn submit_with_message_delivery(
+        &self,
+        op: Op,
+        trace: Option<W3cTraceContext>,
+        message_delivery: Option<MessageDelivery>,
+    ) -> CodexResult<String> {
         if (self.session_isolation() == SessionIsolation::Explicit
             || self.tool_policy().dynamic_tools_only)
             && matches!(op, Op::Review { .. })
@@ -738,7 +749,7 @@ impl CodexThread {
                 /*parent_turn_id*/ None,
                 /*root_turn_id*/ None,
                 residency_guard,
-                /*message_delivery*/ None,
+                message_delivery,
             )
             .await
     }
@@ -1446,10 +1457,14 @@ impl CodexThread {
                 .pin_v2_residency(self)
                 .await?;
             for communication in messages {
-                self.submit(Op::InterAgentCommunication {
-                    communication,
-                    start_options: TurnStartOptions::default(),
-                })
+                self.submit_with_message_delivery(
+                    Op::InterAgentCommunication {
+                        communication,
+                        start_options: TurnStartOptions::default(),
+                    },
+                    /*trace*/ None,
+                    Some(MessageDelivery::client_injection()),
+                )
                 .await?;
             }
             return Ok(());
