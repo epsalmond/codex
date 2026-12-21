@@ -230,3 +230,42 @@ python3 -I -S -B "$resources/shake-estimate/estimate.py" --codex-home "$work/non
 grep -Fq '"schema_version": 1' "$work/estimate"
 test -x "$work/canonical/extract/usr/bin/codex-shake-estimate"
 echo 'canonical archive and Debian package include the Shake resources'
+
+# The workflow runs its current helper against a separately checked-out
+# release source. This fixture has the layout from before the new commands.
+legacy_source="$work/legacy-source"
+mkdir -p "$legacy_source/codex-rs/tui"
+ln -s "$repo_root/scripts" "$legacy_source/scripts"
+ln -s "$repo_root/NOTICE" "$legacy_source/NOTICE"
+ln -s "$repo_root/codex-rs/Cargo.toml" "$legacy_source/codex-rs/Cargo.toml"
+ln -s "$repo_root/codex-rs/docs" "$legacy_source/codex-rs/docs"
+ln -s "$repo_root/codex-rs/scripts" "$legacy_source/codex-rs/scripts"
+ln -s "$repo_root/codex-rs/tui/assets" "$legacy_source/codex-rs/tui/assets"
+
+package_fixture() (
+  cd "$fixture"
+  bash "$script_dir/fork-release-build.sh" package-archive \
+    --repo-root "$1" --target "$target" --version "$source_version" \
+    --stage-dir "$2/stage" --archive "$2/source.tar.gz" \
+    --bwrap-bin "$fixture/target/release/bwrap" \
+    --exec-server-bin "$fixture/target/release/codex-exec-server" \
+    --rg-bin "$fixture/target/release/rg"
+)
+
+mkdir -p "$work/historical"
+package_fixture "$legacy_source" "$work/historical"
+historical="$(tar -tzf "$work/historical/source.tar.gz")"
+grep -Fxq codex-shake-estimate <<< "$historical"
+if grep -Eq '^codex-resources/shake-(estimate|skills)' <<< "$historical"; then
+  echo "historical archive unexpectedly includes a new Shake resource" >&2
+  exit 1
+fi
+
+mkdir -p "$legacy_source/codex-rs/cli/src" "$work/incomplete"
+ln -s "$repo_root/codex-rs/cli/src/estimate.rs" "$legacy_source/codex-rs/cli/src/estimate.rs"
+if package_fixture "$legacy_source" "$work/incomplete" > "$work/incomplete/log" 2>&1; then
+  echo "archive with a new estimate command and missing resources unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq 'docs/shake-bench/estimate/estimate.py' "$work/incomplete/log"
+echo 'current release helper accepts historical source and rejects an incomplete new source'

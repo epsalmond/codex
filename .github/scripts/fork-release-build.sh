@@ -177,17 +177,35 @@ package_archive() {
   install -m 755 "$legacy_src/scripts/codex-shake-estimate" \
     "$legacy_src/scripts/shake-savings-estimate.py" "$stage/"
   install -m 644 "$legacy_src/scripts/pricing_lib.py" "$legacy_src/pricing.json" "$stage/"
+
+  # The workflow can package a historical source with the current release
+  # helper. Use the checked-out source to decide which resources it expects.
+  local resource_paths=()
   local skill_path=codex-resources/shake-skills/codex-shake-wait-for
-  mkdir -p "$stage/$skill_path/references"
-  install -m 644 "$repo_root/docs/shake-wait-for/SKILL.md" "$stage/$skill_path/SKILL.md"
-  install -m 644 "$repo_root/docs/shake-wait-for/references/recipes.md" \
-    "$stage/$skill_path/references/recipes.md"
+  local skill_src="$repo_root/docs/shake-wait-for"
+  if [[ -f "$repo_root/codex-rs/install-context/src/shake.rs" || -d "$skill_src" ]]; then
+    mkdir -p "$stage/$skill_path/references"
+    install -m 644 "$skill_src/SKILL.md" "$stage/$skill_path/SKILL.md"
+    install -m 644 "$skill_src/references/recipes.md" "$stage/$skill_path/references/recipes.md"
+    resource_paths+=("$skill_path/SKILL.md" "$skill_path/references/recipes.md")
+  fi
   local estimate_path=codex-resources/shake-estimate
   local estimate_src="$repo_root/docs/shake-bench/estimate"
-  mkdir -p "$stage/$estimate_path/nenpi_contract"
-  install -m 644 "$estimate_src/estimate.py" "$stage/$estimate_path/"
-  install -m 644 "$estimate_src"/nenpi_contract/*.py "$estimate_src/nenpi_contract/LICENSE" \
-    "$stage/$estimate_path/nenpi_contract/"
+  if [[ -f "$repo_root/codex-rs/cli/src/estimate.rs" || -d "$estimate_src" ]]; then
+    local estimate_files=(
+      estimate.py
+      nenpi_contract/__init__.py
+      nenpi_contract/activity_model.py
+      nenpi_contract/command_classification.py
+      nenpi_contract/LICENSE
+    )
+    local file
+    mkdir -p "$stage/$estimate_path/nenpi_contract"
+    for file in "${estimate_files[@]}"; do
+      install -m 644 "$estimate_src/$file" "$stage/$estimate_path/$file"
+      resource_paths+=("$estimate_path/$file")
+    done
+  fi
   ln -s bin/codex "$stage/codex"
   ln -s bin/codex-code-mode-host "$stage/codex-code-mode-host"
   tar -C "$stage" -czf "$archive" \
@@ -200,13 +218,7 @@ package_archive() {
     bin/codex
     bin/codex-code-mode-host
     codex-path/rg
-    "$skill_path/SKILL.md"
-    "$skill_path/references/recipes.md"
-    "$estimate_path/estimate.py"
-    "$estimate_path/nenpi_contract/__init__.py"
-    "$estimate_path/nenpi_contract/activity_model.py"
-    "$estimate_path/nenpi_contract/command_classification.py"
-    "$estimate_path/nenpi_contract/LICENSE"
+    "${resource_paths[@]}"
     codex
     codex-code-mode-host
     codex-shake-estimate
