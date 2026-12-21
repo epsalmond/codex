@@ -1965,6 +1965,10 @@ impl Session {
 
     /// Injection acknowledges queueing. After the task stops, save its mail
     /// before interruption or suspension discards the remaining input.
+    ///
+    /// Native client injections keep their order relative to one another.
+    /// They can appear in history before older mail that stays queued for
+    /// the next turn, which preserves that mail's wake and receipt handling.
     pub(crate) async fn record_pending_agent_mail(
         &self,
         context: &TurnContext,
