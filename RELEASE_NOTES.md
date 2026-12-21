@@ -28,7 +28,17 @@ session shutdown and bounded terminal diagnostics. Code Mode uses its existing
 [Task and Service behavior](README.md#automatic-process-and-cell-completion)
 ([#93](https://github.com/epsalmond/codex/issues/93)).
 
-A background command or running Code Mode script now reports its result to the agent once it finishes, so the model stops spending requests on checks. Code Mode's `wait` is replaced by `exec_terminate`, and empty `write_stdin` polls of non-TTY sessions are refused. See [automatic process and cell completion](README.md#automatic-process-and-cell-completion) and the [release notes](releases/2026-10-14-automatic-cell-completion.md) ([#79](https://github.com/epsalmond/codex/issues/79)).
+Eligible non-interactive commands and Code Mode scripts deliver their terminal result to the owning agent. In automatic delivery mode, Code Mode exposes `exec_terminate` for cancellation, and empty `write_stdin` polls of eligible non-TTY sessions are refused. Compatibility mode and interactive TTYs use their supported collection tools. See [automatic process and cell completion](README.md#automatic-process-and-cell-completion) and the [release notes](releases/2026-10-14-automatic-cell-completion.md) ([#79](https://github.com/epsalmond/codex/issues/79)).
+
+## Wait-for and local estimates
+
+`codex-shake wait-for run -- COMMAND` runs a command once on Linux or macOS,
+returns the command's exit status, and keeps a private log. A packaged
+session may offer an opt-in waiting skill. See the [waiting guide](docs/wait-for.md).
+
+`codex-shake estimate --since 7d` reads local rollouts only when invoked and
+reports aggregate coverage, checks, deliveries, cadence alternatives and
+context measurements. See the [offline estimator guide](docs/shake-bench/estimate/README.md).
 
 ## Recorded child reports after compaction
 

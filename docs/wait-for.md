@@ -253,3 +253,17 @@ median of 65 minutes old. Of the estimated input tokens, 99.37% had been
 cached **when the prior requests ran**. Future cache hits, quota usage, cost
 and time savings require separate measurements. The underlying session
 logs remain private.
+
+## What to compare next
+
+For a controlled comparison, pair runs with the same task, model, and acceptance
+tests. Record whether a child inherits its parent's history, how much rebriefing
+it needs, and total recorded input and output across the tree. The history
+defaults differ at the source revisions below and both are configurable.
+[Codex Shake spawn defaults](https://github.com/epsalmond/codex/blob/c6c14497712f97f097a395d9bd2d279823b8fb8b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs#L244-L257).
+[Upstream spawn defaults](https://github.com/openai/codex/blob/fe973433d0/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs#L239-L252).
+
+Measure cache rebuilds and recovery from Shake separately. Include failed
+parent turns with children still running, and record when the user actually
+gets a complete answer. Comparisons of semantic navigation should use the
+same repository revision and acceptance test.
