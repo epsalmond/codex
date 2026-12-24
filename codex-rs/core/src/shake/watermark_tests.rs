@@ -41,7 +41,7 @@ fn image_message(image_url: &str) -> ResponseItemEnvelope {
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url.to_string(),
+                    image_url: image_url.into(),
                 },
                 detail: None,
             },

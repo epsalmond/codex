@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -44,6 +45,7 @@ pub(crate) struct EventProcessorWithHumanOutput {
     last_completed_turn: Option<CompletedTurnMessage>,
     last_total_token_usage: Option<ThreadTokenUsage>,
     last_turn_diff: String,
+    running_mcp_calls: HashMap<String, (String, String)>,
 }
 
 #[derive(Clone)]
@@ -78,6 +80,7 @@ impl EventProcessorWithHumanOutput {
             last_completed_turn: None,
             last_total_token_usage: None,
             last_turn_diff: String::new(),
+            running_mcp_calls: HashMap::new(),
         }
     }
 
@@ -115,13 +118,18 @@ impl EventProcessorWithHumanOutput {
                     command.style(self.bold),
                 ));
             }
-            ThreadItemPayload::McpToolCall { server, tool, .. } => {
+            ThreadItemPayload::McpToolCall {
+                id, server, tool, ..
+            } => {
+                let label = format!("{server}/{tool}");
                 self.output.stderr(format_args!(
                     "{} {} {}",
                     "mcp:".style(self.bold),
-                    format!("{server}/{tool}").style(self.cyan),
+                    label.style(self.cyan),
                     "started".style(self.dimmed)
                 ));
+                self.running_mcp_calls
+                    .insert(id.clone(), (label, String::new()));
             }
             ThreadItemPayload::WebSearch(item) => {
                 self.output.stderr(format_args!(
@@ -233,12 +241,14 @@ impl EventProcessorWithHumanOutput {
                 }
             }
             ThreadItemPayload::McpToolCall {
+                id,
                 server,
                 tool,
                 status,
                 error,
                 ..
             } => {
+                self.running_mcp_calls.remove(&id);
                 let status_text = match status {
                     McpToolCallStatus::Completed => "completed".style(self.green),
                     McpToolCallStatus::Failed => "failed".style(self.red),
@@ -366,6 +376,24 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                 self.render_item_started(&notification.item.payload);
                 CodexStatus::Running
             }
+            ServerNotification::McpToolCallProgress(progress) => {
+                let message =
+                    sanitize_terminal_text(progress.message.into()).replace(['\n', '\t'], " ");
+                if let Some((label, last_message)) =
+                    self.running_mcp_calls.get_mut(&progress.item_id)
+                    && !message.trim().is_empty()
+                    && *last_message != message
+                {
+                    *last_message = message;
+                    self.output.stderr(format_args!(
+                        "{} {} {}",
+                        "mcp:".style(self.bold),
+                        label.style(self.cyan),
+                        last_message.style(self.dimmed)
+                    ));
+                }
+                CodexStatus::Running
+            }
             ServerNotification::ItemCompleted(notification) => {
                 self.render_item_completed(notification.item.payload);
                 CodexStatus::Running
@@ -468,6 +496,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     self.render_agent_message(&message);
                 }
                 self.final_message_rendered = false;
+                self.running_mcp_calls.clear();
                 self.last_turn_diff.clear();
                 CodexStatus::Running
             }

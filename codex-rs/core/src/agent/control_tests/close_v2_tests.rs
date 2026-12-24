@@ -12,6 +12,7 @@ fn followup(caller: ThreadId, target: AgentTarget, config: &Config) -> SendReque
             message: AgentMessage::Plaintext("more work".to_string()),
             mode: MessageDeliveryMode::TriggerTurn,
             source_tool_call_id: None,
+            source_response_id: None,
         },
         start_options: Default::default(),
     }

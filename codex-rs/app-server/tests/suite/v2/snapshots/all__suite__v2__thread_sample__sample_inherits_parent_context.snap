@@ -92,14 +92,13 @@ Settings:
     </environment_context>
 06:message/user:
     Initial turn
-07:configuration_update:reasoning={"effort":"high"}
 -- request 2 (turn) --
-08:reasoning:summary=Check the release.:encrypted=true
-09:message/assistant:
+07:reasoning:summary=Check the release.:encrypted=true
+08:message/assistant:
     Done
-10:message/user:
+09:message/user:
     Continue identically
-11:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}
 
 ## Window 2 (after request 2: input repeated)
 Settings: same as window 1
@@ -179,13 +178,12 @@ Settings: same as window 1
     </environment_context>
 06:message/user:
     Initial turn
-07:configuration_update:reasoning={"effort":"high"}
-08:reasoning:summary=Check the release.:encrypted=true
-09:message/assistant:
+07:reasoning:summary=Check the release.:encrypted=true
+08:message/assistant:
     Done
-10:message/user:
+09:message/user:
     Continue identically
-11:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}
 
 ## Window 3 (after request 3: input repeated)
 Settings: same as window 1
@@ -265,10 +263,9 @@ Settings: same as window 1
     </environment_context>
 06:message/user:
     Initial turn
-07:configuration_update:reasoning={"effort":"high"}
-08:reasoning:summary=Check the release.:encrypted=true
-09:message/assistant:
+07:reasoning:summary=Check the release.:encrypted=true
+08:message/assistant:
     Done
-10:message/user:
+09:message/user:
     Continue identically
-11:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}

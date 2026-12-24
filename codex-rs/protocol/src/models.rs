@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
@@ -40,6 +41,7 @@ mod item_metadata;
 mod mcp_content;
 
 use mcp_content::convert_mcp_content_to_items;
+use mcp_content::is_json_fallback;
 
 #[cfg(test)]
 #[path = "reasoning_content_tests.rs"]
@@ -63,6 +65,7 @@ pub use item_metadata::ContentItemKind;
 pub use item_metadata::ContentItemMetadata;
 pub use item_metadata::ContentItemNamespace;
 pub use item_metadata::ContentItemProvenance;
+pub use mcp_content::McpToolOutput;
 
 /// Controls the per-command sandbox override requested by a shell-like tool call.
 #[derive(
@@ -1013,7 +1016,7 @@ impl ContentItem {
 #[serde(untagged)]
 #[ts(untagged)]
 pub enum ImageReference {
-    Inline { image_url: String },
+    Inline { image_url: Arc<str> },
     File { file_id: String },
 }
 
@@ -1403,7 +1406,7 @@ pub enum ResponseItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         revised_prompt: Option<String>,
-        result: String,
+        result: Arc<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
@@ -2129,7 +2132,9 @@ pub fn local_image_content_items(
         });
     }
     items.push(ContentItem::InputImage {
-        image: ImageReference::Inline { image_url },
+        image: ImageReference::Inline {
+            image_url: Arc::from(image_url),
+        },
         detail: Some(detail),
     });
     if label_number.is_some() {
@@ -2493,6 +2498,14 @@ impl<'de> Deserialize<'de> for FunctionCallOutputPayload {
     }
 }
 
+/// How to present MCP results that contain both structured JSON and content blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpOutputMode {
+    #[default]
+    PreferStructured,
+    PreserveBoth,
+}
+
 impl CallToolResult {
     pub fn from_result(result: Result<Self, String>) -> Self {
         match result {
@@ -2517,7 +2530,24 @@ impl CallToolResult {
         self.is_error != Some(true)
     }
 
-    pub fn as_function_call_output_payload(&self) -> FunctionCallOutputPayload {
+    /// Keep the server's WWW-Authenticate header available for interactive sign-in
+    /// without recording it in history or diagnostic traces.
+    pub fn without_auth_challenge(&self) -> Cow<'_, Self> {
+        const CHALLENGE: &str = "mcp/www_authenticate";
+        let mut recorded = Cow::Borrowed(self);
+        if let Some(meta) = &self.meta
+            && meta.get(CHALLENGE).is_some()
+            && let Some(serde_json::Value::Object(meta)) = &mut recorded.to_mut().meta
+        {
+            meta.remove(CHALLENGE);
+        }
+        recorded
+    }
+
+    pub fn as_function_call_output_payload(
+        &self,
+        mode: McpOutputMode,
+    ) -> FunctionCallOutputPayload {
         let content_items = convert_mcp_content_to_items(&self.content);
         if content_items
             .iter()
@@ -2533,6 +2563,29 @@ impl CallToolResult {
             && !structured_content.is_null()
         {
             match serde_json::to_string(structured_content) {
+                Ok(text) if mode == McpOutputMode::PreserveBoth && !content_items.is_empty() => {
+                    let structured = serde_json::from_str(&text).ok();
+                    let mut items = Vec::with_capacity(content_items.len() + 1);
+                    for (block, item) in self.content.iter().zip(content_items) {
+                        if self.success()
+                            && let Some(structured) = structured
+                            && is_json_fallback(block, structured)
+                        {
+                            continue;
+                        }
+                        items.push(item);
+                    }
+                    let body = if items.is_empty() {
+                        FunctionCallOutputBody::Text(text)
+                    } else {
+                        items.insert(0, FunctionCallOutputContentItem::InputText { text });
+                        FunctionCallOutputBody::ContentItems(items)
+                    };
+                    return FunctionCallOutputPayload {
+                        body,
+                        success: Some(self.success()),
+                    };
+                }
                 Ok(serialized_structured_content) => {
                     return FunctionCallOutputPayload {
                         body: FunctionCallOutputBody::Text(serialized_structured_content),
@@ -2555,7 +2608,7 @@ impl CallToolResult {
     }
 
     pub fn into_function_call_output_payload(self) -> FunctionCallOutputPayload {
-        self.as_function_call_output_payload()
+        self.as_function_call_output_payload(McpOutputMode::PreferStructured)
     }
 }
 
@@ -2807,7 +2860,7 @@ mod tests {
             content_item,
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,abc".to_string(),
+                    image_url: Arc::from("data:image/png;base64,abc"),
                 },
                 detail: Some(ImageDetail::Auto),
             }
@@ -2864,7 +2917,7 @@ mod tests {
             items,
             vec![FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,Zm9v".to_string(),
+                    image_url: Arc::from("data:image/png;base64,Zm9v"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             }]
@@ -2889,7 +2942,7 @@ mod tests {
                 id: Some(ResponseItemId::with_suffix("ig", "123")),
                 status: "completed".to_string(),
                 revised_prompt: Some("A small blue square".to_string()),
-                result: "Zm9v".to_string(),
+                result: Arc::from("Zm9v"),
                 internal_chat_message_metadata_passthrough: None,
             }
         );
@@ -2912,7 +2965,7 @@ mod tests {
                 id: Some(ResponseItemId::with_suffix("ig", "123")),
                 status: "completed".to_string(),
                 revised_prompt: None,
-                result: "Zm9v".to_string(),
+                result: Arc::from("Zm9v"),
                 internal_chat_message_metadata_passthrough: None,
             }
         );
@@ -3203,7 +3256,7 @@ mod tests {
             items,
             vec![FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,Zm9v".to_string(),
+                    image_url: Arc::from("data:image/png;base64,Zm9v"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             }]
@@ -3273,7 +3326,7 @@ mod tests {
             },
             FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,AAA".to_string(),
+                    image_url: Arc::from("data:image/png;base64,AAA"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -3294,7 +3347,7 @@ mod tests {
             },
             FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,AAA".to_string(),
+                    image_url: Arc::from("data:image/png;base64,AAA"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -3323,7 +3376,7 @@ mod tests {
             },
             FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,AAA".to_string(),
+                    image_url: Arc::from("data:image/png;base64,AAA"),
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -3538,7 +3591,7 @@ mod tests {
         let malformed_audio =
             serde_json::to_string(&content[2]).expect("serialize malformed audio");
         assert_eq!(
-            call_tool_result.as_function_call_output_payload(),
+            call_tool_result.as_function_call_output_payload(McpOutputMode::PreferStructured),
             FunctionCallOutputPayload {
                 body: FunctionCallOutputBody::ContentItems(vec![
                     FunctionCallOutputContentItem::InputText {
@@ -3557,23 +3610,120 @@ mod tests {
     }
 
     #[test]
-    fn preserves_structured_mcp_content() {
+    fn preserves_structured_and_unstructured_mcp_content() {
         let call_tool_result = CallToolResult {
-            content: vec![serde_json::json!({"type":"text","text":"ignored"})],
-            structured_content: Some(serde_json::json!({"result":"structured"})),
+            content: vec![
+                serde_json::json!({"type":"text","text":r#"{"changed":true}"#}),
+                serde_json::json!({"type":"image","data":"before","mimeType":"image/png"}),
+                serde_json::json!({"type":"text","text":"The page changed"}),
+                serde_json::json!({"type":"image","data":"after","mimeType":"image/png"}),
+                serde_json::json!({"type":"text","text":r#"{ "changed": true }"#}),
+                serde_json::json!({"type":"audio","data":"clip","mimeType":"audio/wav"}),
+            ],
+            structured_content: Some(serde_json::json!({"changed":true})),
             is_error: Some(false),
             meta: None,
         };
 
         assert_eq!(
-            call_tool_result.as_function_call_output_payload(),
+            call_tool_result.as_function_call_output_payload(McpOutputMode::PreferStructured),
             FunctionCallOutputPayload {
-                body: FunctionCallOutputBody::Text(
-                    serde_json::json!({"result":"structured"}).to_string(),
-                ),
+                body: FunctionCallOutputBody::Text(r#"{"changed":true}"#.into()),
                 success: Some(true),
             }
         );
+        assert_eq!(
+            call_tool_result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
+            FunctionCallOutputPayload {
+                body: FunctionCallOutputBody::ContentItems(vec![
+                    FunctionCallOutputContentItem::InputText {
+                        text: r#"{"changed":true}"#.into(),
+                    },
+                    FunctionCallOutputContentItem::InputImage {
+                        image: ImageReference::Inline {
+                            image_url: "data:image/png;base64,before".into(),
+                        },
+                        detail: Some(DEFAULT_IMAGE_DETAIL),
+                    },
+                    FunctionCallOutputContentItem::InputText {
+                        text: "The page changed".into(),
+                    },
+                    FunctionCallOutputContentItem::InputImage {
+                        image: ImageReference::Inline {
+                            image_url: "data:image/png;base64,after".into(),
+                        },
+                        detail: Some(DEFAULT_IMAGE_DETAIL),
+                    },
+                    FunctionCallOutputContentItem::inline_audio(
+                        "data:audio/wav;base64,clip".into()
+                    ),
+                ]),
+                success: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn equivalent_mcp_json_fallbacks_leave_a_text_payload() {
+        let structured = serde_json::json!({"a": 1, "b": [true]});
+        let result = CallToolResult {
+            content: vec![
+                serde_json::json!({"type": "text", "text": structured.to_string()}),
+                serde_json::json!({"type": "text", "text": r#"{ "b": [true], "a": 1.0 }"#}),
+            ],
+            structured_content: Some(structured.clone()),
+            is_error: None,
+            meta: None,
+        };
+
+        assert_eq!(
+            result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
+            FunctionCallOutputPayload {
+                body: FunctionCallOutputBody::Text(structured.to_string()),
+                success: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn mixed_mcp_output_keeps_distinct_or_annotated_text_and_errors() {
+        use serde_json::json;
+
+        let copy = r#"{"n":1}"#;
+        for (block, is_error) in [
+            (json!({"type":"text", "text":r#"{"n":2}"#}), false),
+            (
+                json!({"type":"text", "text":r#"{"n":1.00000000000000001}"#}),
+                false,
+            ),
+            (json!({"type":"text", "text":r#"{"n":2,"n":1}"#}), false),
+            (
+                json!({"type":"text", "text":format!("{copy} notes")}),
+                false,
+            ),
+            (json!({"type":"text", "text":copy, "annotations":{}}), false),
+            (json!({"type":"text", "text":copy, "_meta":{}}), false),
+            (json!({"type":"text", "text":copy}), true),
+        ] {
+            let text = block["text"].as_str().unwrap().to_owned();
+            let result = CallToolResult {
+                content: vec![block],
+                structured_content: Some(json!({"n": 1})),
+                is_error: Some(is_error),
+                meta: None,
+            };
+            assert_eq!(
+                result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
+                FunctionCallOutputPayload {
+                    body: FunctionCallOutputBody::ContentItems(vec![
+                        FunctionCallOutputContentItem::InputText { text: copy.into() },
+                        FunctionCallOutputContentItem::InputText { text },
+                    ]),
+                    success: Some(!is_error),
+                },
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
@@ -3697,13 +3847,19 @@ mod tests {
 
     #[test]
     fn serializes_encrypted_function_output_content_as_array() -> Result<()> {
+        let result = CallToolResult {
+            content: vec![serde_json::json!({
+                "type": "text",
+                "text": "enc_opaque",
+                "_meta": {"codex/encryptedContent": true},
+            })],
+            structured_content: Some(serde_json::json!({"result":"private"})),
+            is_error: Some(false),
+            meta: None,
+        };
         let item = ResponseInputItem::FunctionCallOutput {
             call_id: "call1".into(),
-            output: FunctionCallOutputPayload::from_content_items(vec![
-                FunctionCallOutputContentItem::EncryptedContent {
-                    encrypted_content: "enc_opaque".into(),
-                },
-            ]),
+            output: result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
         };
 
         let json = serde_json::to_value(&item)?;

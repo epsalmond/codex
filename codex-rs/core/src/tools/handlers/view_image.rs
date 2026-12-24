@@ -16,6 +16,7 @@ use codex_utils_image::MAX_SANITIZED_IMAGE_BYTES;
 use codex_utils_image::PromptImageDecoder;
 use codex_utils_image::data_url_from_bytes;
 use serde::Deserialize;
+use std::sync::Arc;
 
 use crate::function_tool::FunctionCallError;
 use crate::image_preparation::ImagePreparationMode;
@@ -209,7 +210,8 @@ impl ViewImageHandler {
         }
 
         // Return the original so history can resize it and report the change to the model.
-        let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
+        let image_url: Arc<str> =
+            Arc::from(data_url_from_bytes("application/octet-stream", &file_bytes));
         let prepared = if sanitize || pre_bound_for_code_mode {
             // Check the image now so view_image can report an error before returning it, and
             // pre-bound oversized non-original images before handing them to Code Mode so raw
@@ -252,7 +254,7 @@ impl CoreToolRuntime for ViewImageHandler {
 }
 
 pub struct ViewImageOutput {
-    image_url: String,
+    image_url: Arc<str>,
     code_mode_image_url: Option<String>,
     image_detail: ImageDetail,
     unified_image_budget: bool,
@@ -367,7 +369,7 @@ mod tests {
     #[test]
     fn log_preview_omits_image_data() {
         let output = ViewImageOutput {
-            image_url: "data:image/png;base64,AAA".to_string(),
+            image_url: Arc::from("data:image/png;base64,AAA"),
             code_mode_image_url: None,
             image_detail: DEFAULT_IMAGE_DETAIL,
             unified_image_budget: false,
@@ -379,7 +381,7 @@ mod tests {
     #[test]
     fn code_mode_result_returns_image_url_object() {
         let output = ViewImageOutput {
-            image_url: "data:image/png;base64,AAA".to_string(),
+            image_url: Arc::from("data:image/png;base64,AAA"),
             code_mode_image_url: None,
             image_detail: DEFAULT_IMAGE_DETAIL,
             unified_image_budget: false,
@@ -406,7 +408,7 @@ mod tests {
             arguments: "{}".to_string(),
         };
         let default_output = ViewImageOutput {
-            image_url: "data:application/octet-stream;base64,RAW".to_string(),
+            image_url: Arc::from("data:application/octet-stream;base64,RAW"),
             code_mode_image_url: Some("data:image/jpeg;base64,BOUNDED".to_string()),
             image_detail: ImageDetail::High,
             unified_image_budget: true,
@@ -419,7 +421,7 @@ mod tests {
         );
 
         let original_output = ViewImageOutput {
-            image_url: "data:application/octet-stream;base64,RAW".to_string(),
+            image_url: Arc::from("data:application/octet-stream;base64,RAW"),
             code_mode_image_url: None,
             image_detail: ImageDetail::Original,
             unified_image_budget: true,

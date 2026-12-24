@@ -9,6 +9,9 @@ use super::coordinator::AgentAssignmentId;
 use super::coordinator::InterruptedChild;
 use super::coordinator::TerminalReportPublication;
 use crate::agent::api::AgentTurnOutcome;
+use crate::agent_communication::AgentCommunicationContext;
+use crate::agent_communication::AgentCommunicationKind;
+use crate::agent_communication::SamplingPredecessor;
 use crate::session_prefix::format_guardian_interruption_message;
 use crate::session_prefix::format_inter_agent_blocked_message;
 use crate::session_prefix::format_inter_agent_completion_message;
@@ -126,6 +129,7 @@ impl LocalAgentControl {
         &self,
         outcome: AgentTurnOutcome,
         version: MultiAgentVersion,
+        completed_response_id: Option<String>,
         trace: &ThreadTraceContext,
     ) -> bool {
         let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -298,8 +302,16 @@ impl LocalAgentControl {
             trigger_turn,
         );
         communication.id = Some(ResponseItemId::with_suffix("msg", uuid::Uuid::now_v7()));
+        let mut context =
+            AgentCommunicationContext::new(AgentCommunicationKind::Result, outcome.thread_id);
+        context.predecessor = Some(SamplingPredecessor(completed_response_id));
         let delivery = self
-            .deliver_polling_completion(parent_thread_id, outcome.thread_id, communication)
+            .deliver_polling_completion_with_context(
+                parent_thread_id,
+                outcome.thread_id,
+                communication,
+                context,
+            )
             .await;
         if let Some(metrics) = codex_otel::global() {
             let _ = metrics.counter(

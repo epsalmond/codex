@@ -82,6 +82,8 @@ pub(crate) struct Session {
     pub(crate) is_resumed: bool,
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
+    /// Stop admitting work before shutdown takes the last task and warmup.
+    pub(super) shutting_down: CancellationToken,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
     /// Drain accepted settings writes and command approval results before closing the rollout.
     pub(super) approval_publications: TaskTracker,
@@ -725,7 +727,7 @@ impl Session {
     /// Callers deciding task admission hold `active_turn` through this read and installation,
     /// matching shutdown's active-turn -> state lock order.
     pub(crate) async fn is_shutting_down(&self) -> bool {
-        self.state.lock().await.shutting_down
+        self.shutting_down.is_cancelled()
     }
 
     /// Orders the shutdown admission boundary independently of task abortion, so tests can
@@ -737,7 +739,7 @@ impl Session {
     )]
     pub(crate) async fn close_task_admission_for_test(&self) {
         let _active = self.active_turn.lock().await;
-        self.state.lock().await.shutting_down = true;
+        self.shutting_down.cancel();
     }
 
     pub(crate) fn outcome_handoffs_closed(&self) -> bool {
@@ -747,7 +749,8 @@ impl Session {
     }
 
     pub(crate) fn turn_starts_closed(&self) -> bool {
-        self.conversation.history_recovery_required()
+        self.shutting_down.is_cancelled()
+            || self.conversation.history_recovery_required()
             || self
                 .services
                 .local_agent_runtime
@@ -899,12 +902,7 @@ impl Session {
             window_number: Some(window_number),
             context_window_id: Some(context_window_id),
             analytics_enabled: Some(self.services.analytics_events_client.is_enabled()),
-            history_ingest_requested: turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
-                .then_some(true),
+            history_ingest_requested: turn_context.config.history_notes_enabled().then_some(true),
             forked_from_ordinal_exclusive: self
                 .forked_from_ordinal_exclusive
                 .filter(|_| responses_metadata.forked_from_thread_id.is_some()),
@@ -1269,9 +1267,6 @@ impl Session {
                     Arc::default()
                 }
             });
-        let prevent_root_enrollment = thread_extension_init
-            .remove::<crate::agent::helper_daybreak::PreventRootEnrollment>()
-            .is_some();
         let mcp_thread_init = thread_extension_init.clone();
         let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
             thread_id.to_string(),
@@ -1288,21 +1283,6 @@ impl Session {
                     required,
                 )),
             );
-        }
-        // Native children receive their enrollment at spawn. A cold resume or durable fork
-        // has no live attachment, even when the rollout is enabled at startup.
-        if matches!(
-            &initial_history,
-            InitialHistory::New | InitialHistory::Cleared
-        ) && !session_source.is_non_root_agent()
-            && config.features.enabled(Feature::DaybreakProgramPropagation)
-            && (!prevent_root_enrollment
-                || config
-                    .features
-                    .required_value(Feature::DaybreakProgramPropagation)
-                    == Some(true))
-        {
-            thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
         let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::new(
             config.guardian_async_context_budgeting(),
@@ -1796,7 +1776,7 @@ impl Session {
             let executor_discovery = (!skip_executor_capability_discovery
                 && config.features.enabled(Feature::ExecutorCapabilityDiscoveryV2))
             .then(|| thread_extension_data.get_or_init(super::ExecutorDiscovery::default));
-            let turn_environments = Arc::new(ThreadEnvironments::new(
+            let turn_environments = Arc::new(ThreadEnvironments::from_selections(
                 environment_manager,
                 default_shell.clone(),
                 ThreadEnvironmentDefaults::new(
@@ -1804,11 +1784,11 @@ impl Session {
                     session_configuration.windows_sandbox_type,
                 ),
                 shell_snapshot,
-                inherited_environments.clone(),
+                environment_selections,
+                inherited_environments,
                 config.features.enabled(Feature::DeferredExecutor),
                 executor_discovery,
             ));
-            turn_environments.update_configured_selections(environment_selections);
             let configured_environments = turn_environments.configured_snapshot_now();
             session_configuration.environments = configured_environments.all_selections();
             let resolved_environments = turn_environments
@@ -1913,6 +1893,12 @@ impl Session {
             // Restore a provided effort baseline before startup prewarm can establish a new one.
             if let Some(pin) = thread_extension_data.remove::<ReasoningEffortPin>() {
                 state.reasoning_effort_pin = pin.as_ref().clone();
+            } else if matches!(initial_history, InitialHistory::New | InitialHistory::Cleared)
+                || (matches!(initial_history, InitialHistory::Forked(_))
+                    && (session_configuration.session_source.parent_thread_id().is_some()
+                        || inherited_session_id.is_some()))
+            {
+                state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             }
             state.active_disabled_plugin_ids = session_configuration.disabled_plugin_ids.clone();
             let managed_network_requirements_configured =
@@ -2326,6 +2312,7 @@ impl Session {
                 is_resumed: matches!(initial_history, InitialHistory::Resumed(_)),
                 context_ids,
                 agent_runtime,
+                shutting_down: CancellationToken::new(),
                 outcome_reporting,
                 approval_publications: TaskTracker::new(),
                 preserve_review_writes: services
@@ -2489,10 +2476,7 @@ impl Session {
             ))
             .await?;
             sess.start_mcp_prewarm_worker(mcp_prewarm_rx, mcp_auth_changes);
-            sess.follow_inherited_environment_configurations(
-                &inherited_environments,
-                &session_configuration.environments,
-            );
+            sess.follow_inherited_environment_configurations();
             let (input, history_ready) = if sess.features().enabled(Feature::RestoredHistoryPrewarm)
                 && matches!(&initial_history, InitialHistory::Resumed(saved) if !saved.history.is_empty())
             {

@@ -862,6 +862,8 @@ pub async fn set_thread_memory_mode(sess: &Arc<Session>, sub_id: String, mode: T
 )]
 pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     sess.services.async_completions.retire();
+    // An idle callback can resume after shutdown, even on threads without a reporter.
+    sess.shutting_down.cancel();
     sess.cancel_cloud_catalog_refreshes();
     sess.approval_publications.close();
     if let Some(reporting) = &sess.outcome_reporting {
@@ -876,7 +878,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
         let _active_turn = sess.active_turn.lock().await;
         let mut state = sess.state.lock().await;
         // Stop admission and take the current warmup together so resume cannot replace it.
-        state.shutting_down = true;
+        sess.shutting_down.cancel();
         state.take_session_startup_prewarm()
     };
     if let Some(startup_prewarm) = startup_prewarm {
