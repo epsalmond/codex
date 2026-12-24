@@ -867,7 +867,7 @@ mod tests {
                     },
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,AAA".to_string(),
+                            image_url: "data:image/png;base64,AAA".into(),
                         },
                         detail: None,
                     },
@@ -885,7 +885,7 @@ mod tests {
                     },
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,BBB".to_string(),
+                            image_url: "data:image/png;base64,BBB".into(),
                         },
                         detail: None,
                     },

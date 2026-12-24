@@ -46,6 +46,7 @@ pub(crate) use history::HISTORY_ITEM_PAGE_LIMIT;
 pub(crate) use history::HISTORY_ITEM_SCAN_LIMIT;
 pub(crate) use history::HistoryHydrationScope;
 pub(crate) use history::INITIAL_HISTORY_TURN_LIMIT;
+pub(crate) use history::IncompleteExport;
 pub(crate) use history::thread_items_page_params;
 pub(crate) use side_chat_history::SideChat;
 pub(crate) use side_chat_history::side_chat_prompt_preview;
@@ -454,6 +455,7 @@ pub(crate) struct AppServerSession {
     cloud_turn_settings: user_message_submission::PendingCloudTurnSettings,
     default_model: Option<String>,
     available_models: Vec<ModelPreset>,
+    pub(crate) chatgpt_identity: Option<(String, String)>,
     catalog_provider: Option<String>,
     // Compare fresh launches to the config that supplied the cached catalog, even after /new.
     catalog_override: Option<Arc<codex_protocol::openai_models::ModelsResponse>>,
@@ -760,6 +762,7 @@ impl AppServerSession {
             cloud_turn_settings: Default::default(),
             default_model: None,
             available_models: Vec::new(),
+            chatgpt_identity: None,
             catalog_provider: None,
             catalog_override: None,
             prefetched_model_list: None,
@@ -1262,6 +1265,7 @@ impl AppServerSession {
         self.catalog_provider.clone_from(&catalog_provider);
         self.catalog_override = config.model_catalog.clone().map(Arc::new);
 
+        self.chatgpt_identity = chatgpt_identity(&account);
         let account = SessionAccount::from(account);
         Ok(AppServerBootstrap {
             duration: started_at.elapsed(),
@@ -1311,6 +1315,7 @@ impl AppServerSession {
         if let codex_app_server_client::AppServerEvent::ServerNotification(notification) = &event {
             match notification.as_ref() {
                 codex_app_server_protocol::ServerNotification::AccountUpdated(_) => {
+                    self.chatgpt_identity = None;
                     self.default_model = None;
                     self.available_models.clear();
                 }
@@ -3063,6 +3068,17 @@ pub(crate) fn confirm_added_directories(
     Ok(())
 }
 
+pub(crate) fn chatgpt_identity(account: &GetAccountResponse) -> Option<(String, String)> {
+    Some((
+        account.user_id.clone()?,
+        account
+            .workspace_routing
+            .as_ref()?
+            .chatgpt_account_id
+            .clone(),
+    ))
+}
+
 pub(crate) fn workspace_display(
     name: Option<String>,
     routing: Option<codex_app_server_protocol::WorkspaceRouting>,
@@ -3124,7 +3140,7 @@ pub(crate) fn model_preset_from_api_model(model: ApiModel) -> ModelPreset {
     ModelPreset {
         id: model.id,
         model: model.model,
-        display_name: model.display_name,
+        display_name: crate::model_catalog::format_model_display_name(&model.display_name),
         short_name: model.short_name,
         description: model.description,
         model_specialty: model.model_specialty,
@@ -6093,6 +6109,7 @@ mod tests {
                         ),
                         ThreadItem::untimed(
                             codex_app_server_protocol::ThreadItemPayload::AgentMessage {
+                                file_environment: None,
                                 moderation: None,
                                 id: "assistant-1".to_string(),
                                 text: "assistant reply".to_string(),

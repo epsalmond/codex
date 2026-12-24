@@ -226,6 +226,7 @@ impl ChildRequestAdmission {
                 CompactionPhase::MidTurn,
             ),
             /*candidate*/ None,
+            crate::compact_remote_v2::CompactionFallback::Foreground,
         )
         .or_cancel(cancellation)
         .await

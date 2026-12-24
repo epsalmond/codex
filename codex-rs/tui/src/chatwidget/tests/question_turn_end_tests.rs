@@ -22,6 +22,7 @@ fn questions(chat: &mut ChatWidget, message_id: &str, title: &str) {
 
 fn question_message(id: &str, titles: &[&str]) -> AppServerThreadItemPayload {
     AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: id.into(),
         text: titles.join("\n\n"),

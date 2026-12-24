@@ -42,6 +42,7 @@ async fn child_notifications_cache_last_context_and_final_response_while_hidden(
     };
     completed.turn.items = vec![
         ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: "answer".to_string(),
             text: "  review\n complete  ".to_string(),
@@ -51,6 +52,7 @@ async fn child_notifications_cache_last_context_and_final_response_while_hidden(
             questions: None,
         }),
         ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: "commentary".to_string(),
             text: "still working".to_string(),

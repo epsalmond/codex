@@ -76,6 +76,7 @@ pub(super) async fn reduce_mid_turn(
     trigger: RollOverTrigger,
     tokens_before: i64,
     candidate: Option<Box<BackgroundCompactionCandidate>>,
+    fallback: crate::compact_remote_v2::CompactionFallback,
 ) -> CodexResult<MidTurnReduction> {
     let subagent = matches!(turn_context.session_source, SessionSource::SubAgent(_));
     let shake_first = match trigger {
@@ -108,6 +109,7 @@ pub(super) async fn reduce_mid_turn(
         client_session,
         CompactionInvocation::automatic(CompactionReason::ContextLimit, CompactionPhase::MidTurn),
         candidate,
+        fallback,
     )
     .await;
     match compact {

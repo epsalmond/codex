@@ -8,6 +8,7 @@ mod regular;
 mod review;
 mod turn_start_hold;
 mod user_shell;
+mod worker;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -28,7 +29,6 @@ use tracing::field;
 use tracing::info;
 use tracing::info_span;
 use tracing::trace;
-use tracing::trace_span;
 use tracing::warn;
 
 use crate::agent::control::WorkAdmissionError;
@@ -43,10 +43,11 @@ use crate::session::SamplingInterrupt;
 use crate::session::TurnInput;
 use crate::session::multi_agents::ChildReportMode;
 use crate::session::session::Session;
-use crate::session::turn::record_delivered_additional_context;
-use crate::session::turn::run_hooks_and_record_input_entries;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_recording::Recording;
+use crate::session::turn_recording::record_delivered_additional_context;
+use crate::session::turn_recording::run_hooks_and_record_input_entries;
 use crate::state::ActiveTurn;
 use crate::state::RunningTask;
 use crate::state::TaskKind;
@@ -80,7 +81,6 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_thread_store::PersistContext;
 use owned_completion::PendingWorkCause;
 
-pub(crate) use admission::HostTurnStarted;
 use codex_features::Feature;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -249,14 +249,7 @@ fn bool_tag(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-/// Async task that drives a [`Session`] turn.
-///
-/// Implementations encapsulate a specific Codex workflow (regular chat,
-/// reviews, ghost snapshots, etc.). Each task instance is owned by a
-/// [`Session`] and executed on a background Tokio task. The trait is
-/// intentionally small: implementers identify themselves via
-/// [`SessionTask::kind`], perform their work in [`SessionTask::run`], and may
-/// release resources in [`SessionTask::abort`].
+/// A task runs once. The session publishes its start and owns terminal cleanup.
 pub(crate) trait SessionTask: Send + Sync + 'static {
     /// Describes the type of work the task performs so the session can
     /// surface it in telemetry and UI.
@@ -272,6 +265,8 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
     fn reads_pending_input(&self) -> bool {
         self.kind() == TaskKind::Regular
     }
+    /// Sets up task-specific bookkeeping once execution capacity is available.
+    fn on_admitted(&self, _ctx: &TurnContext) {}
 
     /// Executes the task until completion or cancellation.
     ///
@@ -313,6 +308,7 @@ pub(crate) trait AnySessionTask: Send + Sync + 'static {
     fn span_name(&self) -> &'static str;
 
     fn reads_pending_input(&self) -> bool;
+    fn on_admitted(&self, ctx: &TurnContext);
 
     fn run(
         self: Arc<Self>,
@@ -339,6 +335,9 @@ where
 
     fn reads_pending_input(&self) -> bool {
         SessionTask::reads_pending_input(self)
+    }
+    fn on_admitted(&self, ctx: &TurnContext) {
+        SessionTask::on_admitted(self, ctx);
     }
 
     fn run(
@@ -609,10 +608,10 @@ impl Session {
         };
         // Native admission is synchronous, including unrestricted turns that have no guard.
         turn.admitted = host_admission.is_none();
+        self.publish_root_turn_cost(&turn_context);
         let done_clone = Arc::clone(&done);
         let session = Arc::clone(self);
         let ctx = Arc::clone(&turn_context);
-        let task_for_run = Arc::clone(&task);
         let task_cancellation_token = cancellation_token.child_token();
         self.bind_input_transcription(&turn_context, &task_cancellation_token);
         // Task-owned turn spans keep a core-owned span open for the
@@ -636,76 +635,11 @@ impl Session {
         );
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
         let span_link = codex_otel::SpanLink::capture(&task_span);
+        let task_for_run = Arc::clone(&task);
         let task_future = async move {
-            let ctx_for_finish = Arc::clone(&ctx);
-            let mut _tool_result_capture = None;
-            let mut task_result = async {
-                let input = match host_admission {
-                    Some(provider) => admission::admit(
-                        &session,
-                        &ctx,
-                        task_kind,
-                        provider.as_ref(),
-                        &task_cancellation_token,
-                    ).await?,
-                    None => task_input,
-                };
-                if task_kind == TaskKind::Regular
-                    && session.services.executed_tool_calls.captures_result_bodies()
-                    && session.services.analytics_events_client.is_enabled()
-                {
-                    _tool_result_capture = session.services.executed_tool_calls.begin_turn(&ctx);
-                }
-                ctx.turn_metadata_state.admit_git_enrichment();
-                task_for_run
-                    .run(
-                        Arc::clone(&session),
-                        ctx,
-                        input,
-                        task_cancellation_token.child_token(),
-                    )
-                    .instrument(trace_span!("session_task.run"))
-                    .await
-            }.await;
-            loop {
-                // Private reviewers save their transcript together with the terminal event.
-                // Errors and cancellation retain their existing save path.
-                if (!session.is_private_guardian_reviewer().await
-                    || task_cancellation_token.is_cancelled()
-                    || task_result.is_err())
-                    && let Err(err) = session.flush_rollout().await
-                {
-                    warn!("failed to flush rollout before completing turn: {err}");
-                    session.send_event(
-                        ctx_for_finish.as_ref(),
-                        EventMsg::Warning(WarningEvent {
-                            message: format!(
-                                "Failed to save the conversation transcript; Codex will continue retrying. Error: {err}"
-                            ),
-                        }),
-                    )
-                    .await;
-                }
-                if task_cancellation_token.is_cancelled() {
-                    break;
-                }
-                let Some(requirements) = session
-                    .on_task_finished(Arc::clone(&ctx_for_finish), task_result)
-                    .await
-                else {
-                    break;
-                };
-                task_result = RegularTask::run_turns(
-                    Arc::clone(&session),
-                    Arc::clone(&ctx_for_finish),
-                    Vec::new(),
-                    requirements.mcp_startup_requirements,
-                    requirements.completion_drain,
-                    /*prewarmed_client_session*/ None,
-                    task_cancellation_token.child_token(),
-                )
+            session
+                .run_task(ctx, task_for_run, task_input, task_cancellation_token)
                 .await;
-            }
             done_clone.notify_waiters();
         }
         .instrument(task_span);
@@ -715,17 +649,21 @@ impl Session {
                 &turn_context,
             );
         }
+        // Publish selection identity under the same active-turn lock as live changes.
+        self.services
+            .thread_extension_data
+            .insert_arc(turn_context.capture_current_model_info());
         let handle = tokio::spawn(storage_originator.scope(task_future));
         let timer = turn_context
             .session_telemetry
             .start_timer(TURN_E2E_DURATION_METRIC, &[])
             .ok();
         let running_task = RunningTask {
+            task,
             span_link,
             done,
             handle: AbortOnDropHandle::new(handle),
             kind: task_kind,
-            task,
             mcp_elicitation_cancellation: if SamplingInterrupt::enabled(&turn_context) {
                 cancellation_token.child_token()
             } else {
@@ -1422,8 +1360,7 @@ impl Session {
             .is_some();
         let can_continue = regular_output.is_some()
             && !ended_by_typed_report
-            && turn_context.terminal_error.lock().await.is_none()
-            && !self.work_budget().is_exhausted();
+            && self.may_continue_sampling(&turn_context).await;
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
         let (
@@ -1557,9 +1494,20 @@ impl Session {
             &turn_context.capture_current_model_info(),
             initial_input.as_deref(),
             &pending_input,
-            PersistContext::Standard,
+            Recording::Live(PersistContext::Standard),
         )
         .await;
+        let recheck_deferred_mail = if !pending_input.is_empty()
+            && can_continue
+            && !sampling_interrupted
+            && let Ok(recorded) = &record_result
+            && let Some(sequence) = recorded.deferred_mail_sequence
+        {
+            self.mark_deferred_mail_for_wake(&turn_context, sequence)
+                .await
+        } else {
+            false
+        };
         self.reject_realtime_handoffs_for_turn(&turn_context.sub_id)
             .await;
         if let Some(task) = unadmitted_task {
@@ -1804,7 +1752,9 @@ impl Session {
             self.services
                 .local_agent_runtime
                 .notify_active_turn_cleared();
-            self.emit_thread_idle_lifecycle_if_idle(idle_cause).await;
+            if !sampling_interrupted {
+                self.emit_thread_idle_lifecycle_if_idle(idle_cause).await;
+            }
         }
         // Private reviewers already queued or flushed the save before delivering the terminal event.
         // Other buffering writers still need a barrier for the terminal event.
@@ -1826,6 +1776,9 @@ impl Session {
             } else {
                 self.maybe_start_turn_for_pending_work().await;
             }
+        }
+        if recheck_deferred_mail && !cleared_active_turn && !sampling_interrupted {
+            self.maybe_start_turn_for_pending_work().await;
         }
         None
     }
