@@ -10,6 +10,22 @@ impl LocalAgentControl {
         sender_thread_id: ThreadId,
         communication: InterAgentCommunication,
     ) -> CodexResult<()> {
+        self.deliver_polling_completion_with_context(
+            parent_thread_id,
+            sender_thread_id,
+            communication,
+            AgentCommunicationContext::new(AgentCommunicationKind::Result, sender_thread_id),
+        )
+        .await
+    }
+
+    pub(super) async fn deliver_polling_completion_with_context(
+        &self,
+        parent_thread_id: ThreadId,
+        sender_thread_id: ThreadId,
+        communication: InterAgentCommunication,
+        context: AgentCommunicationContext,
+    ) -> CodexResult<()> {
         let state = self.runtime.upgrade()?;
         let lifecycle = state.completion_delivery.for_thread(parent_thread_id);
         let _guard = lifecycle.lock().await;
@@ -23,8 +39,6 @@ impl LocalAgentControl {
                 "completion target is closing or archiving".into(),
             ));
         }
-        let context =
-            AgentCommunicationContext::new(AgentCommunicationKind::Result, sender_thread_id);
         // A queue-only send to an unloaded recipient lands in its retained mailbox and succeeds,
         // which would skip the validation below and accept reports for closed, archived or
         // deleted parents. Send directly only to a loaded parent; recover an unloaded one.

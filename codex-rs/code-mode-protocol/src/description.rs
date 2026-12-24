@@ -727,6 +727,7 @@ pub fn render_code_mode_signature(
                         .input_schema_max_bytes
                         .unwrap_or(DEFAULT_INPUT_SCHEMA_MAX_BYTES),
                     composition,
+                    /*show_numeric_bounds*/ true,
                 )
             })
             .unwrap_or_else(|| "unknown".to_string()),
@@ -737,6 +738,7 @@ pub fn render_code_mode_signature(
             schema,
             DEFAULT_INPUT_SCHEMA_MAX_BYTES,
             composition,
+            /*show_numeric_bounds*/ false,
         )
     };
     let output_type = if let Some(structured_content_schema) =

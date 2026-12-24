@@ -207,6 +207,7 @@ async fn inline_compaction_forwards_trigger_and_reason(remote: bool, trigger: Co
             phase: CompactionPhase::MidTurn,
         },
         /*candidate*/ None,
+        crate::compact_remote_v2::CompactionFallback::Foreground,
     )
     .await
     .unwrap();
@@ -291,6 +292,7 @@ async fn inline_token_budget_compaction_forwards_hook_trigger(trigger: Compactio
             phase: CompactionPhase::MidTurn,
         },
         /*candidate*/ None,
+        crate::compact_remote_v2::CompactionFallback::Foreground,
     )
     .await
     .unwrap();

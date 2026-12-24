@@ -548,6 +548,7 @@ pub fn process_responses_event(
                             resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
                         }
                         return Ok(Some(ResponseEvent::Completed {
+                            interrupted,
                             response_id: resp.id,
                             engine_timing: None,
                             token_usage: resp.usage.map(Into::into),
@@ -943,6 +944,7 @@ mod tests {
 
         match &events[2] {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
                 engine_timing,
                 token_usage,
@@ -1144,6 +1146,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
                 engine_timing,
                 token_usage,
@@ -1797,6 +1800,7 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
                 engine_timing: None,
                 token_usage: None,
@@ -1840,6 +1844,7 @@ mod tests {
         assert_matches!(
             &events[2],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
                 engine_timing: None,
                 token_usage: None,
@@ -1878,6 +1883,7 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
                 engine_timing: None,
                 token_usage: None,
@@ -1916,6 +1922,7 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
                 engine_timing: None,
                 token_usage: None,

@@ -55,7 +55,7 @@ impl CompletionDrain {
                         _ => true,
                     })
             }
-            TurnInput::FunctionCallOutput(_)
+            TurnInput::FunctionCallOutput { .. }
             | TurnInput::ResponseItem(_)
             | TurnInput::InterAgentCommunication(_) => false,
         });

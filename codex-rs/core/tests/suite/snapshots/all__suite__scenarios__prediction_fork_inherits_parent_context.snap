@@ -101,21 +101,20 @@ Settings:
     </environment_context>
 06:message/user:
     first parent turn
-07:configuration_update:reasoning={"effort":"high"}
 -- request 2 (turn) --
-08:reasoning:summary=Keep the existing context.:encrypted=true
-09:message/assistant:
+07:reasoning:summary=Keep the existing context.:encrypted=true
+08:message/assistant:
     Ready to continue.
-10:message/user:
+09:message/user:
     second parent turn
-11:configuration_update:reasoning={"effort":"low"}
+10:configuration_update:reasoning={"effort":"low"}
 -- request 3 (turn) --
-12:reasoning:summary=Keep the existing context.:encrypted=true
-13:message/assistant:
+11:reasoning:summary=Keep the existing context.:encrypted=true
+12:message/assistant:
     Ready to continue.
-14:message/user:
+13:message/user:
     continue identically
-15:configuration_update:reasoning={"effort":"medium"}
+14:configuration_update:reasoning={"effort":"medium"}
 
 ## Window 2 (after request 3: input repeated)
 Settings: same as window 1
@@ -205,16 +204,15 @@ Settings: same as window 1
     </environment_context>
 06:message/user:
     first parent turn
-07:configuration_update:reasoning={"effort":"high"}
-08:reasoning:summary=Keep the existing context.:encrypted=true
-09:message/assistant:
+07:reasoning:summary=Keep the existing context.:encrypted=true
+08:message/assistant:
     Ready to continue.
-10:message/user:
+09:message/user:
     second parent turn
-11:configuration_update:reasoning={"effort":"low"}
-12:reasoning:summary=Keep the existing context.:encrypted=true
-13:message/assistant:
+10:configuration_update:reasoning={"effort":"low"}
+11:reasoning:summary=Keep the existing context.:encrypted=true
+12:message/assistant:
     Ready to continue.
-14:message/user:
+13:message/user:
     continue identically
-15:configuration_update:reasoning={"effort":"medium"}
+14:configuration_update:reasoning={"effort":"medium"}

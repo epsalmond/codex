@@ -131,6 +131,7 @@ use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::dynamic_tools::DynamicToolCallResult;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::EnteredReviewModeItem;
+use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
@@ -331,6 +332,7 @@ mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
+pub(crate) mod turn_recording;
 mod turn_suspension;
 pub(crate) mod typed_reports;
 mod wake_assignments;
@@ -386,7 +388,6 @@ use crate::rollout::map_session_init_error;
 use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
 use crate::shell;
 use crate::state::AutoCompactWindowIds;
-use crate::state::AutoCompactWindowSnapshot;
 use crate::state::PendingApproval;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
@@ -507,9 +508,9 @@ enum HistorySource<'a> {
     Tool(&'a CancellationToken),
 }
 
-enum RealtimeRecord<'a> {
-    Handoff(&'a crate::realtime_history::handoff::PreparedRealtimeInput),
-    Chunk,
+enum DurableRecord<'a> {
+    RealtimeHandoff(&'a crate::realtime_history::handoff::PreparedRealtimeInput),
+    RealtimeChunk,
 }
 
 /// Queue and lifecycle endpoints for a running [`Session`].
@@ -714,6 +715,8 @@ impl StepPreparationTiming {
 
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
+// Allow short bursts, but avoid queuing a large status on every poll for a stalled client.
+const MCP_PROGRESS_BACKLOG_LIMIT: usize = 8;
 const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
 const CYBER_SAFETY_URL: &str = "https://developers.openai.com/codex/concepts/cyber-safety";
 
@@ -2045,11 +2048,6 @@ impl Session {
         state.get_total_token_usage()
     }
 
-    pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
-        let state = self.state.lock().await;
-        state.auto_compact_window_snapshot()
-    }
-
     pub(crate) async fn estimated_tokens_since_last_usage(&self) -> i64 {
         let state = self.state.lock().await;
         state.history.estimated_tokens_since_last_usage()
@@ -2090,6 +2088,18 @@ impl Session {
         BaseInstructions {
             text: state.session_configuration.base_instructions.clone(),
             provenance: state.base_instructions_provenance.clone(),
+        }
+    }
+
+    /// Incremental windows carry both instructions and tool declarations in history.
+    pub(crate) async fn top_level_instructions(
+        &self,
+        step: &StepContext,
+    ) -> Option<BaseInstructions> {
+        if self.current_window_uses_incremental_tools(step).await {
+            None
+        } else {
+            Some(self.get_prompt_base_instructions().await)
         }
     }
 
@@ -2470,6 +2480,15 @@ impl Session {
                 .restore_shake_history_state(Some(&shake_history_state));
             state.history.activate_reconstructed_shake_history_state();
             state.history.restored_through_sequence = state.history.input_sequence();
+            if !self.services.executed_tool_calls.captures_result_bodies() {
+                // Partial output advances the history checkpoint even if the sample failed.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                let recipient =
+                    (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                let mut pending = Arc::<crate::turn_metadata::PendingReports>::default();
+                pending.record_unknown(state.history.annotated_items(), recipient);
+                state.pending_reports = pending;
+            }
             state
                 .history
                 .restore_rejected_audio_file_ids(rejected_audio_file_ids);
@@ -3151,13 +3170,6 @@ impl Session {
     }
 
     pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, task_kind: TaskKind) {
-        if turn_context
-            .extension_data
-            .get::<crate::tasks::HostTurnStarted>()
-            .is_some()
-        {
-            return;
-        }
         let event = TurnStartedEvent {
             turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
@@ -3172,10 +3184,24 @@ impl Session {
             .await;
     }
 
-    /// Persist the event to rollout and send it to clients.
+    /// Persist durable events to rollout and send events to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
         if matches!(&msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)) {
             self.publish_context_snapshot().await;
+        }
+        if let EventMsg::McpToolCallProgress(mut progress) = msg {
+            if self.tx_event.len() >= MCP_PROGRESS_BACKLOG_LIMIT {
+                return;
+            }
+            // Progress is transient. Polling must not wait on history writes.
+            // Inline review forwards the delegate's tool items under the parent turn.
+            progress.turn_id.clone_from(&turn_context.sub_id);
+            self.deliver_event_raw(Event {
+                id: turn_context.sub_id.clone(),
+                msg: EventMsg::McpToolCallProgress(progress),
+            })
+            .await;
+            return;
         }
         crate::agent::turn_metrics::record_terminal_event(turn_context, &msg);
         if let Some((item_id, started_at_ms)) = msg.guardian_command_start() {
@@ -3424,11 +3450,19 @@ impl Session {
                 .local_agent_runtime
                 .hold_report_during_drain(turn_context);
             let host_outcome = reporter.is_some().then(|| outcome.clone());
+            let sampling = &turn_context.turn_metadata_state.sampling;
+            let completed_response_id = match (&outcome.status, turn_context.multi_agent_version) {
+                (AgentStatus::Completed(_), MultiAgentVersion::V2) => {
+                    sampling.completed_response_id()
+                }
+                _ => None,
+            };
             self.services
                 .agent_control
                 .turn_finished(
                     outcome,
                     turn_context.multi_agent_version,
+                    completed_response_id,
                     &self.services.rollout_thread_trace,
                 )
                 .await;
@@ -4715,38 +4749,22 @@ impl Session {
     fn response_item_from_user_input_with_image_positions(
         input: &[ResolvedUserInput],
     ) -> (ResponseItem, HashMap<usize, usize>) {
-        let (message, image_positions) =
+        let (message, mapping) =
             ResolvedUserInput::into_message(input, LocalImagePreparation::Defer);
         let mut item = ResponseItem::from(message);
         if let ResponseItem::Message {
-            content,
             internal_chat_message_metadata_passthrough,
             ..
         } = &mut item
         {
-            let content_item_kinds = content
-                .iter()
-                .map(|content| {
-                    ContentItemKind(
-                        match content {
-                            ContentItem::InputText { .. } | ContentItem::OutputText { .. } => {
-                                "user.text"
-                            }
-                            ContentItem::InputImage { .. } => "user.image",
-                            ContentItem::InputAudio { .. } => "user.audio",
-                        }
-                        .to_string(),
-                    )
-                })
-                .collect();
             *internal_chat_message_metadata_passthrough =
                 Some(InternalChatMessageMetadataPassthrough {
-                    content_item_kinds: Some(content_item_kinds),
-                    content_item_metadata: Some(vec![ContentItemMetadata::user(); content.len()]),
+                    content_item_kinds: Some(mapping.kinds),
+                    content_item_metadata: Some(mapping.sources),
                     ..Default::default()
                 });
         }
-        (item, image_positions)
+        (item, mapping.image_positions)
     }
 
     /// Appends to history, persists the prepared items, then notifies raw-item observers.
@@ -4782,7 +4800,7 @@ impl Session {
             model_info,
             items,
             image_preparations,
-            /*realtime*/ None,
+            /*durable*/ None,
             /*origin*/ None,
         )
         .await
@@ -4799,7 +4817,7 @@ impl Session {
         model_info: &ModelInfo,
         mut items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
-        realtime: Option<RealtimeRecord<'_>>,
+        durable: Option<DurableRecord<'_>>,
         origin: Option<InputOrigin>,
     ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
@@ -4823,7 +4841,7 @@ impl Session {
             .any(|envelope| crate::context_manager::is_user_turn_boundary(&envelope.item));
         // Prepare settings before publishing review evidence so there is no await
         // between recording the revision and handing the append to the session.
-        let prepare_before_recording = realtime.is_some() || self.preserve_review_writes;
+        let prepare_before_recording = durable.is_some() || self.preserve_review_writes;
         let mut early_guard = if prepare_before_recording
             && has_user_turn_boundary
             && self.reference_context_item().await.is_none()
@@ -4881,7 +4899,7 @@ impl Session {
                         });
                 }
             }
-            if let Some(RealtimeRecord::Handoff(prepared)) = realtime {
+            if let Some(DurableRecord::RealtimeHandoff(prepared)) = durable {
                 let envelope = if let Some(cached) = &prepared.cached_envelope {
                     cached.clone()
                 } else {
@@ -4905,7 +4923,7 @@ impl Session {
                 pending_handoff = Some((prepared, guard));
                 response_items = vec![envelope.item.clone()];
                 items = vec![envelope];
-            } else if matches!(&realtime, Some(RealtimeRecord::Chunk)) {
+            } else if matches!(&durable, Some(DurableRecord::RealtimeChunk)) {
                 let [envelope] = items.as_slice() else {
                     return Err(std::io::Error::other(
                         "realtime chunk must contain one input",
@@ -4927,6 +4945,15 @@ impl Session {
                 let ((), token) = self.record_review_evidence(&mut state.history, |history| {
                     history.record_annotated_items(&mut items, policy);
                 });
+                // Injected mail bypasses native delivery, so it has no source response ID.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                if (hosted || turn_context.multi_agent_version.uses_v2_runtime())
+                    && !self.services.executed_tool_calls.captures_result_bodies()
+                {
+                    let recipient =
+                        (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                    state.pending_reports.record_unknown(&items, recipient);
+                }
                 review_write = token;
             }
             if let Some(origin) = origin {
@@ -4955,7 +4982,7 @@ impl Session {
         if let Some((prepared, guard)) = pending_handoff {
             self.finish_realtime_handoff(prepared, &items[0], guard)
                 .await;
-        } else if !matches!(&realtime, Some(RealtimeRecord::Chunk)) {
+        } else if !matches!(&durable, Some(DurableRecord::RealtimeChunk)) {
             let settings_guard = if !prepare_before_recording
                 && has_user_turn_boundary
                 && self.reference_context_item().await.is_none()
@@ -5350,6 +5377,7 @@ impl Session {
                 session_telemetry.clone(),
             ));
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
+            extension_data.insert_arc(Arc::clone(&turn_context.config));
             extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
@@ -5589,6 +5617,7 @@ impl Session {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            source_response_id: Default::default(),
             serving_assessment: None,
             guardian_probe: None,
             hook_rewrote_input: false,
@@ -5770,6 +5799,12 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            if !self.services.executed_tool_calls.captures_result_bodies()
+                && let Some(source) = &communication.predecessor
+            {
+                let sequence = state.history.input_sequence();
+                Arc::make_mut(&mut state.pending_reports).record(sequence, source.0.as_deref());
+            }
             // Both queued and batched agent mail can add instructions to a voice turn.
             InputOrigin::UNKNOWN.record(turn_context);
             // Record the item and its sender at the history write, before shutdown can cancel persistence.
@@ -6041,7 +6076,7 @@ impl Session {
                 metadata.window_number = window_number;
                 metadata.window_ids = window_ids;
             }
-            state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
+            state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             if let Some(world_state_baseline) = world_state_baseline.as_ref() {
                 state
                     .history
@@ -6350,11 +6385,7 @@ impl Session {
         {
             // Keep the legacy bridge hint when native Notes is disabled. A failed
             // native request must not fall back to the bridge.
-            if !turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
+            if !turn_context.config.history_notes_enabled()
                 && let Some((text, source_tool_namespace)) = self
                     .services
                     .mcp_runtime
@@ -6957,6 +6988,7 @@ impl Session {
         let Some(usage) = usage else {
             return;
         };
+        time_reminder::record_cost_usage(turn_context, sampling_settings, usage);
         let record = self.state.lock().await.record_token_usage(
             self.thread_id,
             turn_context,
@@ -7192,6 +7224,7 @@ impl Session {
         turn_context: &TurnContext,
         model_info: &ModelInfo,
         mut response_item: ResponseItem,
+        file_environment: Option<MessageFileEnvironment>,
     ) {
         self.assign_missing_response_item_id(&mut response_item);
         // Add to conversation history and persist response item to rollout.
@@ -7203,7 +7236,10 @@ impl Session {
         .await;
 
         // Derive a turn item and emit lifecycle events if applicable.
-        if let Some(item) = parse_turn_item(&response_item) {
+        if let Some(mut item) = parse_turn_item(&response_item) {
+            if let TurnItem::AgentMessage(message) = &mut item {
+                message.file_environment = file_environment;
+            }
             self.emit_turn_item_started(turn_context, &item).await;
             self.emit_turn_item_completed(turn_context, item).await;
         }
@@ -7267,7 +7303,7 @@ impl Session {
                 model_info,
                 items,
                 images,
-                realtime.as_ref().map(RealtimeRecord::Handoff),
+                realtime.as_ref().map(DurableRecord::RealtimeHandoff),
                 (!input.is_empty())
                     .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
             )

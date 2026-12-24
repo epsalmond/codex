@@ -325,12 +325,16 @@ async fn explicit_root_recovery_uses_the_same_owner_policy_for_claim_and_accepta
         .into(),
     );
     let response = TurnInput::ResponseItem(original[0].clone());
-    let function_output = TurnInput::FunctionCallOutput(ResponseItemEnvelope::new(
-        serde_json::from_value(serde_json::json!({
-            "type": "function_call_output", "call_id": "injected", "output": "recover",
-        }))
-        .unwrap(),
-    ));
+    let function_output = TurnInput::FunctionCallOutput {
+        kind: None,
+        is_steer: false,
+        item: ResponseItemEnvelope::new(
+            serde_json::from_value(serde_json::json!({
+                "type": "function_call_output", "call_id": "injected", "output": "recover",
+            }))
+            .unwrap(),
+        ),
+    };
     let mut heartbeat = explicit[0].clone();
     if let TurnInput::UserInput { metadata, .. } = &mut heartbeat {
         metadata.origin = UserInputOrigin::Heartbeat;
