@@ -5711,15 +5711,6 @@ impl Session {
         pending_turn_state: Option<&Mutex<TurnState>>,
     ) {
         self.grant_answer_credit(turn_context, &communication);
-        if turn_context
-            .config
-            .features
-            .enabled(Feature::CriticalPathTiming)
-        {
-            turn_context
-                .turn_timing_state
-                .invalidate_critical_path(&[IncompleteReason::UnsupportedOperation]);
-        }
         let response_item = Self::inter_agent_history_item(&communication, &turn_context.config);
         let (mut prepared, _) = self
             .prepare_conversation_items_for_history(

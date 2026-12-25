@@ -160,7 +160,9 @@ impl AgentControl for LocalAgentControl {
                         .agent_path
                         .unwrap_or_else(AgentPath::root);
                     // Host-provided tools replace `report_to_parent` when native tools are hidden.
-                    if resume_config.multi_agent_v2.typed_reports
+                    // V3 workers have no `report_to_parent`: `send_message` is how they report.
+                    if mode != MessageDeliveryMode::WakeWorker
+                        && resume_config.multi_agent_v2.typed_reports
                         && !resume_config.multi_agent_v2.disable_native_tools
                         && receiver
                             .agent_path

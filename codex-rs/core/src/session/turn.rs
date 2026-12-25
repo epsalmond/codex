@@ -2726,9 +2726,6 @@ async fn run_sampling_request(
                 top_level_instructions.clone(),
             )));
         }
-        let mut responses_metadata = sess
-            .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
-            .await;
         if guardian {
             crate::guardian::prepare_guardian_prompt(
                 &sess,
