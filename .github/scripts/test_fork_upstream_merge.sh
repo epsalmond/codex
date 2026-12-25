@@ -107,83 +107,32 @@ read_fixture() {
   upstream_sha=${fixture_values[4]}
 }
 
-make_fixture clean clean
+# What local recovery sends back: a merge of exactly the two commits.
+make_candidate() {
+  git -C "$root" checkout --detach -q "$fork_sha"
+  git -C "$root" merge -q --no-ff -m candidate "$upstream_sha"
+  candidate_sha=$(git -C "$root" rev-parse HEAD)
+}
+
+# prepare-upstream hands over every merge, with or without conflicts, and pushes nothing.
+for name in clean conflict; do
+  make_fixture "$name" "$name"
+  read_fixture "$name"
+  output="$fixture/$name-output"
+  bash "$merge_script" \
+    --mode prepare-upstream \
+    --repo-root "$root" \
+    --upstream-url "$upstream_remote" \
+    --upstream-tag rust-v1.2.3 \
+    --upstream-sha "$upstream_sha" \
+    --fork-sha "$fork_sha" \
+    --output "$output"
+  [[ $(cat "$output") == result=handoff ]]
+  [[ $(git ls-remote --heads "$fork_remote") == "$fork_sha"$'\t'refs/heads/main ]]
+done
+
 read_fixture clean
-output="$fixture/clean-output"
-bash "$merge_script" \
-  --mode prepare-upstream \
-  --repo-root "$root" \
-  --upstream-url "$upstream_remote" \
-  --upstream-tag rust-v1.2.3 \
-  --upstream-sha "$upstream_sha" \
-  --fork-sha "$fork_sha" \
-  --output "$output"
-grep -Fxq 'result=ready' "$output"
-candidate_sha=$(sed -n 's/^candidate_sha=//p' "$output")
-candidate_branch=$(sed -n 's/^candidate_branch=//p' "$output")
-[[ $(git -C "$root" rev-list --parents -n 1 "$candidate_sha" | wc -w) -eq 3 ]]
-[[ "$candidate_branch" == "fork-upstream-candidate/rust-v1.2.3/${fork_sha:0:12}" ]]
-git -C "$root" show "$candidate_sha:codex-rs/Cargo.toml" | grep -Fxq 'version = "0.0.0"'
-python3 - "$root" "$candidate_sha" "$upstream_sha" <<'PY'
-import re
-import subprocess
-import sys
-
-root, candidate_sha, upstream_sha = sys.argv[1:]
-
-
-def read(ref, path):
-    return subprocess.check_output(
-        ["git", "-C", root, "show", f"{ref}:{path}"], text=True
-    )
-
-
-def packages(text):
-    result = {}
-    for block in re.split(r"(?m)(?=^\[\[package\]\]$)", text):
-        if not block.startswith("[[package]]"):
-            continue
-        name = re.search(r'(?m)^name = "([^"]+)"$', block).group(1)
-        version = re.search(r'(?m)^version = "([^"]+)"$', block).group(1)
-        source = re.search(r'(?m)^source = "([^"]+)"$', block)
-        dependencies = re.search(r"(?ms)^dependencies = \[\n(.*?)^\]", block)
-        result[name] = (
-            version,
-            source.group(1) if source else None,
-            re.findall(r'^ "([^"]+)",$', dependencies.group(1), re.M)
-            if dependencies
-            else [],
-        )
-    return result
-
-
-upstream = packages(read(upstream_sha, "codex-rs/Cargo.lock"))
-candidate = packages(read(candidate_sha, "codex-rs/Cargo.lock"))
-assert candidate.keys() == upstream.keys()
-unstamped = 0
-for name, (version, source, dependencies) in upstream.items():
-    candidate_version, candidate_source, candidate_dependencies = candidate[name]
-    assert candidate_source == source, name
-    assert candidate_dependencies == dependencies, name
-    if source is None:
-        assert version == "1.2.3", (name, version)
-        assert candidate_version == "0.0.0", (name, candidate_version)
-        unstamped += 1
-    else:
-        assert candidate_version == version, (name, version, candidate_version)
-assert unstamped == 2, unstamped
-PY
-repeat_output="$fixture/repeat-output"
-bash "$merge_script" \
-  --mode prepare-upstream \
-  --repo-root "$root" \
-  --upstream-url "$upstream_remote" \
-  --upstream-tag rust-v1.2.3 \
-  --upstream-sha "$upstream_sha" \
-  --fork-sha "$fork_sha" \
-  --output "$repeat_output"
-[[ "$(sed -n 's/^candidate_sha=//p' "$repeat_output")" == "$candidate_sha" ]]
-
+make_candidate
 recovery_branch="fork-recovery/rust-v1.2.3/${fork_sha:0:12}"
 git -C "$root" push -q origin "$candidate_sha:refs/heads/$recovery_branch"
 recovery_output="$fixture/recovery-output"
@@ -284,17 +233,10 @@ bash "$merge_script" \
 
 make_fixture stale clean
 read_fixture stale
-stale_output="$fixture/stale-output"
-bash "$merge_script" \
-  --mode prepare-upstream \
-  --repo-root "$root" \
-  --upstream-url "$upstream_remote" \
-  --upstream-tag rust-v1.2.3 \
-  --upstream-sha "$upstream_sha" \
-  --fork-sha "$fork_sha" \
-  --output "$stale_output"
-stale_candidate=$(sed -n 's/^candidate_sha=//p' "$stale_output")
-stale_candidate_branch=$(sed -n 's/^candidate_branch=//p' "$stale_output")
+make_candidate
+stale_candidate=$candidate_sha
+stale_candidate_branch="fork-recovery/rust-v1.2.3/${fork_sha:0:12}"
+git -C "$root" push -q origin "$stale_candidate:refs/heads/$stale_candidate_branch"
 other="$fixture/other-checkout"
 git clone -q "$fork_remote" "$other"
 git -C "$other" config user.email test@example.com
@@ -314,19 +256,12 @@ if bash "$merge_script" \
   exit 1
 fi
 
-make_fixture conflict conflict
-read_fixture conflict
-conflict_output="$fixture/conflict-output"
-bash "$merge_script" \
-  --mode prepare-upstream \
-  --repo-root "$root" \
-  --upstream-url "$upstream_remote" \
-  --upstream-tag rust-v1.2.3 \
-  --upstream-sha "$upstream_sha" \
-  --fork-sha "$fork_sha" \
-  --output "$conflict_output"
-grep -Fxq 'result=conflict' "$conflict_output"
-test -z "$(git -C "$root" status --porcelain --untracked-files=no)"
-[[ $(git -C "$root" rev-parse HEAD) == "$fork_sha" ]]
+if bash "$merge_script" --mode prepare-upstream --repo-root "$root" \
+  --upstream-url "$upstream_remote" --upstream-tag rust-v1.2.3 \
+  --upstream-sha "$upstream_sha" --fork-sha "$fork_sha" --output "$fixture/moved-output"; then
+  echo "expected a handoff for a moved fork branch to fail" >&2
+  exit 1
+fi
+[[ ! -s "$fixture/moved-output" ]]
 
 echo "fork-upstream merge tests passed"

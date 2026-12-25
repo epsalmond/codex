@@ -122,9 +122,6 @@ verify_branch_name() {
   local branch=$1 root="fork-recovery/$upstream_tag/${fork_sha:0:12}"
   case "$branch" in
     "$root"|"$root-attempt-1"|"$root-attempt-2") ;;
-    "fork-upstream-candidate/$upstream_tag/${fork_sha:0:12}")
-      [[ "$mode" == land ]] || die "recovery branch must use fork-recovery"
-      ;;
     *) die "candidate branch is not an exact root or bounded repair branch" ;;
   esac
 }
@@ -138,67 +135,6 @@ write_ready_output() {
   } >> "$output"
 }
 
-unstamp_workspace_versions() {
-  local source_version="${upstream_tag#rust-v}"
-  python3 - "$repo_root/codex-rs/Cargo.toml" "$repo_root/codex-rs/Cargo.lock" "$source_version" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-manifest_path = Path(sys.argv[1])
-lockfile_path = Path(sys.argv[2])
-source_version = sys.argv[3]
-
-manifest = manifest_path.read_text()
-workspace_match = re.search(r"(?m)^\[workspace\.package\][ \t]*$", manifest)
-if workspace_match is None:
-    raise SystemExit("workspace Cargo.toml has no [workspace.package] section")
-section_end = re.search(r"(?m)^\[", manifest[workspace_match.end() :])
-workspace_end = (
-    workspace_match.end() + section_end.start()
-    if section_end is not None
-    else len(manifest)
-)
-workspace = manifest[workspace_match.end() : workspace_end]
-version_match = re.search(r'(?m)^(version\s*=\s*")([^"]+)("\s*(?:#.*)?)$', workspace)
-if version_match is None:
-    raise SystemExit("workspace Cargo.toml has no literal workspace version")
-if version_match.group(2) != source_version:
-    raise SystemExit(
-        f"workspace Cargo.toml version is {version_match.group(2)}, expected {source_version}"
-    )
-manifest = (
-    manifest[: workspace_match.end()]
-    + workspace[: version_match.start(2)]
-    + "0.0.0"
-    + workspace[version_match.end(2) :]
-    + manifest[workspace_end:]
-)
-
-lockfile = lockfile_path.read_text()
-package_blocks = re.split(r"(?m)(?=^\[\[package\]\]\s*$)", lockfile)
-unstamped_packages = 0
-for index, block in enumerate(package_blocks):
-    if not block.startswith("[[package]]") or re.search(r"(?m)^source\s*=", block):
-        continue
-    lock_version = re.search(r'(?m)^(version\s*=\s*")([^"]+)("\s*)$', block)
-    if lock_version is not None and lock_version.group(2) == source_version:
-        package_blocks[index] = (
-            block[: lock_version.start(2)]
-            + "0.0.0"
-            + block[lock_version.end(2) :]
-        )
-        unstamped_packages += 1
-if unstamped_packages == 0:
-    raise SystemExit(
-        f"Cargo.lock has no local package at workspace version {source_version}"
-    )
-
-manifest_path.write_text(manifest)
-lockfile_path.write_text("".join(package_blocks))
-PY
-}
-
 fetch_upstream_tag
 
 case "$mode" in
@@ -208,7 +144,6 @@ case "$mode" in
     ;;
   prepare-upstream)
     [[ -n "$output" ]] || die "prepare-upstream needs --output"
-    candidate_branch="fork-upstream-candidate/$upstream_tag/${fork_sha:0:12}"
     "${git_cmd[@]}" fetch --quiet --no-tags origin \
       "+refs/heads/$fork_branch:refs/remotes/origin/$fork_branch" ||
       die "could not fetch $fork_branch"
@@ -221,45 +156,7 @@ case "$mode" in
       fi
       die "$fork_branch moved from expected $fork_sha to $current_fork_sha"
     fi
-    resolve_commit "$fork_sha" >/dev/null || die "fork SHA is not an available commit"
-    existing_candidate=""
-    if "${git_cmd[@]}" fetch --quiet --no-tags origin \
-      "+refs/heads/$candidate_branch:refs/remotes/origin/$candidate_branch" 2>/dev/null; then
-      existing_candidate=$("${git_cmd[@]}" rev-parse --verify "refs/remotes/origin/$candidate_branch^{commit}") ||
-        die "candidate branch is not a commit: $candidate_branch"
-      candidate_sha=$existing_candidate
-      verify_candidate
-    fi
-    "${git_cmd[@]}" checkout --detach "$fork_sha" >/dev/null
-    "${git_cmd[@]}" config user.name "github-actions[bot]"
-    "${git_cmd[@]}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    if "${git_cmd[@]}" merge --no-ff --no-commit "$upstream_sha"; then
-      if ! unstamp_workspace_versions; then
-        "${git_cmd[@]}" merge --abort
-        die "could not restore the workspace Cargo version to 0.0.0"
-      fi
-      "${git_cmd[@]}" add codex-rs/Cargo.toml codex-rs/Cargo.lock
-      "${git_cmd[@]}" commit --no-edit
-      computed_candidate=$("${git_cmd[@]}" rev-parse --verify 'HEAD^{commit}')
-      candidate_sha=$computed_candidate
-      verify_candidate
-      if [[ -n "$existing_candidate" ]]; then
-        computed_tree=$("${git_cmd[@]}" show -s --format=%T "$computed_candidate")
-        existing_tree=$("${git_cmd[@]}" show -s --format=%T "$existing_candidate")
-        [[ "$computed_tree" == "$existing_tree" ]] ||
-          die "existing candidate branch has a different merge tree: $candidate_branch"
-        candidate_sha=$existing_candidate
-      else
-        "${git_cmd[@]}" push origin "$computed_candidate:refs/heads/$candidate_branch"
-        candidate_sha=$computed_candidate
-      fi
-      write_ready_output
-    elif [[ -n $("${git_cmd[@]}" ls-files --unmerged) ]]; then
-      "${git_cmd[@]}" merge --abort
-      printf 'result=conflict\n' >> "$output"
-    else
-      die "upstream merge failed without unresolved conflicts"
-    fi
+    printf 'result=handoff\n' >> "$output"
     ;;
   prepare-recovery)
     [[ -n "$output" && -n "$candidate_sha" && -n "$recovery_branch" ]] ||

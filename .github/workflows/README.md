@@ -126,14 +126,16 @@ branch ruleset. It reports the result of the full Bazel workflow.
 
 ## Exact upstream recovery
 
-`fork-upstream-update.yml` prepares an exact upstream merge and validates its
+`fork-upstream-update.yml` hands every new upstream release to local recovery,
+which makes the merge and checks it. It then validates the returned
 immutable branch/SHA before landing it on `main` with compare-and-swap. The
 candidate must have exactly the original fork parent followed by the peeled
 upstream tag commit. Landing rechecks the remote branch tip and current `main`;
 retrying an already landed exact candidate can resume release dispatch. A new
 repair uses the same original two parents, never an extra repair parent.
 
-Merge conflicts retain the existing schema v2 `merge_conflict` deployment.
+The handoff is the existing schema v2 `merge_conflict` deployment, also for a
+merge without conflicts.
 Failed validation now emits schema v3 `validation_failure` through the same
 `upstream-release` deployment environment and task. The deployment ref and SHA
 are the original full fork SHA; its creator must be `github-actions[bot]`
@@ -210,8 +212,7 @@ header. Hitting the download ceiling prevents source classification. Full public
 job logs remain the authoritative detailed evidence; collection/API/provenance
 failure turns the handoff job red and still permits the failed-candidate draft PR.
 
-Initial candidates use `fork-upstream-candidate/<tag>/<fork_sha12>` or the existing
-`fork-recovery/<tag>/<fork_sha12>` root. Source repairs use only immutable
+Initial candidates use the `fork-recovery/<tag>/<fork_sha12>` root. Source repairs use only immutable
 `fork-recovery/<tag>/<fork_sha12>-attempt-1` and `-attempt-2`. Sibling refs avoid
 Git's file/directory collision with preserved historical root refs. The processor owns
 the durable budget: at most two repair model invocations for the original tuple,
