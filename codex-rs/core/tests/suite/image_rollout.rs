@@ -730,6 +730,7 @@ async fn paginated_rollout_images_have_independent_owners_and_follow_resume_feat
         conversation_id: model_context.thread_id,
         history: Arc::new(model_context.items),
         rollout_path: Some(parent_rollout.clone()),
+        last_activity_at: None,
     });
     let resumed = parent
         .thread_manager

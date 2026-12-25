@@ -779,6 +779,7 @@ fn plain_processor() -> EventProcessorWithHumanOutput {
         last_total_token_usage: None,
         last_turn_diff: String::new(),
         output: Default::default(),
+        running_mcp_calls: Default::default(),
     }
 }
 
@@ -804,6 +805,7 @@ fn root_turn_completed(
                             memory_citation: None,
                             delivery: None,
                             questions: None,
+                            file_environment: None,
                         },
                     )
                 })

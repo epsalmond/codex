@@ -106,8 +106,9 @@ release for the same commit, so `codex-shake-update` moves to that release
 once it is published. It needs Rust and Python 3.11 or newer. On Linux it also
 needs `pkg-config` and `libcap-dev` to build `bwrap`. Without them, it reuses
 the installed release's `bwrap` when the `bwrap` sources haven't changed since
-that release. The build worktree is removed on success unless you pass
-`--keep-worktree`.
+that release. The build directory is removed on success; see
+[local builds](docs/shake-build-identity.md#local-builds) for how to keep it and
+what happens after a failure.
 
 To roll back, point `current` at an earlier release directory. The previous
 target is `oldTarget` in `last-local-deploy.json`:

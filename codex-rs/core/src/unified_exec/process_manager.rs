@@ -554,7 +554,7 @@ impl UnifiedExecProcessManager {
         UnifiedExecError,
     > {
         let runtime = &context.session.services.local_agent_runtime;
-        let admitted = async {
+        async {
             let residency = runtime
                 .pin_owned_work_owner(&context.session)
                 .await
@@ -570,8 +570,7 @@ impl UnifiedExecProcessManager {
                 .map_err(|error| UnifiedExecError::process_failed(error.to_string()))?;
             Ok((registration, residency))
         }
-        .await;
-        admitted
+        .await
     }
 
     pub(crate) async fn reserve_process_id(&self) -> Arc<ProcessIdReservation> {
@@ -2226,12 +2225,17 @@ impl UnifiedExecProcessManager {
         !store.processes.is_empty() || !self.startup_publications.is_empty()
     }
 
+    /// Ends every running process. A graceful call clears the terminals of a live session, which
+    /// can start new ones afterwards. Otherwise the session is shutting down: this refuses later
+    /// starts and waits for those already under way.
     pub(crate) async fn terminate_all_processes(&self, graceful: bool) {
         let (entries, pending) = {
             let mut processes = self.process_store.lock().await;
-            // Publication and admission share this lock with the drain snapshot.
-            processes.closed = true;
-            self.startups.close();
+            if !graceful {
+                // Publication and admission share this lock with the drain snapshot.
+                processes.closed = true;
+                self.startups.close();
+            }
             let entries: Vec<ProcessEntry> = processes
                 .processes
                 .drain()
@@ -2266,7 +2270,9 @@ impl UnifiedExecProcessManager {
             }
             while cleanups.join_next().await.is_some() {}
         });
-        self.startups.wait().await;
+        if !graceful {
+            self.startups.wait().await;
+        }
         let _ = cleanup.await;
     }
 

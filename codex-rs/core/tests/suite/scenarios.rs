@@ -945,6 +945,11 @@ async fn persistent_cost_budget_includes_native_workers_and_renews() -> Result<(
                 .features
                 .enable(Feature::MultiAgentV2)
                 .expect("enable native V2");
+            // The fork wakes roots on child reports by default; this scenario scripts
+            // `clock.sleep` and `wait_agent`.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+            // Reuses the finished worker: the typed-reports opt-out path.
+            config.multi_agent_v2.typed_reports = false;
             config.model_reasoning_effort = None;
             let model = config
                 .model_catalog

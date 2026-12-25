@@ -584,6 +584,7 @@ async fn hosted_suspension_preserves_pending_agent_mail_once() -> anyhow::Result
         conversation_id: history.thread_id,
         history: Arc::new(history.items),
         rollout_path: None,
+        last_activity_at: None,
     });
     options
         .thread_extension_init

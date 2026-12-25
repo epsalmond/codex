@@ -596,6 +596,11 @@ async fn queued_daybreak_follows_the_worker_model_on_spawn_and_followup(
                 .enable(Feature::DaybreakProgramPropagation)
                 .expect("enable Daybreak propagation");
             config.multi_agent_v2.expose_spawn_agent_model_overrides = true;
+            // Reuses the finished worker: the typed-reports opt-out path.
+            config.multi_agent_v2.typed_reports = false;
+            // The fork wakes roots on child reports by default; that extra root turn would take a
+            // scripted response or add a request.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         })
         .build_with_auto_env(&server)
         .await?;
@@ -829,6 +834,11 @@ async fn saved_daybreak_rejection_records_child_input(
                     .enable(feature)
                     .expect("enable saved choice test");
             }
+            // Reuses the finished worker: the typed-reports opt-out path.
+            config.multi_agent_v2.typed_reports = false;
+            // The fork wakes roots on child reports by default; that extra root turn would take a
+            // scripted response or add a request.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         })
         .build_with_auto_env(&server)
         .await?;

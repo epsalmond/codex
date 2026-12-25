@@ -396,6 +396,13 @@ async fn spawned_child_has_independent_timing_and_parent_wait_is_tools(
             for feature in [Feature::Collab, Feature::MultiAgentV2] {
                 config.features.enable(feature).expect("enable multi-agent");
             }
+            // The fork wakes roots on child reports by default; this test scripts `wait_agent`.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+            if !v3 {
+                // V2 cases follow up with the finished worker: the typed-reports opt-out path.
+                // V3 keeps the default, which must not block a worker's `send_message` report.
+                config.multi_agent_v2.typed_reports = false;
+            }
             if critical_path_timing {
                 config
                     .features

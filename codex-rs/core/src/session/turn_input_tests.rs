@@ -901,7 +901,11 @@ async fn assert_leaves_worker_mail_queued(session: &Arc<Session>) {
         .enqueue_mailbox_communication(communication.clone().into(), Default::default())
         .await;
 
-    assert!(!session.should_wake_on_agent_messages().await);
+    // Shutdown closes turn starts, not the wake predicate, so check the start itself.
+    assert_eq!(
+        session.maybe_start_turn_for_pending_work().await,
+        crate::tasks::PendingWorkStartResult::Stale,
+    );
     assert!(session.active_turn.lock().await.is_none());
     assert_eq!(
         session.input_queue.drain_mailbox_input_items().await.0,

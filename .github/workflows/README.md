@@ -254,10 +254,11 @@ Mac (default ssh host `mbp`), within 7 days of the run (the Linux artifacts
 expire after that):
 
 ```bash
-scripts/fork-release-mac-fallback.sh --run-id <run id> [--attempt N] [--dispatch]
+scripts/fork-release-mac-fallback.sh --run-id <run id> [--attempt N] [--release-sha SHA] [--dispatch]
 ```
 
-The script, run from any machine with `gh` access to the fork:
+A dispatched run needs `--release-sha` with its `release_sha` input. The
+script, run from any machine with `gh` access to the fork:
 
 1. Checks that the attempt is the run's latest, completed fork-release attempt
    on `main`, with successful prepare, validate and Linux builds, a skipped
@@ -278,6 +279,12 @@ The script, run from any machine with `gh` access to the fork:
    collaborators only), reads them back, and prints (or with `--dispatch` runs)
    the recovery dispatch with `release_sha`, `recover_mac_run_id`,
    `recover_mac_run_attempt` and `mac_receipt_sha256`.
+
+It removes the Mac's build directory and its own copy after the read-back,
+unless `--keep` is set. After a failure it prints what is left and how to
+remove it. A retry builds again, and keeps the earlier verified copy until the
+new one is verified; [local builds](../../docs/shake-build-identity.md#local-builds)
+describes the build directory.
 
 The dispatch skips validate and build, and publishes as usual after:
 

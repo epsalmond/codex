@@ -567,16 +567,6 @@ impl InputQueue {
         pending.drain(..).collect()
     }
 
-    pub(crate) async fn pending_wake_options(&self) -> Option<TurnStartOptions> {
-        // Controller mail never triggers a turn. Leave it for the session that takes delivery.
-        let mails = self.mailbox_pending_mails.lock().await;
-        let mut options = Self::trigger_turn_options(mails.iter())?;
-        if let Some(mail) = mails.iter().find(|mail| mail.communication.trigger_turn) {
-            options.initiating_agent_path = Some(mail.communication.author.clone());
-        }
-        Some(options)
-    }
-
     fn trigger_turn_options<'a>(
         pending_mails: impl DoubleEndedIterator<Item = &'a PendingMailboxCommunication> + Clone,
     ) -> Option<TurnStartOptions> {

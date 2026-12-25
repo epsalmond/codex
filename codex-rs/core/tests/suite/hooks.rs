@@ -7215,6 +7215,8 @@ async fn cancelled_hook_keeps_the_childs_pending_input(after_send: bool) -> Resu
                 .features
                 .disable(Feature::WakeOnAgentMessages)
                 .expect("queue reports");
+            // The fork also wakes roots on child reports by default; keep them queued here.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         })
         // The socket-gated command hooks execute on the host.
         .build(&server)
