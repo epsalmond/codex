@@ -273,7 +273,7 @@ class BuildIdentityTest(unittest.TestCase):
         (worktree / "codex-rs/source.rs").write_text("user source edit\n")
         rejected = subprocess.run(args, env=env, capture_output=True, text=True)
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("preserving cached worktree", rejected.stderr)
+        self.assertIn("--discard", rejected.stderr)
         self.assertEqual((self.root / "builds").read_text().splitlines(), tags)
         self.assertEqual(
             (worktree / "codex-rs/source.rs").read_text(), "user source edit\n"

@@ -110,10 +110,10 @@ location.
 - After success the directory is removed. With `--ci-identity` its `out/`
   stays until the caller has copied it and runs `--discard`; until then a local
   install of the same commit is refused.
-- After a failure it is kept, and rerunning the command resumes it with a new
+- After a failure it stays, and rerunning the command resumes it with a new
   build identity. The next build of another commit removes it.
 - `--keep-worktree` keeps it until `--discard <commit>`, whatever is built
-  later. A worktree with source edits is kept in the same way.
+  later. Nothing else does: it is a cache, and edits in it are removed.
 
 Only directories that the script made directly in `rust-builds/codex` (they
 hold a `.shake-local-install` marker) and that no build has locked are removed.
@@ -122,7 +122,7 @@ built, because a caller may still be copying them. With a `--work-dir`
 elsewhere, only the source worktree is removed.
 
 Cached worktrees must still match the source SHA apart from generated workspace
-and lockfile version stamps; unexpected edits are preserved and stop the build.
+and lockfile version stamps; anything else stops the build.
 Each invocation repackages the newly verified binary under its new tag.
 
 Build from source that includes this identity support: the shared verifier

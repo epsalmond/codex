@@ -76,19 +76,21 @@ if [[ -z "$release_sha" ]]; then
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/fork-release-mac-fallback.XXXXXX")
+: > "$work/.fork-release-mac-fallback"
 dist_root="${FORK_RELEASE_MAC_FALLBACK_DIR:-/var/tmp/fork-release-mac-fallback}"
 # The verified copy, and the one being received and verified.
 dist="" incoming=""
-on_mac=false verified_here=false
-# Whether $1 is a copy this script made: a real directory of ours directly
-# under dist_root, with the marker written when it was created.
+locked=false on_mac=false verified_here=false
+# Whether $1 is a folder this script made: an absolute path to a real directory
+# of ours directly in the folder $2, with the marker written when it was made.
 is_ours() {
-  [[ "${1%/*}" == "$dist_root" && -d "$dist_root" && ! -L "$dist_root" && -O "$dist_root" &&
-    -d "$1" && ! -L "$1" && -O "$1" && -f "$1/.fork-release-mac-fallback" ]]
+  [[ "$1" == /* && "$(dirname -- "$1")" -ef "$2" && -d "$1" && ! -L "$1" && -O "$1" &&
+    -f "$1/.fork-release-mac-fallback" ]]
 }
+# The only place that deletes a folder. Copies also need the attempt's lock.
 remove_ours() {
   [[ -e "$1" || -L "$1" ]] || return 0
-  if ! is_ours "$1"; then
+  if ! is_ours "$1" "$2" || { [[ "$2" == "$dist_root" ]] && ! $locked; }; then
     say "$1 was not made by this script; move it away"
     return 1
   fi
@@ -96,9 +98,10 @@ remove_ours() {
 }
 on_exit() {
   local status=$?
-  rm -rf "$work"
-  if [[ -n "$incoming" ]]; then
-    remove_ours "$incoming" || true
+  remove_ours "$work" "${TMPDIR:-/tmp}" || true
+  if $locked; then
+    remove_ours "$incoming" "$dist_root" || true
+    rm -f "$dist.lock"
     rmdir "$dist_root" 2>/dev/null || true
   fi
   [[ $status -ne 0 ]] || return 0
@@ -161,19 +164,32 @@ build host    $host
 staging draft $staging
 EOF
 
-# Find out before the build whether its outputs can be stored here.
-dist="$dist_root/$build_revision"
+# One run per attempt, until this script exits. Children that can outlive it
+# (ssh, compilers) get descriptor 8 closed.
+dist="$dist_root/$build_revision" incoming="$dist_root/$build_revision.incoming"
+if ! { [[ "$dist_root" == /* ]] && mkdir -p "$dist_root" && [[ ! -L "$dist_root" && -O "$dist_root" ]] &&
+  : >> "$dist.lock"; }; then
+  die "cannot write to $dist_root, or it is not a folder of yours with an absolute path"
+fi
+exec 8>> "$dist.lock"
+python3 -I - "$dist.lock" <<'PY' || die "another run is finishing $build_revision on this machine"
+import fcntl
+import os
+import sys
+
+try:
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # The last run removes the file; a lock on the removed one protects nothing.
+    sys.exit(not os.path.samestat(os.fstat(8), os.stat(sys.argv[1])))
+except (BlockingIOError, FileNotFoundError):
+    sys.exit(1)
+PY
+locked=true
 if [[ -e "$dist" || -L "$dist" ]]; then
-  is_ours "$dist" || die "$dist was not made by this script; move it away"
+  is_ours "$dist" "$dist_root" || die "$dist was not made by this script; move it away"
   verified_here=true
 fi
-remove_ours "$dist.incoming" || exit 1
-if ! { mkdir -p "$dist_root" && mkdir "$dist.incoming" &&
-  : > "$dist.incoming/.fork-release-mac-fallback"; }; then
-  die "cannot write to $dist_root"
-fi
-incoming="$dist.incoming"
-mkdir "$incoming/dist"
+remove_ours "$incoming" "$dist_root" || exit 1
 # The outputs are about 600 MB, and the read-back stores them again in $work.
 for dir in "$dist_root" "$work"; do
   free_kb=$(df -Pk "$dir" | awk 'NR == 2 { print $4 }')
@@ -184,14 +200,17 @@ build_args=(--repo "$repo" --host "$host" --version "$source_version" --ci-ident
 $keep && build_args+=(--keep-worktree)
 started=$(date +%s)
 say "building on $host (started $(date '+%F %T %Z'))"
-bash "$tools/scripts/shake-local-install.sh" "${build_args[@]}" "$release_sha"
+bash "$tools/scripts/shake-local-install.sh" "${build_args[@]}" "$release_sha" 8>&-
 on_mac=true
 say "build finished in $(( ($(date +%s) - started) / 60 )) minutes"
 
 target=aarch64-apple-darwin
 files=("codex-$target.tar.gz" "codex-symbols-$target.tar.gz" "fork-release-receipt-$target.json")
+mkdir "$incoming"
+: > "$incoming/.fork-release-mac-fallback"
+mkdir "$incoming/dist"
 # shellcheck disable=SC2029 # The out path is meant to expand on the Mac.
-ssh "$host" "cd \"\${XDG_CACHE_HOME:-\$HOME/.cache}/rust-builds/codex/${release_sha:0:12}/out\" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - ${files[*]}" |
+ssh "$host" "cd \"\${XDG_CACHE_HOME:-\$HOME/.cache}/rust-builds/codex/${release_sha:0:12}/out\" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - ${files[*]}" 8>&- |
   tar -C "$incoming/dist" -xf -
 receipt_sha256=$(sha256sum "$incoming/dist/fork-release-receipt-$target.json" | cut -d' ' -f1)
 
@@ -204,7 +223,7 @@ git -C "$work/git" archive "$release_sha" codex-rs/rust-toolchain.toml codex-rs/
   REPO_ROOT="$work/src" RELEASE_TAG=$release_tag SOURCE_VERSION=$source_version \
     BUILD_REVISION=$build_revision MAC_RECEIPT_SHA256=$receipt_sha256 bash "$recovery" verify-mac
 ) || die "the build from $host did not pass verification"
-remove_ours "$dist" || exit 1
+remove_ours "$dist" "$dist_root" || exit 1
 mv "$incoming" "$dist"
 verified_here=true
 
@@ -230,11 +249,16 @@ if $keep; then
 else
   # With --ci-identity this leaves a directory kept by --keep-worktree.
   bash "$tools/scripts/shake-local-install.sh" --repo "$repo" --host "$host" \
-    --ci-identity "$build_revision" --discard "$release_sha" ||
+    --ci-identity "$build_revision" --discard "$release_sha" 8>&- ||
     say "warning: could not remove the build on $host; retry with: scripts/shake-local-install.sh --host $host --discard $release_sha"
-  remove_ours "$dist" || true
+  remove_ours "$dist" "$dist_root" || true
 fi
 on_mac=false verified_here=false
+older=""
+for copy in "$dist_root/${build_revision%.*}".*; do
+  if [[ "$copy" != "$dist" ]] && is_ours "$copy" "$dist_root"; then older="$older $copy"; fi
+done
+[[ -z "$older" ]] || say "older copies of this run are still here, remove them with rm -r:$older"
 
 dispatch_cmd=(gh workflow run fork-release.yml -R "$repo_slug" --ref main
   -f "release_sha=$release_sha"

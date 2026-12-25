@@ -1026,57 +1026,85 @@ class ShakeLocalInstallTest(unittest.TestCase):
         self.build("--ci-identity", "287.2")
         self.assertTrue((kept / "src" / "codex-rs" / "target").is_dir())
 
-        # An edit makes a rerun refuse; it must not cost the edit either.
-        note = kept / "src" / "note.txt"
-        note.write_text("mine\n", encoding="utf-8")
-        result, _ = self._run_local_install("--ci-identity", "287.2")
+        # Neither does a refused one, nor a build of another commit, which says so.
+        (kept / "src" / "note.txt").write_text("edit\n", encoding="utf-8")
+        self.refused_build("--ci-identity", "287.2")
+        self.commit_again()
+        self.assertRegex(self.build(), rf"kept {kept} \([0-9.]+ ?[KMG]\)")
+        self.assertTrue((kept / "src" / "note.txt").is_file())
+
+    def refused_build(self, *args: str) -> None:
+        """The build cannot resume, and the message says what to do about it."""
+        result, _ = self._run_local_install(*args)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("preserving cached worktree", result.stderr)
+        self.assertIn(f"--discard {self.sha[:12]}", result.stderr)
+        self.assertNotIn("rerun the same command", result.stderr)
+
+    def test_only_the_flag_keeps_a_directory(self) -> None:
+        def edit_a_file(src: Path) -> None:
+            (src / "note.txt").write_text("edit\n", encoding="utf-8")
+
+        def interrupt_a_cleanup(src: Path) -> None:
+            (src / "codex-rs" / "Cargo.toml").unlink()
+
+        for change in (edit_a_file, interrupt_a_cleanup):
+            with self.subTest(change=change.__name__):
+                self.commit_again()
+                self.fail_build()
+                failed = self.work_dir()
+                change(failed / "src")
+                self.refused_build()
+                self.commit_again()
+                self.assertIn(f"removed leftover {failed}", self.build())
+                self.assertFalse(failed.exists())
+
+        # Another version cannot resume either, and does not keep it.
+        self.commit_again()
+        self.fail_build()
+        failed = self.work_dir()
+        self.refused_build("--version", "0.164.0")
         self.commit_again()
         self.build()
-        self.assertEqual(note.read_text(encoding="utf-8"), "mine\n")
+        self.assertFalse(failed.exists())
 
-    def test_edits_in_a_failed_build_are_never_removed(self) -> None:
-        def edit_file(src: Path) -> None:
-            (src / "codex-rs" / "tui" / "src" / "fork_update.rs").write_text("mine\n")
+    def test_symlinks_in_the_work_directory_are_not_followed(self) -> None:
+        self.fail_build()
+        mine = self.root / "mine" / "src"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-q", "--detach", mine],
+            check=True,
+        )
+        (mine / "note.txt").write_text("mine\n", encoding="utf-8")
+        for name in ("out", "src"):
+            path = self.work_dir() / name
+            path.rename(self.root / f"moved-{name}")
+            path.symlink_to(mine)
+            for args in ((), ("--ci-identity", "287.2")):
+                with self.subTest(name=name, args=args):
+                    result, _ = self._run_local_install(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{path} is a symlink", result.stderr)
+            path.unlink()
+        self.assertEqual((mine / "note.txt").read_text(encoding="utf-8"), "mine\n")
 
-        def add_file(src: Path) -> None:
-            (src / "note.txt").write_text("mine\n")
+    def test_interrupted_setup_can_be_discarded(self) -> None:
+        tools = self.root / "tools"
+        tools.mkdir()
+        # Killed as soon as the first directory inside the work directory exists.
+        write_executable(
+            tools / "mkdir",
+            f'#!/bin/sh\n"{shutil.which("mkdir")}" "$@" || exit\n'
+            'case "$2" in */rust-builds/codex/*/out) kill -9 "$PPID" ;; esac\n',
+        )
+        result, _ = self._run_local_install()
+        self.assertEqual(result.returncode, -9, result.stderr)
+        (tools / "mkdir").unlink()
+        result, _ = self._run_local_install("--discard")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.work_dir().exists())
 
-        def commit(src: Path) -> None:
-            git = ["git", "-C", str(src)]
-            subprocess.run([*git, "commit", "-qam", "mine"], check=True)
-
-        for edit in (edit_file, add_file, commit):
-            for rerun in (False, True):
-                with self.subTest(edit=edit.__name__, rerun=rerun):
-                    self.commit_again()
-                    self.fail_build()
-                    edited = self.work_dir()
-                    edit(edited / "src")
-                    if rerun:
-                        result, _ = self._run_local_install()
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("cannot resume", result.stderr)
-                        self.assertNotIn("rerun the same command", result.stderr)
-                        self.assertIn("--discard", result.stderr)
-                    self.commit_again()
-                    output = self.build()
-                    self.assertTrue((edited / "src").is_dir(), output)
-
-    def test_edits_made_during_a_build_are_not_removed(self) -> None:
-        for args in ((), ("--ci-identity", "287.2")):
-            with self.subTest(args=args):
-                self.commit_again()
-                result, _ = self._run_local_install(
-                    *args, cargo_hook="echo mine > ../note.txt\n"
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue((self.work_dir() / "src" / "note.txt").is_file())
-                self.assertIn(f"kept {self.work_dir()}", result.stdout)
-
-    def test_interrupted_worktree_add_recovers_on_rerun(self) -> None:
-        # Stops part way: files missing and the new worktree still locked.
+    def test_interrupted_worktree_add_names_discard(self) -> None:
+        # Stops part way: a file incomplete and the new worktree still locked.
         tools = self.root / "tools"
         tools.mkdir()
         write_executable(
@@ -1087,24 +1115,20 @@ class ShakeLocalInstallTest(unittest.TestCase):
                 "{shutil.which("git")}" "$@" || exit
                 [[ "$3 $4" == "worktree add" ]] || exit 0
                 path=${{@: -2:1}}
-                rm -r "$path/codex-rs"
+                : > "$path/codex-rs/Cargo.toml"
                 "{shutil.which("git")}" -C "$path" worktree lock "$path"
                 exit 137
                 """
             ),
         )
-        result, cargo_log = self._run_local_install()
-        self.assertEqual(result.returncode, 137, result.stderr)
-        self.assertIn("rerun the same command to resume", result.stderr)
-        self.assertFalse(cargo_log.exists())
-        interrupted = self.sha
+        self.refused_build()
         (tools / "git").unlink()
+        self.refused_build()
 
-        self.fail_build()
-        self.assertEqual(self.registered_worktrees(), [interrupted[:12]])
-        self.build()
+        result, _ = self._run_local_install("--discard")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.registered_worktrees(), [])
-        self.assertEqual(list(self.work_dir().parent.iterdir()), [])
+        self.build()
 
     def test_local_install_does_not_delete_waiting_release_outputs(self) -> None:
         self.build("--ci-identity", "287.2")
@@ -1224,9 +1248,8 @@ class ShakeLocalInstallTest(unittest.TestCase):
 
         tools = self.root / "tools"
         tools.mkdir(exist_ok=True)
-        standin = self.root / "standin"
-        shutil.rmtree(standin, ignore_errors=True)
-        standin.mkdir()
+        standin = Path(tempfile.mkdtemp(prefix="standin-", dir=self.root))
+        self.draft = standin / "draft"
         (self.root / "tmp").mkdir(exist_ok=True)
         write_executable(
             tools / "ssh",
@@ -1288,7 +1311,7 @@ class ShakeLocalInstallTest(unittest.TestCase):
         status, output = self.run_mac_fallback()
         self.assertEqual(status, 0, output)
         self.assertIn("staged; publish with:", output)
-        self.assertEqual(len(list((self.root / "standin" / "draft").iterdir())), 3)
+        self.assertEqual(len(list(self.draft.iterdir())), 3)
         self.assertEqual(list(self.work_dir().parent.iterdir()), [])
         self.assertEqual(self.registered_worktrees(), [])
         self.assertEqual(list(temp.iterdir()), [])
@@ -1355,6 +1378,40 @@ class ShakeLocalInstallTest(unittest.TestCase):
         self.assertNotEqual(status, 0, output)
         self.assertIn("was not made by this script", output)
         self.assertTrue((local / "dist").is_dir())
+
+    @unittest.skipUnless(
+        shutil.which("jq") and shutil.which("sha256sum"), "the fallback needs both"
+    )
+    def test_mac_fallback_runs_once_per_attempt(self) -> None:
+        # The second run starts while the first one builds, with its environment.
+        second = self.root / "second.log"
+        script = self.repo / "scripts" / MAC_FALLBACK_SCRIPT.name
+        status, output = self.run_mac_fallback(
+            cargo_hook=f'bash "{script}" --run-id 5 --host mac > "{second}" 2>&1 '
+            f'&& exit 1\necho "second run exited $?" >> "{second}"\n'
+        )
+        self.assertEqual(status, 0, output)
+        log = second.read_text(encoding="utf-8")
+        self.assertIn("another run is finishing 287.2", log)
+        self.assertNotIn("building on mac", log)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
+    @unittest.skipUnless(
+        shutil.which("jq") and shutil.which("sha256sum"), "the fallback needs both"
+    )
+    def test_mac_fallback_names_older_copies_of_the_run(self) -> None:
+        base = self.root / "tmp" / "fork-release-mac-fallback"
+        for revision in ("287.1", "286.1", "2875.1"):
+            (base / revision).mkdir(parents=True)
+            (base / revision / ".fork-release-mac-fallback").touch()
+
+        status, output = self.run_mac_fallback()
+
+        self.assertEqual(status, 0, output)
+        self.assertRegex(output, rf"older copies .*: {base}/287\.1\n")
+        self.assertEqual(
+            sorted(p.name for p in base.iterdir()), ["286.1", "287.1", "2875.1"]
+        )
 
     @unittest.skipUnless(
         shutil.which("jq") and shutil.which("sha256sum"), "the fallback needs both"
