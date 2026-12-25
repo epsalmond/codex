@@ -149,13 +149,12 @@ case "$mode" in
       die "could not fetch $fork_branch"
     current_fork_sha=$("${git_cmd[@]}" rev-parse --verify "refs/remotes/origin/$fork_branch^{commit}") ||
       die "current $fork_branch is unavailable"
-    if [[ "$current_fork_sha" != "$fork_sha" ]]; then
-      if "${git_cmd[@]}" merge-base --is-ancestor "$upstream_sha" "$current_fork_sha"; then
-        printf 'result=already\n' >> "$output"
-        exit 0
-      fi
-      die "$fork_branch moved from expected $fork_sha to $current_fork_sha"
+    if "${git_cmd[@]}" merge-base --is-ancestor "$upstream_sha" "$current_fork_sha"; then
+      printf 'result=already\n' >> "$output"
+      exit 0
     fi
+    [[ "$current_fork_sha" == "$fork_sha" ]] ||
+      die "$fork_branch moved from expected $fork_sha to $current_fork_sha"
     printf 'result=handoff\n' >> "$output"
     ;;
   prepare-recovery)

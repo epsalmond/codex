@@ -15,42 +15,6 @@ make_fixture() {
   git -C "$root" config user.name "Merge Test"
   printf 'base\n' > "$root/README.md"
   printf 'base\n' > "$root/upstream.txt"
-  mkdir -p "$root/codex-rs"
-  cat > "$root/codex-rs/Cargo.toml" <<'EOF'
-[workspace]
-members = ["cli", "core"]
-
-[workspace.package]
-version = "0.0.0"
-EOF
-  cat > "$root/codex-rs/Cargo.lock" <<'EOF'
-version = 4
-
-[[package]]
-name = "codex-cli"
-version = "0.0.0"
-dependencies = [
- "codex-core",
- "upstream-dep",
-]
-
-[[package]]
-name = "codex-core"
-version = "0.0.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "upstream-dep"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-
-[[package]]
-name = "serde"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-EOF
   git -C "$root" add .
   git -C "$root" commit -q -m base
   local base_sha
@@ -71,11 +35,6 @@ EOF
     printf 'upstream\n' > "$root/upstream.txt"
     git -C "$root" add upstream.txt
   fi
-  sed -i.bak 's/^version = "0\.0\.0"$/version = "1.2.3"/' "$root/codex-rs/Cargo.toml"
-  rm -f "$root/codex-rs/Cargo.toml.bak"
-  sed -i.bak 's/^version = "0\.0\.0"$/version = "1.2.3"/' "$root/codex-rs/Cargo.lock"
-  rm -f "$root/codex-rs/Cargo.lock.bak"
-  git -C "$root" add codex-rs/Cargo.toml codex-rs/Cargo.lock
   git -C "$root" commit -q -m upstream
   local upstream_sha
   upstream_sha=$(git -C "$root" rev-parse HEAD)
@@ -230,6 +189,13 @@ bash "$merge_script" \
   --candidate-branch "$recovery_branch" \
   --candidate-sha "$candidate_sha"
 [[ "$(git ls-remote "$fork_remote" refs/heads/main | awk '{ print $1 }')" == "$candidate_sha" ]]
+
+# A release that main already contains is not handed over again.
+already_output="$fixture/already-output"
+bash "$merge_script" --mode prepare-upstream --repo-root "$root" \
+  --upstream-url "$upstream_remote" --upstream-tag rust-v1.2.3 \
+  --upstream-sha "$upstream_sha" --fork-sha "$candidate_sha" --output "$already_output"
+[[ $(cat "$already_output") == result=already ]]
 
 make_fixture stale clean
 read_fixture stale
