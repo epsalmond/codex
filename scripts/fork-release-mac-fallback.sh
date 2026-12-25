@@ -10,8 +10,9 @@
 # collaborators can see. The recovery dispatch re-verifies everything and
 # takes the Linux archives from the failed attempt's own artifacts.
 #
-# The Mac's build directory is removed once its outputs are copied here and
-# verified, and the copy here once the draft has been read back.
+# The Mac's build directory and the copy here are removed once the draft has
+# been read back. A copy that a failed upload left here is replaced only by a
+# newly verified one.
 set -euo pipefail
 
 usage() {
@@ -76,30 +77,36 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/fork-release-mac-fallback.XXXXXX")
 dist_root="${FORK_RELEASE_MAC_FALLBACK_DIR:-/var/tmp/fork-release-mac-fallback}"
-dist="" dist_made=false
-# Where the finished build is, for the message after a failure: "", mac or here.
-outputs=""
-# Remove the local copy: a real directory of ours directly under dist_root,
-# with the marker written when it was created.
-remove_dist() {
-  [[ -e "$dist" || -L "$dist" ]] || return 0
-  [[ -d "$dist_root" && ! -L "$dist_root" && -O "$dist_root" &&
-    -d "$dist" && ! -L "$dist" && -O "$dist" && -f "$dist/.fork-release-mac-fallback" ]] ||
-    die "$dist was not made by this script; move it away"
-  rm -rf -- "$dist"
-  rmdir "$dist_root" 2>/dev/null || true
+# The verified copy, and the one being received and verified.
+dist="" incoming=""
+on_mac=false verified_here=false
+# Whether $1 is a copy this script made: a real directory of ours directly
+# under dist_root, with the marker written when it was created.
+is_ours() {
+  [[ "${1%/*}" == "$dist_root" && -d "$dist_root" && ! -L "$dist_root" && -O "$dist_root" &&
+    -d "$1" && ! -L "$1" && -O "$1" && -f "$1/.fork-release-mac-fallback" ]]
+}
+remove_ours() {
+  [[ -e "$1" || -L "$1" ]] || return 0
+  if ! is_ours "$1"; then
+    say "$1 was not made by this script; move it away"
+    return 1
+  fi
+  rm -rf -- "$1"
 }
 on_exit() {
   local status=$?
   rm -rf "$work"
+  if [[ -n "$incoming" ]]; then
+    remove_ours "$incoming" || true
+    rmdir "$dist_root" 2>/dev/null || true
+  fi
   [[ $status -ne 0 ]] || return 0
-  if [[ "$outputs" == mac ]]; then
+  if $on_mac; then
     say "the build outputs are still on $host; to remove them: scripts/shake-local-install.sh --host $host --discard $release_sha"
   fi
-  if [[ "$outputs" == here ]]; then
-    say "the verified files are kept in $dist until the next try for $build_revision; to remove them now: rm -r $dist"
-  elif $dist_made && ! $keep; then
-    remove_dist
+  if $verified_here; then
+    say "verified files are kept in $dist until a newly verified build replaces them; to remove them now: rm -r $dist"
   fi
 }
 trap on_exit EXIT
@@ -154,63 +161,80 @@ build host    $host
 staging draft $staging
 EOF
 
+# Find out before the build whether its outputs can be stored here.
 dist="$dist_root/$build_revision"
-remove_dist
+if [[ -e "$dist" || -L "$dist" ]]; then
+  is_ours "$dist" || die "$dist was not made by this script; move it away"
+  verified_here=true
+fi
+remove_ours "$dist.incoming" || exit 1
+if ! { mkdir -p "$dist_root" && mkdir "$dist.incoming" &&
+  : > "$dist.incoming/.fork-release-mac-fallback"; }; then
+  die "cannot write to $dist_root"
+fi
+incoming="$dist.incoming"
+mkdir "$incoming/dist"
+# The outputs are about 600 MB, and the read-back stores them again in $work.
+for dir in "$dist_root" "$work"; do
+  free_kb=$(df -Pk "$dir" | awk 'NR == 2 { print $4 }')
+  [[ "$free_kb" =~ ^[0-9]+$ ]] || die "could not read the free space of $dir"
+  ((free_kb >= 2 * 1024 * 1024)) || die "$dir needs 2 GB of free space, has $((free_kb / 1024)) MB"
+done
 build_args=(--repo "$repo" --host "$host" --version "$source_version" --ci-identity "$build_revision")
 $keep && build_args+=(--keep-worktree)
 started=$(date +%s)
 say "building on $host (started $(date '+%F %T %Z'))"
 bash "$tools/scripts/shake-local-install.sh" "${build_args[@]}" "$release_sha"
-outputs=mac
+on_mac=true
 say "build finished in $(( ($(date +%s) - started) / 60 )) minutes"
 
 target=aarch64-apple-darwin
 files=("codex-$target.tar.gz" "codex-symbols-$target.tar.gz" "fork-release-receipt-$target.json")
-mkdir -p "$dist/dist"
-dist_made=true
-: > "$dist/.fork-release-mac-fallback"
 # shellcheck disable=SC2029 # The out path is meant to expand on the Mac.
 ssh "$host" "cd \"\${XDG_CACHE_HOME:-\$HOME/.cache}/rust-builds/codex/${release_sha:0:12}/out\" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - ${files[*]}" |
-  tar -C "$dist/dist" -xf -
-receipt_sha256=$(sha256sum "$dist/dist/fork-release-receipt-$target.json" | cut -d' ' -f1)
+  tar -C "$incoming/dist" -xf -
+receipt_sha256=$(sha256sum "$incoming/dist/fork-release-receipt-$target.json" | cut -d' ' -f1)
 
 mkdir -p "$work/src"
 git -C "$work/git" archive "$release_sha" codex-rs/rust-toolchain.toml codex-rs/tui/src/fork_update.rs |
   tar -C "$work/src" -xf -
+# `set -e` ignores a failed subshell in bash 3.2, so these check explicitly.
 (
-  cd "$dist"
+  cd "$incoming" &&
   REPO_ROOT="$work/src" RELEASE_TAG=$release_tag SOURCE_VERSION=$source_version \
     BUILD_REVISION=$build_revision MAC_RECEIPT_SHA256=$receipt_sha256 bash "$recovery" verify-mac
-)
-outputs=here
-if ! $keep; then
-  bash "$tools/scripts/shake-local-install.sh" --repo "$repo" --host "$host" --discard "$release_sha" ||
-    say "warning: could not remove the build on $host; retry with: scripts/shake-local-install.sh --host $host --discard $release_sha"
-fi
+) || die "the build from $host did not pass verification"
+remove_ours "$dist" || exit 1
+mv "$incoming" "$dist"
+verified_here=true
 
 say "uploading to draft release $staging"
 (
-  cd "$dist/dist"
+  cd "$dist/dist" &&
   gh release create "$staging" -R "$repo_slug" --draft --target "$release_sha" \
     --title "Staging macOS build for $release_tag" \
     --notes "Built on a maintainer Mac by scripts/fork-release-mac-fallback.sh for fork-release run $run_id attempt $attempt. fork-release.yml publishes these files after verification." \
     "${files[@]}" >/dev/null
-)
+) || die "could not upload to $staging"
 # Read the staged files back the way the workflow will.
 mkdir -p "$work/readback"
 (
-  cd "$work/readback"
-  RELEASE_TAG=$release_tag MAC_RECEIPT_SHA256=$receipt_sha256 bash "$recovery" download-mac
+  cd "$work/readback" &&
+  RELEASE_TAG=$release_tag MAC_RECEIPT_SHA256=$receipt_sha256 bash "$recovery" download-mac || exit 1
   for name in "${files[@]}"; do
     cmp -s "dist/$name" "$dist/dist/$name" || die "staged $name differs from the verified build"
   done
-)
+) || die "could not read back $staging; delete it (gh release delete $staging -R $repo_slug) before a retry"
 if $keep; then
   say "kept $dist"
 else
-  remove_dist
+  # With --ci-identity this leaves a directory kept by --keep-worktree.
+  bash "$tools/scripts/shake-local-install.sh" --repo "$repo" --host "$host" \
+    --ci-identity "$build_revision" --discard "$release_sha" ||
+    say "warning: could not remove the build on $host; retry with: scripts/shake-local-install.sh --host $host --discard $release_sha"
+  remove_ours "$dist" || true
 fi
-outputs=""
+on_mac=false verified_here=false
 
 dispatch_cmd=(gh workflow run fork-release.yml -R "$repo_slug" --ref main
   -f "release_sha=$release_sha"

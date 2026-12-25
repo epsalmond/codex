@@ -280,9 +280,10 @@ script, run from any machine with `gh` access to the fork:
    the recovery dispatch with `release_sha`, `recover_mac_run_id`,
    `recover_mac_run_attempt` and `mac_receipt_sha256`.
 
-It removes the Mac's build directory after the verification and its own copy
-after the read-back, unless `--keep` is set. After a failure it prints what is
-left and how to remove it; [local builds](../../docs/shake-build-identity.md#local-builds)
+It removes the Mac's build directory and its own copy after the read-back,
+unless `--keep` is set. After a failure it prints what is left and how to
+remove it. A retry builds again, and keeps the earlier verified copy until the
+new one is verified; [local builds](../../docs/shake-build-identity.md#local-builds)
 describes the build directory.
 
 The dispatch skips validate and build, and publishes as usual after:

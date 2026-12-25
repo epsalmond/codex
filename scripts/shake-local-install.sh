@@ -19,8 +19,8 @@ Earlier release directories are kept for rollback.
 
 The build runs in a work directory that is removed once the release is
 installed. A failed build keeps it so the same command can resume; the next
-build of another commit then removes it, unless it is in use or was built with
---keep-worktree.
+build of another commit then removes it, unless it is in use, was ever built
+with --keep-worktree, or its worktree was edited.
 
 Options:
   --version X.Y.Z    Codex version to stamp. Default: the workspace version,
@@ -32,7 +32,8 @@ Options:
                      Outside rust-builds/codex, only the worktree is removed;
                      DIR/out stays.
   --keep-worktree    Keep the work directory until --discard removes it.
-  --discard          Remove the work directory of <commit-ish> and exit.
+  --discard          Remove the work directory of <commit-ish> and exit. With
+                     --ci-identity, leave it if it is kept.
   --no-activate      Install under $CODEX_SHAKE_HOME/<tag> but leave `current`.
   --host SSH_HOST    Copy this script to SSH_HOST and run it there.
   --remote-repo DIR  Repository on SSH_HOST. Default: this repository's path
@@ -234,11 +235,13 @@ done
 [[ -n "$python" ]] || die "need Python 3.11 or newer (python3, python3.1x, or /opt/homebrew/bin/python3.1x)"
 
 # ---- work directories --------------------------------------------------------
-# claim DIR SHA REPO KEEP MANAGED  Lock DIR through file descriptor 9 and, when
-#                                  it is in the standard folder, mark it as ours.
-# finish DIR                       Remove DIR; the caller holds its lock.
-# discard DIR                      Remove DIR unless a build is using it.
-# sweep SHA                        Remove leftovers of commits other than SHA.
+# claim DIR MANAGED CI     Lock DIR through file descriptor 9 and print whether
+#                          an earlier run marked it to be kept.
+# check DIR SHA VERSION    Fail if DIR/src was edited, and keep DIR from then on.
+# mark DIR SHA REPO KEEP   Mark DIR as ours.
+# finish DIR               Remove DIR; the caller holds its lock.
+# discard DIR CI           Remove DIR unless a build is using it.
+# sweep SHA                Remove leftovers of commits other than SHA.
 # Nothing is removed unless it is a real directory directly under the standard
 # folder that carries the marker written by claim.
 work_base="${XDG_CACHE_HOME:-$HOME/.cache}/rust-builds/codex"
@@ -253,6 +256,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 
 LOCK = ".lock"
 MARKER = ".shake-local-install"
@@ -287,13 +291,71 @@ def lock(path, fd):
         return False
 
 
+def write_marker(path, sha, repo, keep):
+    pending = Path(path, f"{MARKER}.tmp")
+    pending.write_text(json.dumps({"sha": sha, "repo": repo, "keep": keep}) + "\n", encoding="utf-8")
+    os.replace(pending, Path(path, MARKER))
+
+
+def edits(path, sha, version=None):
+    """Why the worktree in a work directory is not just sha as a build leaves it, or None.
+
+    A build leaves only the version stamp and its lockfile updates. Without a
+    version, accept whichever one was stamped.
+    """
+    root = Path(path, "src")
+    if root.is_symlink() or not root.exists():
+        return None
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL
+        )
+
+    try:
+        if git("rev-parse", "HEAD").strip() != sha:
+            return f"build worktree is not at {sha[:12]}"
+        changed = set(git("diff", "--name-only", sha).splitlines())
+        allowed = {"codex-rs/Cargo.toml", "codex-rs/Cargo.lock"}
+        if changed - allowed or git("ls-files", "--others", "--exclude-standard").strip():
+            return "build worktree contains source edits"
+        if version is None:
+            manifest = tomllib.loads((root / "codex-rs/Cargo.toml").read_text())
+            version = manifest["workspace"]["package"]["version"]
+        for name in sorted(changed):
+            original = tomllib.loads(git("show", f"{sha}:{name}"))
+            actual = tomllib.loads((root / name).read_text())
+            if name.endswith("Cargo.toml"):
+                if original["workspace"]["package"]["version"] == "0.0.0":
+                    original["workspace"]["package"]["version"] = version
+            else:
+                local_names = {
+                    package["name"] for package in original["package"]
+                    if package["version"] == "0.0.0" and "source" not in package
+                }
+                replacements = {f"{name} 0.0.0": f"{name} {version}" for name in local_names}
+                for package in original["package"]:
+                    if package["name"] in local_names and "source" not in package:
+                        package["version"] = version
+                    if "dependencies" in package:
+                        package["dependencies"] = [
+                            replacements.get(dep, dep) for dep in package["dependencies"]
+                        ]
+            if actual != original:
+                return f"build worktree has unexpected changes in {name}"
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
+        return "build worktree could not be checked for edits"
+    return None
+
+
 def remove(path, marker):
     worktree = ["git", "-C", marker["repo"], "worktree"]
-    src = os.path.join(path, "src")
-    if os.path.isdir(src) and not os.path.islink(src):
-        # Twice, because an interrupted `worktree add` leaves the worktree locked.
-        subprocess.run([*worktree, "remove", "--force", "--force", src],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for name in ("src", "src.new"):
+        src = os.path.join(path, name)
+        if os.path.isdir(src) and not os.path.islink(src):
+            # Twice, because an interrupted `worktree add` leaves the worktree locked.
+            subprocess.run([*worktree, "remove", "--force", "--force", src],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # The marker and lock go last, so an interrupted removal can be repeated.
     for entry in list(os.scandir(path)):
         if entry.name in (LOCK, MARKER):
@@ -308,56 +370,77 @@ def remove(path, marker):
     subprocess.run([*worktree, "prune"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def remove_unused(path):
-    """Take the lock, check the marker again under it, and remove."""
+def remove_unused(path, spare=True):
+    """Remove under the lock. Return why it was left instead, or None.
+
+    With spare, leave a directory that is kept or holds edits.
+    """
     fd = os.open(os.path.join(path, LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         if not lock(path, fd):
-            return False
+            return "another build is using it"
         marker = read_marker(path)
         if marker is None:
-            return False
-        remove(path, marker)
-        return True
+            return "this script did not make it"
+        if spare and marker["keep"]:
+            return "it was built with --keep-worktree"
+        reason = edits(path, marker["sha"]) if spare else None
+        if reason is None:
+            remove(path, marker)
+        return reason
     finally:
         os.close(fd)
 
 
-def being_collected(path):
-    """fork-release-mac-fallback.sh copies --ci-identity outputs after the lock is released."""
-    receipts = Path(path, "out").glob("fork-release-receipt-*.json")
-    return any(time.time() - receipt.stat().st_mtime < 3600 for receipt in receipts)
+def receipts(path):
+    """--ci-identity outputs, which fork-release-mac-fallback.sh copies after the lock is released."""
+    return list(Path(path, "out").glob("fork-release-receipt-*.json"))
 
 
 if mode == "claim":
-    path, sha, repo, keep, managed = args
+    path, managed, ci = args
     if not lock(path, 9):
         sys.exit(f"another build owns {path}; wait for it or pass --work-dir")
-    if managed == "true":
-        pending = f"{MARKER}.tmp"
-        if read_marker(path) is None and (
-            os.path.islink(path) or set(os.listdir(path)) - {LOCK, pending}
-        ):
-            sys.exit(f"{path} was not made by this script; move it away or pass --work-dir")
-        Path(path, pending).write_text(
-            json.dumps({"sha": sha, "repo": repo, "keep": keep == "true"}) + "\n", encoding="utf-8"
-        )
-        os.replace(Path(path, pending), Path(path, MARKER))
+    marker = read_marker(path) if managed == "true" else None
+    if managed == "true" and marker is None and (
+        os.path.islink(path) or set(os.listdir(path)) - {LOCK, f"{MARKER}.tmp"}
+    ):
+        sys.exit(f"{path} was not made by this script; move it away or pass --work-dir")
+    if not ci and receipts(path):
+        remedy = "run --discard" if managed == "true" else "move them away"
+        sys.exit(f"{path}/out holds release outputs of a --ci-identity build; "
+                 f"copy them and {remedy}, or pass --work-dir")
+    print("true" if marker and marker["keep"] else "false")
+elif mode == "check":
+    path, sha, version = args
+    reason = edits(path, sha, version)
+    if reason is not None:
+        marker = read_marker(path)
+        if marker is not None:
+            write_marker(path, marker["sha"], marker["repo"], True)
+        sys.exit(f"cached {reason}")
+elif mode == "mark":
+    path, sha, repo, keep = args
+    write_marker(path, sha, repo, keep == "true")
 elif mode == "finish":
     marker = read_marker(args[0])
     if marker is None:
         sys.exit(f"{args[0]} is not a work directory this script made")
     remove(args[0], marker)
 elif mode == "discard":
-    path = args[0]
+    path, ci = args
     if not os.path.lexists(path):
         say(f"nothing to remove at {path}")
     elif read_marker(path) is None:
         sys.exit(f"{path} is not a work directory this script made in {base}; not removing it")
-    elif remove_unused(path):
-        say(f"removed {path}")
     else:
-        sys.exit(f"another build is using {path}; not removing it")
+        reason = remove_unused(path, spare=bool(ci))
+        if reason is None:
+            say(f"removed {path}")
+        elif ci:
+            say(f"leaving {path}: {reason}")
+        else:
+            sys.exit(f"not removing {path}: {reason}")
 elif mode == "sweep":
     for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
         path = os.path.join(base, name)
@@ -365,15 +448,19 @@ elif mode == "sweep":
         if marker is None or marker["sha"] == args[0] or marker["keep"]:
             continue
         try:
-            if being_collected(path):
-                say(f"leaving {path}: its release outputs are less than an hour old")
-            elif remove_unused(path):
-                say(f"removed leftover {path}")
+            if any(time.time() - receipt.stat().st_mtime < 3600 for receipt in receipts(path)):
+                reason = "its release outputs are less than an hour old"
             else:
-                say(f"leaving {path}: another build is using it")
+                reason = remove_unused(path)
+            say(f"removed leftover {path}" if reason is None else f"leaving {path}: {reason}")
         except OSError as error:
             say(f"warning: could not remove leftover {path}: {error}")
 PY
+}
+
+# Before the final cleanup: keep the worktree if someone edited it meanwhile.
+keep_if_edited() {
+  $keep_worktree || work_dirs check "$work_dir" "$sha" "$version" || keep_worktree=true
 }
 
 # ---- resolve commit, version, and tag ----------------------------------------
@@ -386,7 +473,7 @@ fi
 sha12=${sha:0:12}
 work_dir=${work_dir:-$work_base/$sha12}
 if $discard; then
-  work_dirs discard "$work_dir"
+  work_dirs discard "$work_dir" "$ci_identity"
   exit 0
 fi
 # Whether the work directory is in the standard folder, so this script may
@@ -534,11 +621,20 @@ mkdir -p "$work_dir"
 # Keep the lock on the shell's open file description through packaging and
 # cleanup. fcntl is available on both Linux and macOS; flock(1) is not.
 exec 9>"$work_dir/.lock"
-work_dirs claim "$work_dir" "$sha" "$repo" "$keep_worktree" "$managed" || exit 1
+kept=$(work_dirs claim "$work_dir" "$managed" "$ci_identity") || exit 1
+if [[ "$kept" == true ]] && ! $keep_worktree; then
+  say "$work_dir was built with --keep-worktree and stays until --discard"
+  keep_worktree=true
+fi
+resumable=true
 on_exit() {
   local status=$?
   if [[ $status -ne 0 ]]; then
-    say "failed (exit $status); work directory kept at $work_dir, rerun the same command to resume"
+    if $resumable; then
+      say "failed (exit $status); work directory kept at $work_dir, rerun the same command to resume"
+    else
+      say "failed (exit $status); this command cannot resume in $work_dir, which is kept"
+    fi
     if $managed; then
       $keep_worktree || say "the next build of another commit removes it"
       say "to remove it now: scripts/shake-local-install.sh${SHAKE_LOCAL_INSTALL_VIA:-} --discard $sha12"
@@ -554,53 +650,28 @@ if [[ "$target" == *-apple-darwin ]] && command -v caffeinate >/dev/null 2>&1; t
 fi
 work_dirs sweep "$sha" || say "warning: could not check $work_base for leftovers"
 mkdir -p "$out"
+# Never claim the source SHA for a cached worktree with other changes in it.
+# Check before marking, so a refused run leaves edits and the marker alone.
+if ! work_dirs check "$work_dir" "$sha" "$version"; then
+  resumable=false
+  if $managed; then keep_worktree=true; fi
+  die "preserving cached worktree $wt; use --work-dir for a separate build"
+fi
+if $managed; then
+  work_dirs mark "$work_dir" "$sha" "$repo" "$keep_worktree"
+fi
 if [[ -e "$wt" ]]; then
-  [[ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" == "$sha" ]] ||
-    die "$wt exists but is not a worktree at $sha12; remove it or pass --work-dir"
-  # A failed Cargo build leaves only the version stamp and its lockfile
-  # updates. Accept those generated changes, but never claim the source SHA
-  # for a cached worktree containing additional source or dependency edits.
-  "$python" - "$wt" "$sha" "$version" <<'PY' ||
-import pathlib
-import subprocess
-import sys
-import tomllib
-
-root, sha, version = sys.argv[1:]
-
-def git(*args):
-    return subprocess.check_output(["git", "-C", root, *args], text=True)
-
-changed = set(git("diff", "--name-only", sha).splitlines())
-allowed = {"codex-rs/Cargo.toml", "codex-rs/Cargo.lock"}
-if changed - allowed or git("ls-files", "--others", "--exclude-standard").strip():
-    sys.exit("cached build worktree contains source edits")
-for name in changed:
-    original = tomllib.loads(git("show", f"{sha}:{name}"))
-    actual = tomllib.loads((pathlib.Path(root) / name).read_text())
-    if name.endswith("Cargo.toml"):
-        if original["workspace"]["package"]["version"] == "0.0.0":
-            original["workspace"]["package"]["version"] = version
-    else:
-        local_names = {
-            package["name"] for package in original["package"]
-            if package["version"] == "0.0.0" and "source" not in package
-        }
-        replacements = {f"{name} 0.0.0": f"{name} {version}" for name in local_names}
-        for package in original["package"]:
-            if package["name"] in local_names and "source" not in package:
-                package["version"] = version
-            if "dependencies" in package:
-                package["dependencies"] = [replacements.get(dep, dep) for dep in package["dependencies"]]
-    if actual != original:
-        sys.exit(f"cached build worktree has unexpected changes in {name}")
-PY
-    die "preserving cached worktree $wt; use --work-dir for a separate build"
   say "resuming in existing worktree $wt"
 else
   # A worktree deleted by hand is still registered until pruned.
   git -C "$repo" worktree prune
-  git -C "$repo" worktree add --detach "$wt" "$sha"
+  # Check out under another name, so $wt only ever exists complete. An
+  # interrupted checkout holds no work and is still locked, hence twice.
+  if [[ -e "$wt.new" ]]; then
+    git -C "$repo" worktree remove --force --force "$wt.new"
+  fi
+  git -C "$repo" worktree add --detach "$wt.new" "$sha"
+  git -C "$repo" worktree move "$wt.new" "$wt"
   # A fresh worktree builds unstripped binaries, so outputs left by an
   # earlier run of this commit must not make the steps below skip them.
   rm -rf "$out/codex-symbols-$target.tar.gz" "$out/codex-$target.tar.gz" \
@@ -773,6 +844,7 @@ Path(receipt).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
   rm -rf "$smoke_dir"
   cd "$repo"
+  keep_if_edited
   rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim" "$out/tar-shim"
   if $keep_worktree; then
     say "kept $work_dir"
@@ -814,6 +886,7 @@ fi
 
 # ---- clean up ----------------------------------------------------------------
 cd "$repo"
+keep_if_edited
 if $managed && ! $keep_worktree; then
   work_dirs finish "$work_dir" || say "warning: could not remove $work_dir"
   say "done: $tag"

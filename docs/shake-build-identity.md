@@ -108,17 +108,18 @@ sets `build.target-dir` or `build.build-dir`. `--work-dir` overrides this
 location.
 
 - After success the directory is removed. With `--ci-identity` its `out/`
-  stays until the caller has copied it and runs `--discard`.
+  stays until the caller has copied it and runs `--discard`; until then a local
+  install of the same commit is refused.
 - After a failure it is kept, and rerunning the command resumes it with a new
   build identity. The next build of another commit removes it.
-- `--keep-worktree` keeps it until `--discard <commit>`. Use it before editing
-  files in the worktree.
+- `--keep-worktree` keeps it until `--discard <commit>`, whatever is built
+  later. A worktree with source edits is kept in the same way.
 
 Only directories that the script made directly in `rust-builds/codex` (they
 hold a `.shake-local-install` marker) and that no build has locked are removed.
-`--ci-identity` outputs less than an hour old also stay, because a caller may
-still be copying them. With a `--work-dir` elsewhere, only the source worktree
-is removed.
+`--ci-identity` outputs less than an hour old also stay when another commit is
+built, because a caller may still be copying them. With a `--work-dir`
+elsewhere, only the source worktree is removed.
 
 Cached worktrees must still match the source SHA apart from generated workspace
 and lockfile version stamps; unexpected edits are preserved and stop the build.
