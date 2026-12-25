@@ -17,14 +17,22 @@ Builds <commit-ish> in a detached worktree, packages it like a fork
 release, unpacks it into $CODEX_SHAKE_HOME/<tag>, and points `current` at it.
 Earlier release directories are kept for rollback.
 
+The build runs in a work directory that is removed once the release is
+installed. A failed build keeps it so the same command can resume; the next
+build of another commit then removes it, unless it is in use or was built with
+--keep-worktree.
+
 Options:
   --version X.Y.Z    Codex version to stamp. Default: the workspace version,
                      or the newest rust-vX.Y.Z tag merged into the commit
                      when the workspace is at 0.0.0 (as fork-release does).
   --repo DIR         Repository to build from. Default: this checkout.
   --work-dir DIR     Build worktree and outputs.
-                     Default: ${XDG_CACHE_HOME:-~/.cache}/codex-shake-local/<source-sha12>
-  --keep-worktree    Keep the build worktree and its target/ after success.
+                     Default: ${XDG_CACHE_HOME:-~/.cache}/rust-builds/codex/<source-sha12>
+                     Outside rust-builds/codex, only the worktree is removed;
+                     DIR/out stays.
+  --keep-worktree    Keep the work directory until --discard removes it.
+  --discard          Remove the work directory of <commit-ish> and exit.
   --no-activate      Install under $CODEX_SHAKE_HOME/<tag> but leave `current`.
   --host SSH_HOST    Copy this script to SSH_HOST and run it there.
   --remote-repo DIR  Repository on SSH_HOST. Default: this repository's path
@@ -38,6 +46,7 @@ Options:
                      packages only; nothing is installed, the local build
                      counter is untouched, and the outputs directory gets
                      fork-release-receipt-<target>.json for fork-release.yml.
+                     The outputs stay until the caller runs --discard.
   -h, --help         Show this help.
 
 Environment:
@@ -100,13 +109,14 @@ verify_activated_current() {
 }
 
 commitish="" version="" repo="" work_dir="" keep_worktree=false activate=true
-host="" remote_repo="" dry_run=false ci_identity=""
+host="" remote_repo="" dry_run=false ci_identity="" discard=false
 while (($# > 0)); do
   case "$1" in
     --version) version=${2:?--version requires a value}; shift 2 ;;
     --repo) repo=${2:?--repo requires a value}; shift 2 ;;
     --work-dir) work_dir=${2:?--work-dir requires a value}; shift 2 ;;
     --keep-worktree) keep_worktree=true; shift ;;
+    --discard) discard=true activate=false; shift ;;
     --no-activate) activate=false; shift ;;
     --host) host=${2:?--host requires a value}; shift 2 ;;
     --remote-repo) remote_repo=${2:?--remote-repo requires a value}; shift 2 ;;
@@ -122,6 +132,7 @@ while (($# > 0)); do
   esac
 done
 [[ -n "$commitish" ]] || { usage >&2; exit 2; }
+if $discard && $dry_run; then die "--discard cannot be combined with --dry-run"; fi
 ci_run="" ci_attempt=""
 if [[ -n "$ci_identity" ]]; then
   [[ "$ci_identity" =~ ^([1-9][0-9]*)\.([1-9][0-9]*)$ ]] ||
@@ -159,12 +170,15 @@ if [[ -n "$host" ]]; then
   $keep_worktree && forward+=(--keep-worktree)
   $activate || forward+=(--no-activate)
   $dry_run && forward+=(--dry-run)
+  $discard && forward+=(--discard)
   [[ -n "$ci_identity" ]] && forward+=(--ci-identity "$ci_identity")
   forward+=("$sha")
   remote_args=""
   for arg in "${forward[@]}"; do
     remote_args="$remote_args $(quote "$arg")"
   done
+  # Lets the remote run name the command that reaches it from here.
+  via=" --host $(quote "$host") --remote-repo $(quote "$remote_repo")"
   ssh_tty=()
   [[ -t 0 && -t 1 ]] && ssh_tty=(-t)
   rdir=$(ssh "$host" 'mktemp -d "${TMPDIR:-/tmp}/shake-local-install.XXXXXX"')
@@ -179,7 +193,7 @@ if [[ -n "$host" ]]; then
   # 255) skips that, so retry the removal here before passing on the status.
   rc=0
   ssh ${ssh_tty[@]+"${ssh_tty[@]}"} "$host" \
-    "bash $(quote "$rdir/scripts/shake-local-install.sh")$remote_args; rc=\$?; rm -rf $(quote "$rdir"); exit \$rc" ||
+    "SHAKE_LOCAL_INSTALL_VIA=$(quote "$via") bash $(quote "$rdir/scripts/shake-local-install.sh")$remote_args; rc=\$?; rm -rf $(quote "$rdir"); exit \$rc" ||
     rc=$?
   if ((rc == 255)); then
     ssh "$host" "rm -rf $(quote "$rdir")" 2>/dev/null || true
@@ -195,7 +209,7 @@ for dir in /opt/homebrew/bin "$HOME/.cargo/bin"; do
 done
 export PATH
 need git; need rustc; need curl; need tar; need readlink
-$dry_run || need cargo
+$dry_run || $discard || need cargo
 
 repo=$(cd "$repo" 2>/dev/null && git rev-parse --show-toplevel) || die "$repo is not a git checkout"
 home_dir="${CODEX_SHAKE_HOME:-$HOME/.local/share/codex-shake}"
@@ -205,6 +219,163 @@ if $activate; then
   require_symlink_or_absent_current
 fi
 
+# ---- Python (the rusty_v8 resolver needs tomllib, so 3.11+) ------------------
+python=""
+for candidate in python3 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.*; do
+  candidate_path=$(command -v "$candidate" 2>/dev/null) || continue
+  # sys.executable sees through version-manager shims, which the python3
+  # symlink made for the build steps could not.
+  if python=$("$candidate_path" -c 'import sys; assert sys.version_info >= (3, 11); print(sys.executable)' 2>/dev/null) &&
+    [[ -n "$python" ]]; then
+    break
+  fi
+  python=""
+done
+[[ -n "$python" ]] || die "need Python 3.11 or newer (python3, python3.1x, or /opt/homebrew/bin/python3.1x)"
+
+# ---- work directories --------------------------------------------------------
+# claim DIR SHA REPO KEEP MANAGED  Lock DIR through file descriptor 9 and, when
+#                                  it is in the standard folder, mark it as ours.
+# finish DIR                       Remove DIR; the caller holds its lock.
+# discard DIR                      Remove DIR unless a build is using it.
+# sweep SHA                        Remove leftovers of commits other than SHA.
+# Nothing is removed unless it is a real directory directly under the standard
+# folder that carries the marker written by claim.
+work_base="${XDG_CACHE_HOME:-$HOME/.cache}/rust-builds/codex"
+work_dirs() {
+  "$python" -I - "$work_base" "$@" <<'PY'
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+LOCK = ".lock"
+MARKER = ".shake-local-install"
+base, mode, *args = sys.argv[1:]
+
+
+def say(message):
+    print(f"shake-local-install: {message}", file=sys.stderr)
+
+
+def read_marker(path):
+    """The marker of a directory this script made in the standard folder, or None."""
+    path = os.path.normpath(path)
+    try:
+        if os.path.realpath(os.path.dirname(path)) != os.path.realpath(base):
+            return None
+        marker = os.path.join(path, MARKER)
+        if not stat.S_ISDIR(os.lstat(path).st_mode) or not stat.S_ISREG(os.lstat(marker).st_mode):
+            return None
+        data = json.loads(Path(marker).read_text(encoding="utf-8"))
+        return data if {"sha", "repo", "keep"} <= data.keys() else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def lock(path, fd):
+    """Lock a work directory; False if a build holds it or it was just replaced."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return os.path.samestat(os.fstat(fd), os.lstat(os.path.join(path, LOCK)))
+    except (BlockingIOError, FileNotFoundError):
+        return False
+
+
+def remove(path, marker):
+    worktree = ["git", "-C", marker["repo"], "worktree"]
+    src = os.path.join(path, "src")
+    if os.path.isdir(src) and not os.path.islink(src):
+        # Twice, because an interrupted `worktree add` leaves the worktree locked.
+        subprocess.run([*worktree, "remove", "--force", "--force", src],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The marker and lock go last, so an interrupted removal can be repeated.
+    for entry in list(os.scandir(path)):
+        if entry.name in (LOCK, MARKER):
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    for name in (MARKER, LOCK):
+        Path(path, name).unlink(missing_ok=True)
+    os.rmdir(path)
+    subprocess.run([*worktree, "prune"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def remove_unused(path):
+    """Take the lock, check the marker again under it, and remove."""
+    fd = os.open(os.path.join(path, LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        if not lock(path, fd):
+            return False
+        marker = read_marker(path)
+        if marker is None:
+            return False
+        remove(path, marker)
+        return True
+    finally:
+        os.close(fd)
+
+
+def being_collected(path):
+    """fork-release-mac-fallback.sh copies --ci-identity outputs after the lock is released."""
+    receipts = Path(path, "out").glob("fork-release-receipt-*.json")
+    return any(time.time() - receipt.stat().st_mtime < 3600 for receipt in receipts)
+
+
+if mode == "claim":
+    path, sha, repo, keep, managed = args
+    if not lock(path, 9):
+        sys.exit(f"another build owns {path}; wait for it or pass --work-dir")
+    if managed == "true":
+        pending = f"{MARKER}.tmp"
+        if read_marker(path) is None and (
+            os.path.islink(path) or set(os.listdir(path)) - {LOCK, pending}
+        ):
+            sys.exit(f"{path} was not made by this script; move it away or pass --work-dir")
+        Path(path, pending).write_text(
+            json.dumps({"sha": sha, "repo": repo, "keep": keep == "true"}) + "\n", encoding="utf-8"
+        )
+        os.replace(Path(path, pending), Path(path, MARKER))
+elif mode == "finish":
+    marker = read_marker(args[0])
+    if marker is None:
+        sys.exit(f"{args[0]} is not a work directory this script made")
+    remove(args[0], marker)
+elif mode == "discard":
+    path = args[0]
+    if not os.path.lexists(path):
+        say(f"nothing to remove at {path}")
+    elif read_marker(path) is None:
+        sys.exit(f"{path} is not a work directory this script made in {base}; not removing it")
+    elif remove_unused(path):
+        say(f"removed {path}")
+    else:
+        sys.exit(f"another build is using {path}; not removing it")
+elif mode == "sweep":
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        path = os.path.join(base, name)
+        marker = read_marker(path)
+        if marker is None or marker["sha"] == args[0] or marker["keep"]:
+            continue
+        try:
+            if being_collected(path):
+                say(f"leaving {path}: its release outputs are less than an hour old")
+            elif remove_unused(path):
+                say(f"removed leftover {path}")
+            else:
+                say(f"leaving {path}: another build is using it")
+        except OSError as error:
+            say(f"warning: could not remove leftover {path}: {error}")
+PY
+}
+
 # ---- resolve commit, version, and tag ----------------------------------------
 if ! sha=$(git -C "$repo" rev-parse --verify --quiet "$commitish^{commit}"); then
   say "$commitish is not in $repo; fetching all remotes"
@@ -213,6 +384,18 @@ if ! sha=$(git -C "$repo" rev-parse --verify --quiet "$commitish^{commit}"); the
     die "$commitish is not a commit in $repo"
 fi
 sha12=${sha:0:12}
+work_dir=${work_dir:-$work_base/$sha12}
+if $discard; then
+  work_dirs discard "$work_dir"
+  exit 0
+fi
+# Whether the work directory is in the standard folder, so this script may
+# remove all of it.
+managed=false
+work_parent=$(dirname "$work_dir")
+if [[ "$work_parent" == "$work_base" || "$work_parent" -ef "$work_base" ]]; then
+  managed=true
+fi
 
 if [[ -n "$version" ]]; then
   version_source="--version"
@@ -252,20 +435,6 @@ esac
 if [[ -n "$ci_identity" && "$target" != *-apple-darwin ]]; then
   die "--ci-identity builds the macOS release fallback; $target is published by the hosted runners"
 fi
-
-# ---- Python (the rusty_v8 resolver needs tomllib, so 3.11+) ------------------
-python=""
-for candidate in python3 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3.*; do
-  candidate_path=$(command -v "$candidate" 2>/dev/null) || continue
-  # sys.executable sees through version-manager shims, which the python3
-  # symlink made for the build steps could not.
-  if python=$("$candidate_path" -c 'import sys; assert sys.version_info >= (3, 11); print(sys.executable)' 2>/dev/null) &&
-    [[ -n "$python" ]]; then
-    break
-  fi
-  python=""
-done
-[[ -n "$python" ]] || die "need Python 3.11 or newer (python3, python3.1x, or /opt/homebrew/bin/python3.1x)"
 
 # Allocate once per invocation, under a process lock. A dry run only previews
 # the next counter; it never reserves an identity or touches the install root.
@@ -315,7 +484,6 @@ if [[ "$target" == *linux* ]]; then
   fi
 fi
 
-work_dir=${work_dir:-${XDG_CACHE_HOME:-$HOME/.cache}/codex-shake-local/$sha12}
 wt="$work_dir/src"
 out="$work_dir/out"
 install_dir="$home_dir/$tag"
@@ -328,6 +496,11 @@ elif [[ -x "$install_dir/codex" && -x "$install_dir/codex-code-mode-host" ]]; th
   install_note=" (already present; reused)"
 elif [[ -e "$install_dir" ]]; then
   install_note=" (incomplete; replaced)"
+fi
+
+out_note=""
+if $managed && ! $keep_worktree && [[ -z "$ci_identity" ]]; then
+  out_note=" (removed on success)"
 fi
 
 current_display="${current_tag:-<none>}"
@@ -344,7 +517,7 @@ target        $target (split-debuginfo=$split_debuginfo)
 python        $python
 repository    $repo
 worktree      $wt$($keep_worktree && printf ' (kept)' || printf ' (removed on success)')
-outputs       $out
+outputs       $out$out_note
 cargo         CODEX_FORK_RELEASE_TAG=$tag CODEX_FORK_SOURCE_SHA=$sha cargo build --release ${bins[*]}
 bwrap         ${bwrap_note:-not packaged on $target}
 install       $install_dir$install_note
@@ -361,15 +534,25 @@ mkdir -p "$work_dir"
 # Keep the lock on the shell's open file description through packaging and
 # cleanup. fcntl is available on both Linux and macOS; flock(1) is not.
 exec 9>"$work_dir/.lock"
-"$python" - "$work_dir" <<'PY' || exit 1
-import fcntl
-import sys
-
-try:
-    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(f"another build owns {sys.argv[1]}; wait for it or pass --work-dir")
-PY
+work_dirs claim "$work_dir" "$sha" "$repo" "$keep_worktree" "$managed" || exit 1
+on_exit() {
+  local status=$?
+  if [[ $status -ne 0 ]]; then
+    say "failed (exit $status); work directory kept at $work_dir, rerun the same command to resume"
+    if $managed; then
+      $keep_worktree || say "the next build of another commit removes it"
+      say "to remove it now: scripts/shake-local-install.sh${SHAKE_LOCAL_INSTALL_VIA:-} --discard $sha12"
+    else
+      say "to remove it, run: git -C $(quote "$repo") worktree remove --force $(quote "$wt"), then delete $out"
+    fi
+  fi
+}
+trap on_exit EXIT
+if [[ "$target" == *-apple-darwin ]] && command -v caffeinate >/dev/null 2>&1; then
+  # Keep the Mac from idle-sleeping; caffeinate exits when this process does.
+  caffeinate -i -w $$ </dev/null >/dev/null 2>&1 9>&- &
+fi
+work_dirs sweep "$sha" || say "warning: could not check $work_base for leftovers"
 mkdir -p "$out"
 if [[ -e "$wt" ]]; then
   [[ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" == "$sha" ]] ||
@@ -423,13 +606,6 @@ else
   rm -rf "$out/codex-symbols-$target.tar.gz" "$out/codex-$target.tar.gz" \
     "$out/codex-package-$target" "$out/runner-tmp"
 fi
-on_exit() {
-  local status=$?
-  if [[ $status -ne 0 ]]; then
-    say "failed (exit $status); worktree kept at $wt, rerun the same command to resume"
-  fi
-}
-trap on_exit EXIT
 log="$out/build.log"
 say "logging to $log"
 exec > >(tee -a "$log" 9>&-) 2>&1
@@ -486,6 +662,9 @@ fi
 bash "$helper" stamp-version "$version"
 
 export CARGO_TARGET_DIR="$wt/codex-rs/target"
+# Intermediate files follow target-dir only when build.build-dir is not set in
+# the user's Cargo configuration; the environment overrides that setting.
+export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="$split_debuginfo"
 [[ "$bwrap_mode" == copy ]] && export CODEX_SKIP_BWRAP_BUILD=1
 say "cargo build --release ${bins[*]}"
@@ -596,7 +775,7 @@ PY
   cd "$repo"
   rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim" "$out/tar-shim"
   if $keep_worktree; then
-    say "kept worktree $wt"
+    say "kept $work_dir"
   else
     git -C "$repo" worktree remove --force "$wt"
   fi
@@ -635,9 +814,14 @@ fi
 
 # ---- clean up ----------------------------------------------------------------
 cd "$repo"
+if $managed && ! $keep_worktree; then
+  work_dirs finish "$work_dir" || say "warning: could not remove $work_dir"
+  say "done: $tag"
+  exit 0
+fi
 rm -rf "$out/codex-package-$target" "$out/runner-tmp" "$out/rusty_v8" "$out/python-shim" "$out/tar-shim" "$out/bwrap"
 if $keep_worktree; then
-  say "kept worktree $wt"
+  say "kept $work_dir"
 else
   git -C "$repo" worktree remove --force "$wt"
 fi

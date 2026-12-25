@@ -245,7 +245,7 @@ class BuildIdentityTest(unittest.TestCase):
             "0.163.0",
             "HEAD",
         ]
-        worktree = self.root / "cache/codex-shake-local" / sha[:12] / "src"
+        worktree = self.root / "cache/rust-builds/codex" / sha[:12] / "src"
         for attempt in (1, 2):
             result = subprocess.run(args, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 42, result.stderr)

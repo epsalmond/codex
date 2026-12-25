@@ -101,15 +101,28 @@ with CI run numbers. Rebuilding the same source locally produces a new tag,
 package directory, and installation path. `--dry-run` previews the next counter
 without reserving it, so simultaneous dry runs may print the same preview.
 
-The default source/build cache remains
-`$XDG_CACHE_HOME/codex-shake-local/<source-sha12>` (default
-`~/.cache/codex-shake-local/<source-sha12>`), independent of the fresh tag.
-A failed build retains its worktree and Cargo cache; rerunning the command
-resumes them with a new build identity. `--work-dir` overrides this location.
+The build runs in `$XDG_CACHE_HOME/rust-builds/codex/<source-sha12>` (default
+`~/.cache/rust-builds/codex/<source-sha12>`), independent of the fresh tag.
+All of Cargo's output stays there, even when the user's Cargo configuration
+sets `build.target-dir` or `build.build-dir`. `--work-dir` overrides this
+location.
+
+- After success the directory is removed. With `--ci-identity` its `out/`
+  stays until the caller has copied it and runs `--discard`.
+- After a failure it is kept, and rerunning the command resumes it with a new
+  build identity. The next build of another commit removes it.
+- `--keep-worktree` keeps it until `--discard <commit>`. Use it before editing
+  files in the worktree.
+
+Only directories that the script made directly in `rust-builds/codex` (they
+hold a `.shake-local-install` marker) and that no build has locked are removed.
+`--ci-identity` outputs less than an hour old also stay, because a caller may
+still be copying them. With a `--work-dir` elsewhere, only the source worktree
+is removed.
+
 Cached worktrees must still match the source SHA apart from generated workspace
 and lockfile version stamps; unexpected edits are preserved and stop the build.
-Each invocation repackages the newly verified binary under its new tag. Successful
-builds remove the source worktree unless `--keep-worktree` is set.
+Each invocation repackages the newly verified binary under its new tag.
 
 Build from source that includes this identity support: the shared verifier
 rejects binaries whose reported identity does not match the prepared tag and

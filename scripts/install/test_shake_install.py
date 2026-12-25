@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import fcntl
 import hashlib
 import json
 import os
@@ -8,11 +9,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 
 
 INSTALL_SCRIPT = Path(__file__).parents[2] / "install.sh"
 LOCAL_INSTALL_SCRIPT = Path(__file__).parents[2] / "scripts" / "shake-local-install.sh"
+MAC_FALLBACK_SCRIPT = LOCAL_INSTALL_SCRIPT.with_name("fork-release-mac-fallback.sh")
 IDENTITY_HELPER = (
     Path(__file__).parents[2] / ".github" / "scripts" / "fork-build-identity.py"
 )
@@ -669,7 +672,8 @@ class ShakeLocalInstallTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # macOS temporary directories are behind a symlink.
+        self.root = Path(self.temp.name).resolve()
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.sha = self._create_fixture_repo(self.repo)
@@ -786,13 +790,17 @@ class ShakeLocalInstallTest(unittest.TestCase):
         *extra_args: str,
         cargo_hook: str = "",
         wrong_activated_version: bool = False,
+        host_target: str = "aarch64-apple-darwin",
+        commitish: str = "HEAD",
+        command: list[str] | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         tools = self.root / "tools"
         tools.mkdir(exist_ok=True)
         cargo_log = self.root / "cargo.log"
         write_executable(
             tools / "rustc",
-            "#!/bin/sh\nprintf 'host: aarch64-apple-darwin\\n'\n",
+            f"#!/bin/sh\nprintf 'host: {host_target}\\n'\n",
         )
         wrong_clause = (
             textwrap.dedent(
@@ -844,9 +852,11 @@ class ShakeLocalInstallTest(unittest.TestCase):
             "RUSTY_V8_SRC_BINDING_PATH": str(self.artifact),
             "LOCAL_TEST_CARGO_LOG": str(cargo_log),
             "LOCAL_TEST_IDENTITY_HELPER": str(IDENTITY_HELPER),
+            **(extra_env or {}),
         }
         result = subprocess.run(
-            [
+            command
+            or [
                 "bash",
                 str(LOCAL_INSTALL_SCRIPT),
                 "--repo",
@@ -854,7 +864,7 @@ class ShakeLocalInstallTest(unittest.TestCase):
                 "--version",
                 "0.163.0",
                 *extra_args,
-                "HEAD",
+                commitish,
             ],
             capture_output=True,
             check=False,
@@ -862,6 +872,392 @@ class ShakeLocalInstallTest(unittest.TestCase):
             text=True,
         )
         return result, cargo_log
+
+    def work_dir(self, sha: str = "") -> Path:
+        return self.root / "cache" / "rust-builds" / "codex" / (sha or self.sha)[:12]
+
+    def commit_again(self) -> str:
+        """Move the fixture repository to another commit and return the earlier one."""
+        previous = self.sha
+        (self.repo / "next.txt").write_text(previous, encoding="utf-8")
+        git = ["git", "-C", str(self.repo)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "next"], check=True)
+        self.sha = subprocess.check_output(
+            [*git, "rev-parse", "HEAD"], text=True
+        ).strip()
+        return previous
+
+    def registered_worktrees(self) -> list[str]:
+        listing = subprocess.check_output(
+            ["git", "-C", str(self.repo), "worktree", "list", "--porcelain"], text=True
+        )
+        return [
+            Path(line.removeprefix("worktree ")).parent.name
+            for line in listing.splitlines()
+            if line.startswith("worktree ")
+        ][1:]
+
+    def fail_build(self, *args: str) -> str:
+        result, _ = self._run_local_install(*args, cargo_hook="exit 42\n")
+        self.assertEqual(result.returncode, 42, result.stderr + result.stdout)
+        return result.stdout + result.stderr
+
+    def build(self, *args: str) -> str:
+        result, _ = self._run_local_install(*args)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return result.stdout + result.stderr
+
+    def test_successful_install_leaves_nothing_behind(self) -> None:
+        self.build()
+
+        self.assertTrue((self.install_root / "current" / "codex").exists())
+        self.assertEqual(list(self.work_dir().parent.iterdir()), [])
+        self.assertEqual(self.registered_worktrees(), [])
+
+    def test_failed_build_is_kept_until_another_commit_builds(self) -> None:
+        output = self.fail_build()
+        failed = self.work_dir()
+        self.assertTrue((failed / "src" / "codex-rs" / "target").is_dir())
+        self.assertIn(f"kept at {failed}", output)
+        self.assertIn(
+            f"scripts/shake-local-install.sh --discard {self.sha[:12]}", output
+        )
+
+        # The same commit resumes in it.
+        self.assertIn("resuming in existing worktree", self.fail_build())
+
+        self.commit_again()
+        self._run_local_install("--dry-run")
+        self.assertTrue(failed.is_dir())
+        # Even an interrupted `git worktree add`, which leaves a lock, goes.
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "lock", str(failed / "src")],
+            check=True,
+        )
+        self.assertIn(f"removed leftover {failed}", self.fail_build())
+        self.assertFalse(failed.exists())
+        self.assertEqual(self.registered_worktrees(), [self.sha[:12]])
+
+    def test_sweep_removes_only_unused_directories_this_script_made(self) -> None:
+        self.fail_build()
+        busy = self.work_dir()
+        base = busy.parent
+        marker = (busy / ".shake-local-install").read_text(encoding="utf-8")
+
+        def populate(path: Path, contents: str | None) -> Path:
+            path.mkdir(parents=True)
+            (path / "keep-me").write_text("data\n", encoding="utf-8")
+            if contents is not None:
+                (path / ".shake-local-install").write_text(contents, encoding="utf-8")
+            return path
+
+        kept = [
+            populate(base / "0123456789ab", None),
+            populate(base / "broken-marker", "not json"),
+            populate(base / "list-marker", "[]"),
+            # Marked, but not directly under the standard folder.
+            populate(base / "group" / "nested", marker),
+            populate(self.root / "cache" / "codex-shake-local" / "old", marker),
+            populate(self.root / "elsewhere", marker),
+        ]
+        (base / "link").symlink_to(self.root / "elsewhere")
+        (base / "file").write_text("file\n", encoding="utf-8")
+        # A leftover's own symlinks are removed without following them.
+        leftover = populate(base / "leftover", marker)
+        (leftover / "link").symlink_to(self.root / "elsewhere")
+        mine = self.root / "mine" / "src"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-q", "--detach", mine],
+            check=True,
+        )
+        (leftover / "src").symlink_to(mine)
+        self.commit_again()
+
+        with (busy / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            output = self.build()
+            self.assertIn(f"leaving {busy}: another build is using it", output)
+            self.assertTrue((busy / "src" / "codex-rs" / "target").is_dir())
+            self.assertCountEqual(self.registered_worktrees(), [busy.name, "mine"])
+
+        self.assertFalse(leftover.exists())
+        self.assertTrue((mine / "codex-rs").is_dir())
+        for path in kept:
+            self.assertTrue((path / "keep-me").is_file(), path)
+        self.assertTrue((base / "link").is_symlink())
+        self.assertTrue((base / "file").is_file())
+
+        # Once the other build has ended, its directory is a leftover too.
+        self.build()
+        self.assertFalse(busy.exists())
+        self.assertEqual(self.registered_worktrees(), ["mine"])
+
+    def test_keep_worktree_survives_other_builds_until_discarded(self) -> None:
+        self.build("--keep-worktree")
+        kept = self.work_dir()
+        self.assertTrue((kept / "src" / "codex-rs" / "target").is_dir())
+        self.assertTrue((kept / "out" / "codex-aarch64-apple-darwin.tar.gz").is_file())
+        previous = self.commit_again()
+        self.build()
+        self.assertTrue((kept / "src").is_dir())
+
+        with (kept / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result, _ = self._run_local_install("--discard", commitish=previous)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("another build is using", result.stderr)
+            self.assertTrue((kept / "src").is_dir())
+        self._run_local_install("--dry-run", "--discard", commitish=previous)
+        self.assertTrue((kept / "src").is_dir())
+
+        for expected in (f"removed {kept}", f"nothing to remove at {kept}"):
+            result, _ = self._run_local_install("--discard", commitish=previous)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(expected, result.stderr)
+        self.assertEqual(self.registered_worktrees(), [])
+
+    def test_unmarked_directory_in_the_standard_folder_is_not_used(self) -> None:
+        self.work_dir().mkdir(parents=True)
+        (self.work_dir() / "keep-me").write_text("data\n", encoding="utf-8")
+
+        for args in ((), ("--discard",)):
+            result, cargo_log = self._run_local_install(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertRegex(
+                result.stderr, "not (made by|a work directory) this script"
+            )
+            self.assertTrue((self.work_dir() / "keep-me").is_file())
+            self.assertFalse(cargo_log.exists())
+
+    def test_custom_work_dir_keeps_outputs_and_is_never_removed(self) -> None:
+        custom = self.root / "custom"
+        self.build("--work-dir", str(custom))
+
+        self.assertFalse((custom / "src").exists())
+        self.assertTrue(
+            (custom / "out" / "codex-aarch64-apple-darwin.tar.gz").is_file()
+        )
+        result, _ = self._run_local_install("--work-dir", str(custom), "--discard")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not removing it", result.stderr)
+        self.assertTrue((custom / "out").is_dir())
+
+    def test_ci_outputs_wait_for_the_caller(self) -> None:
+        self.build("--ci-identity", "287.2")
+        waiting = self.work_dir()
+        self.assertFalse((waiting / "src").exists())
+        self.assertEqual(self.registered_worktrees(), [])
+
+        self.commit_again()
+        self.assertIn("less than an hour old", self.build())
+        self.assertTrue((waiting / "out").is_dir())
+
+        receipt = waiting / "out" / "fork-release-receipt-aarch64-apple-darwin.json"
+        abandoned = time.time() - 7200
+        os.utime(receipt, (abandoned, abandoned))
+        self.build()
+        self.assertFalse(waiting.exists())
+
+    def run_mac_fallback(
+        self, *args: str, fail: str = "", cargo_hook: str = ""
+    ) -> tuple[int, str]:
+        """Run the release fallback with this machine standing in for the Mac.
+
+        The build driver and build helpers are the real ones; GitHub, ssh and
+        the recovery checks are stand-ins. `fail` names the step that fails.
+        """
+        scripts = self.repo / ".github" / "scripts"
+        for source in (
+            LOCAL_INSTALL_SCRIPT,
+            MAC_FALLBACK_SCRIPT,
+            IDENTITY_HELPER,
+            IDENTITY_HELPER.with_name("fork-release-build.sh"),
+        ):
+            directory = scripts if ".github" in source.parts else self.repo / "scripts"
+            shutil.copy2(source, directory)
+        (self.repo / "codex-rs" / "rust-toolchain.toml").write_text(
+            '[toolchain]\nchannel = "1.99.1"\n', encoding="utf-8"
+        )
+        write_executable(
+            scripts / "fork-release-mac-recovery.sh",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                here=$(cd "$(dirname "$0")" && pwd)
+                echo "$1" >> "$STANDIN/log"
+                case "$1" in
+                  identity)
+                    python3 "$here/fork-build-identity.py" allocate --repo-root "$REPO_ROOT" \\
+                      --sha "$RELEASE_SHA" --version 0.163.0 --kind ci --run-number 287 --run-attempt 2 > "$OUTPUT"
+                    printf 'source_version=0.163.0\\nstable_lineage=rust-v0.163.0\\n' >> "$OUTPUT" ;;
+                  staging-tag) echo staging-mac-test ;;
+                  verify-mac)
+                    test -s "$MAC_OUT/codex-aarch64-apple-darwin.tar.gz"
+                    cmp dist/codex-aarch64-apple-darwin.tar.gz "$MAC_OUT/codex-aarch64-apple-darwin.tar.gz" ;;
+                  download-mac) cp -R "$STANDIN/draft" dist ;;
+                esac
+                [[ "$STANDIN_FAIL" != "$1" ]] || exit 1
+                """
+            ),
+        )
+        git = ["git", "-C", str(self.repo)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "tools", "--allow-empty"], check=True)
+        self.sha = subprocess.check_output(
+            [*git, "rev-parse", "HEAD"], text=True
+        ).strip()
+
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        standin = self.root / "standin"
+        shutil.rmtree(standin, ignore_errors=True)
+        standin.mkdir()
+        (self.root / "tmp").mkdir(exist_ok=True)
+        write_executable(
+            tools / "ssh",
+            '#!/usr/bin/env bash\nshift\ncd "$HOME"\nexec bash -c "$*"\n',
+        )
+        write_executable(
+            tools / "gh",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                case "$1 $2" in
+                  "api --paginate") echo '[[]]' ;;
+                  "api "*) printf '{"run_attempt": 2, "run_number": 287, "event": "push", "head_sha": "%s"}' "$RELEASE" ;;
+                  "release create")
+                    [[ "$STANDIN_FAIL" != upload ]] || exit 1
+                    mkdir "$STANDIN/draft"
+                    cp ./*.tar.gz ./*.json "$STANDIN/draft/" ;;
+                  "workflow run") [[ "$STANDIN_FAIL" != dispatch ]] || exit 1 ;;
+                  *) exit 1 ;;
+                esac
+                """
+            ),
+        )
+        result, _ = self._run_local_install(
+            cargo_hook=cargo_hook,
+            command=[
+                "bash",
+                str(self.repo / "scripts" / MAC_FALLBACK_SCRIPT.name),
+                "--run-id",
+                "5",
+                "--host",
+                "mac",
+                *args,
+            ],
+            extra_env={
+                "HOME": str(self.root),
+                "TMPDIR": str(self.root / "tmp"),
+                "FORK_RELEASE_MAC_FALLBACK_DIR": str(
+                    self.root / "tmp" / "fork-release-mac-fallback"
+                ),
+                "RELEASE": self.sha,
+                "STANDIN": str(standin),
+                "STANDIN_FAIL": fail,
+                "MAC_OUT": str(self.work_dir() / "out"),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.file://{self.repo}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/epsalmond/codex.git",
+            },
+        )
+        return result.returncode, result.stdout + result.stderr
+
+    @unittest.skipUnless(
+        shutil.which("jq") and shutil.which("sha256sum"), "the fallback needs both"
+    )
+    def test_mac_fallback_removes_both_copies_when_done(self) -> None:
+        temp = self.root / "tmp"
+
+        status, output = self.run_mac_fallback()
+        self.assertEqual(status, 0, output)
+        self.assertIn("staged; publish with:", output)
+        self.assertEqual(len(list((self.root / "standin" / "draft").iterdir())), 3)
+        self.assertEqual(list(self.work_dir().parent.iterdir()), [])
+        self.assertEqual(self.registered_worktrees(), [])
+        self.assertEqual(list(temp.iterdir()), [])
+
+        # The local copy is gone by then, so the command must be printed.
+        status, output = self.run_mac_fallback("--dispatch", fail="dispatch")
+        self.assertNotEqual(status, 0, output)
+        self.assertRegex(output, "gh workflow run .*mac_receipt_sha256=[0-9a-f]{64}")
+
+        status, output = self.run_mac_fallback("--keep")
+        self.assertEqual(status, 0, output)
+        self.assertTrue((self.work_dir() / "src").is_dir())
+        self.assertTrue((temp / "fork-release-mac-fallback" / "287.2").is_dir())
+
+    @unittest.skipUnless(
+        shutil.which("jq") and shutil.which("sha256sum"), "the fallback needs both"
+    )
+    def test_mac_fallback_failure_keeps_the_last_good_copy(self) -> None:
+        temp = self.root / "tmp"
+        local = temp / "fork-release-mac-fallback" / "287.2"
+
+        # Build failure: resumable on the Mac, with a command that works here.
+        status, output = self.run_mac_fallback(cargo_hook="exit 42\n")
+        self.assertEqual(status, 42, output)
+        self.assertTrue((self.work_dir() / "src").is_dir())
+        discard = f"--host mac --remote-repo repo --discard {self.sha[:12]}"
+        self.assertIn(discard, output)
+        self.assertEqual(list(temp.iterdir()), [])
+
+        # Verification failure: the Mac still has the outputs.
+        status, output = self.run_mac_fallback(fail="verify-mac")
+        self.assertNotEqual(status, 0, output)
+        self.assertTrue((self.work_dir() / "out").is_dir())
+        self.assertIn(f"--host mac --discard {self.sha}", output)
+        self.assertEqual(list(temp.iterdir()), [])
+
+        # Upload failure: the verified copy here is the one that is kept.
+        status, output = self.run_mac_fallback(fail="upload")
+        self.assertNotEqual(status, 0, output)
+        self.assertFalse(self.work_dir().exists())
+        self.assertTrue((local / "dist").is_dir())
+        self.assertIn(f"rm -r {local}", output)
+
+        # A directory without the marker is not replaced.
+        (local / ".fork-release-mac-fallback").unlink()
+        status, output = self.run_mac_fallback()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("was not made by this script", output)
+        self.assertTrue((local / "dist").is_dir())
+
+    def test_cargo_output_stays_in_the_work_directory(self) -> None:
+        log = self.root / "cargo-env"
+        self._run_local_install(
+            cargo_hook=f'printf "%s\\n" "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR" > "{log}"\n'
+        )
+
+        target = str(self.work_dir() / "src" / "codex-rs" / "target")
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [target, target])
+
+    def test_mac_stays_awake_only_while_the_script_runs(self) -> None:
+        tools = self.root / "tools"
+        tools.mkdir()
+        log = self.root / "caffeinate.log"
+        # Like caffeinate -w, but reports the process it was tied to.
+        write_executable(
+            tools / "caffeinate",
+            "#!/bin/sh\n"
+            f'printf \'%s %s %s\\n\' "$1" "$2" "$(ps -o command= -p "$3")" >> "{log}"\n',
+        )
+        # Cargo starts later and waits for the stand-in to have reported.
+        hook = f'for _ in $(seq 100); do [[ -s "{log}" ]] && break; sleep 0.1; done\n'
+        self._run_local_install("--dry-run")
+        self.assertFalse(log.exists())
+        self._run_local_install(cargo_hook=hook)
+        self.assertRegex(
+            log.read_text(encoding="utf-8"),
+            r"^-i -w bash .*shake-local-install\.sh .*\n$",
+        )
+
+        log.unlink()
+        self._run_local_install("--no-activate", host_target="x86_64-unknown-linux-gnu")
+        self.assertFalse(log.exists())
 
     def test_refuses_real_directory_current_before_build_and_dry_run(self) -> None:
         current = self.install_root / "current"
@@ -978,7 +1374,7 @@ class ShakeLocalInstallTest(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in self.install_root.iterdir()), ["current"]
         )
-        out = self.root / "cache" / "codex-shake-local" / self.sha[:12] / "out"
+        out = self.work_dir() / "out"
         receipt = json.loads(
             (out / "fork-release-receipt-aarch64-apple-darwin.json").read_text(
                 encoding="utf-8"
