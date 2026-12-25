@@ -82,7 +82,7 @@ class Identity:
             if not SHA.fullmatch(value):
                 raise HandoffError("invalid full SHA")
         root = f"{self.upstream_tag}/{self.fork_sha[:12]}"
-        allowed = {f"fork-upstream-candidate/{root}", f"fork-recovery/{root}"}
+        allowed = {f"fork-recovery/{root}"}
         allowed.update(f"fork-recovery/{root}-attempt-{n}" for n in (1, 2))
         if self.candidate_branch not in allowed:
             raise HandoffError("invalid candidate branch")

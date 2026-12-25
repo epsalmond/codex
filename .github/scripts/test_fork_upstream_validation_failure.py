@@ -179,7 +179,6 @@ class FeedbackTests(unittest.TestCase):
     def test_clean_root_and_bounded_recovery_branches(self):
         root = f"rust-v0.164.0/{FORK[:12]}"
         for branch in [
-            f"fork-upstream-candidate/{root}",
             f"fork-recovery/{root}",
             f"fork-recovery/{root}-attempt-1",
             f"fork-recovery/{root}-attempt-2",

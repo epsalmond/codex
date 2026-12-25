@@ -1,8 +1,7 @@
 name: fork-upstream-poll
 # Detects a new stable upstream openai/codex rust-v* tag and creates a
-# workflow_dispatch on main so a GitHub-hosted runner can
-# merge and validate it. Only actual merge conflicts create the deployment
-# signal consumed by the management-plane webhook forwarder. See
+# workflow_dispatch on main. That run creates the deployment signal consumed
+# by the management-plane webhook forwarder, for every upstream merge. See
 # epsalmond/management-plane#999.
 #
 # After any dispatch, this workflow also inspects upstream-release deployments
@@ -12,7 +11,7 @@ name: fork-upstream-poll
 #
 # IMPORTANT (delivery path): routine updates use `workflow_dispatch` because
 # pushes and deployments made with GITHUB_TOKEN do not start Actions runs.
-# On an actual merge conflict, the updater creates a `deployment` event with
+# The updater creates a `deployment` event with
 # a free-form payload for the existing management-plane webhook.
 #
 # IMPORTANT (GitHub default-branch constraint): `schedule` only runs from
@@ -147,7 +146,7 @@ jobs:
           fi
           echo "dispatch=$dispatch" >> "$GITHUB_OUTPUT"
 
-      - name: Dispatch GitHub-hosted upstream merge
+      - name: Dispatch upstream merge handoff
         if: steps.decide.outputs.dispatch == 'true'
         shell: bash
         env:

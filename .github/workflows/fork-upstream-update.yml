@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Merge a stable upstream release or validate an automatic recovery.
+        description: Hand a stable upstream release to local recovery or validate its merge candidate.
         required: true
         type: choice
         options:
@@ -48,7 +48,7 @@ jobs:
     name: Prepare exact upstream merge
     runs-on: ubuntu-22.04
     permissions:
-      contents: write
+      contents: read
       deployments: write
     outputs:
       result: ${{ steps.prepare.outputs.result }}
@@ -89,8 +89,11 @@ jobs:
           fi
           bash .github/scripts/fork-upstream-merge.sh "${args[@]}"
 
-      - name: Send conflict to local Sol recovery
-        if: steps.prepare.outputs.result == 'conflict'
+      # Local recovery makes every merge, with or without conflicts, and checks
+      # it before it comes back here with mode=recovery. The payload keeps the
+      # recovery_kind that its consumers know.
+      - name: Send upstream merge to local recovery
+        if: steps.prepare.outputs.result == 'handoff'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,7 +142,7 @@ jobs:
             '{schema_version: 2, recovery_kind: "merge_conflict", upstream_tag: $upstream_tag, upstream_sha: $upstream_sha, fork_sha: $fork_sha, run_url: $run_url}')
           body=$(jq -n \
             --arg ref "$FORK_SHA" \
-            --arg desc "upstream merge conflict for $UPSTREAM_TAG" \
+            --arg desc "upstream merge of $UPSTREAM_TAG" \
             --argjson payload "$payload" \
             '{ref: $ref, environment: "upstream-release", task: "upstream-release", auto_merge: false, required_contexts: [], transient_environment: true, description: $desc, payload: $payload}')
           response=$(mktemp)
@@ -148,7 +151,7 @@ jobs:
             --input - > "$response"
           deployment_id=$(jq -r '.id // empty' "$response")
           [[ -n "$deployment_id" ]] || { cat "$response" >&2; exit 1; }
-          echo "created conflict deployment $deployment_id for $UPSTREAM_TAG at $FORK_SHA"
+          echo "created deployment $deployment_id for $UPSTREAM_TAG at $FORK_SHA"
 
   validate:
     name: Validate exact candidate before landing
@@ -249,18 +252,6 @@ jobs:
             --field "fork_sha=$FORK_SHA"
           echo "dispatched release for exact merged commit $RELEASE_SHA"
 
-      - name: Remove successful upstream candidate branch
-        if: inputs.mode == 'upstream'
-        shell: bash
-        env:
-          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate_sha }}
-          CANDIDATE_BRANCH: ${{ needs.prepare.outputs.candidate_branch }}
-        run: |
-          set -euo pipefail
-          git push \
-            "--force-with-lease=refs/heads/$CANDIDATE_BRANCH:$CANDIDATE_SHA" \
-            origin ":refs/heads/$CANDIDATE_BRANCH"
-
   candidate-review:
     name: Open review for failed candidate validation
     needs: [prepare, validate, validation-feedback]
@@ -274,9 +265,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ inputs.mode }}
           RECOVERY_BRANCH: ${{ inputs.recovery_branch }}
-          CANDIDATE_BRANCH: ${{ needs.prepare.outputs.candidate_branch }}
           CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate_sha || inputs.candidate_sha }}
           DEPLOYMENT_URL: ${{ needs.validation-feedback.outputs.deployment_url }}
           VALIDATION_RESULT: ${{ needs.validation-feedback.outputs.validation_result }}
@@ -287,17 +276,8 @@ jobs:
           FORK_SHA: ${{ inputs.fork_sha }}
         run: |
           set -euo pipefail
-          if [[ "$MODE" == recovery ]]; then
-            review_branch="$RECOVERY_BRANCH"
-            title="Resolve upstream conflict for $UPSTREAM_TAG"
-          else
-            review_branch="$CANDIDATE_BRANCH"
-            title="Review upstream merge candidate for $UPSTREAM_TAG"
-          fi
-          if [[ -z "$review_branch" ]]; then
-            echo "candidate branch was not created; see the failed workflow run"
-            exit 0
-          fi
+          review_branch="$RECOVERY_BRANCH"
+          title="Review upstream merge candidate for $UPSTREAM_TAG"
           branch_tip=$(gh api \
             "repos/${GITHUB_REPOSITORY}/git/ref/heads/${review_branch}" \
             --jq '.object.sha' 2>/dev/null || true)
