@@ -339,6 +339,7 @@ fn root_turn_completed(
                             memory_citation: None,
                             delivery: None,
                             questions: None,
+                            file_environment: None,
                         },
                     )
                 })

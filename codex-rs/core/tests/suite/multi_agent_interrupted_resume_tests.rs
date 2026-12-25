@@ -194,6 +194,7 @@ async fn cold_resume_reports_interrupted_without_starting_queued_child(
                     cwd: Some(initial.config.cwd.to_path_buf()),
                     model_provider: initial.config.model_provider_id.clone(),
                     memory_mode: codex_protocol::protocol::ThreadMemoryMode::Enabled,
+                    rollout_image_mode: codex_rollout::RolloutImageMode::Inline,
                 },
                 history_revision: None,
             })
@@ -526,6 +527,7 @@ async fn cold_resume_restores_terminal_child_without_starting_queued_mail(
                     cwd: Some(initial.config.cwd.to_path_buf()),
                     model_provider: initial.config.model_provider_id.clone(),
                     memory_mode: codex_protocol::protocol::ThreadMemoryMode::Enabled,
+                    rollout_image_mode: codex_rollout::RolloutImageMode::Inline,
                 },
                 history_revision: None,
             })

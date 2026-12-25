@@ -733,10 +733,6 @@ impl Session {
     /// Orders the shutdown admission boundary independently of task abortion, so tests can
     /// prove that a still-owned reservation cannot install its task after admission closes.
     #[cfg(test)]
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "exercise the production shutdown admission lock order"
-    )]
     pub(crate) async fn close_task_admission_for_test(&self) {
         let _active = self.active_turn.lock().await;
         self.shutting_down.cancel();

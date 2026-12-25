@@ -68,6 +68,7 @@ pub(super) fn subagent_context_limit_message(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn reduce_mid_turn(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
