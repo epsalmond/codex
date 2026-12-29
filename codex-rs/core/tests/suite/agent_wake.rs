@@ -3,8 +3,7 @@
 //! the cost that `wait_agent` polling used to add, and check that each result is consumed once.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -44,14 +43,13 @@ use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::ev_reasoning_item_added;
 use core_test_support::responses::ev_response_created;
-use core_test_support::responses::mount_response_once_match;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::sse;
-use core_test_support::responses::sse_response;
 use core_test_support::responses::start_mock_server;
 use core_test_support::responses::user_message_item;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::StreamingSseServer;
+use core_test_support::streaming_sse::start_routed_streaming_sse_server;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
@@ -63,16 +61,12 @@ use test_case::test_case;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
-use wiremock::Mock;
 use wiremock::MockServer;
-use wiremock::matchers::method;
-use wiremock::matchers::path_regex;
 
 const NAMESPACE: &str = "collaboration";
 const SPAWN_CALL_ID: &str = "spawn-call-1";
 const ROOT_PROMPT: &str = "delegate the worker task";
 const FINAL_ANSWER: &str = "Message Type: FINAL_ANSWER";
-const CHILD_DELAY: Duration = Duration::from_secs(1);
 
 #[path = "agent_wake/cell_completion_tests.rs"]
 mod cell_completion_tests;
@@ -101,11 +95,16 @@ async fn build_multi_agent(
     server: &MockServer,
     agent_polling: Option<AgentPolling>,
 ) -> Result<TestCodex> {
-    build_multi_agent_with_source(server, agent_polling, SessionSource::Cli).await
+    test_codex()
+        .with_model("koffing")
+        .with_session_source(SessionSource::Cli)
+        .with_config(move |config| configure_multi_agent(config, agent_polling))
+        .build(server)
+        .await
 }
 
-async fn build_multi_agent_with_source(
-    server: &MockServer,
+async fn build_streaming_multi_agent(
+    server: &StreamingSseServer,
     agent_polling: Option<AgentPolling>,
     session_source: SessionSource,
 ) -> Result<TestCodex> {
@@ -113,7 +112,7 @@ async fn build_multi_agent_with_source(
         .with_model("koffing")
         .with_session_source(session_source)
         .with_config(move |config| configure_multi_agent(config, agent_polling))
-        .build(server)
+        .build_with_streaming_server(server)
         .await
 }
 
@@ -328,56 +327,109 @@ fn root_before_report(body: &str) -> bool {
     body.contains(SPAWN_CALL_ID) && !body.contains(FINAL_ANSWER)
 }
 
-async fn mount_child_answer(server: &MockServer, root: ThreadId, answer: &str) {
-    mount_response_once_match(
-        server,
-        from_thread(root, /*is_root*/ false, |_| true),
-        sse_response(sse(vec![
-            ev_response_created("child"),
-            ev_assistant_message("child-msg", answer),
-            ev_completed("child"),
-        ]))
-        .set_delay(CHILD_DELAY),
+fn sse_chunks(events: Vec<Value>) -> Vec<StreamingSseChunk> {
+    events.into_iter().map(chunk).collect()
+}
+
+fn spawn_worker_chunks() -> Vec<StreamingSseChunk> {
+    let spawn_args = json!({"message": "do the work", "task_name": "worker"}).to_string();
+    sse_chunks(vec![
+        ev_response_created("root-spawn"),
+        ev_function_call_with_namespace(SPAWN_CALL_ID, NAMESPACE, "spawn_agent", &spawn_args),
+        ev_completed("root-spawn"),
+    ])
+}
+
+fn gated_child_answer_chunks(
+    release: oneshot::Receiver<()>,
+    response_id: &str,
+    message_id: &str,
+    answer: &str,
+) -> Vec<StreamingSseChunk> {
+    vec![gated_chunk(
+        release,
+        vec![
+            ev_response_created(response_id),
+            ev_assistant_message(message_id, answer),
+            ev_completed(response_id),
+        ],
+    )]
+}
+
+async fn start_gated_child_wake_server(
+    answer: &str,
+) -> (
+    StreamingSseServer,
+    Arc<OnceLock<String>>,
+    oneshot::Sender<()>,
+) {
+    let (child_release_tx, child_release_rx) = oneshot::channel();
+    let root_id = Arc::new(OnceLock::<String>::new());
+    let root_id_for_matcher = Arc::clone(&root_id);
+    let (server, _completions) = start_routed_streaming_sse_server(
+        vec![
+            vec![spawn_worker_chunks()],
+            vec![sse_chunks(vec![
+                ev_response_created("root-status"),
+                ev_assistant_message("root-status-msg", "worker is running"),
+                ev_completed("root-status"),
+            ])],
+            vec![sse_chunks(vec![
+                ev_response_created("root-wake"),
+                ev_assistant_message("root-wake-msg", "integrated"),
+                ev_completed("root-wake"),
+            ])],
+            vec![gated_child_answer_chunks(
+                child_release_rx,
+                "child",
+                "child-msg",
+                answer,
+            )],
+        ],
+        move |_, body| {
+            let body: Value = serde_json::from_slice(body).ok()?;
+            let root = root_id_for_matcher.get()?.as_str();
+            let is_root = request_thread_id(&body) == Some(root);
+            if !is_root {
+                return Some(3);
+            }
+            let text = body.to_string();
+            if !text.contains(SPAWN_CALL_ID) {
+                Some(0)
+            } else if root_before_report(&text) {
+                Some(1)
+            } else if text.contains(FINAL_ANSWER) {
+                Some(2)
+            } else {
+                None
+            }
+        },
     )
     .await;
+    (server, root_id, child_release_tx)
+}
+
+async fn streaming_root_request_bodies(server: &StreamingSseServer, root: ThreadId) -> Vec<Value> {
+    let root = root.to_string();
+    streaming_request_bodies(server)
+        .await
+        .into_iter()
+        .filter(|body| request_thread_id(body) == Some(root.as_str()))
+        .collect()
 }
 
 /// The regression harness: in wake mode the root costs one request per child report, however
 /// long the child runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_mode_root_sleeps_until_child_reports() -> Result<()> {
-    let server = start_mock_server().await;
-    let test = build_multi_agent(&server, None).await?;
+    let (server, root_id, child_release_tx) = start_gated_child_wake_server("child done").await;
+    let test = build_streaming_multi_agent(&server, None, SessionSource::Cli).await?;
     let root = test.session_configured.thread_id;
-    mount_spawn_then_status(&server, root).await;
-    mount_sse_once_match(
-        &server,
-        from_thread(root, /*is_root*/ true, root_before_report),
-        sse(vec![
-            ev_response_created("root-status"),
-            ev_assistant_message("root-status-msg", "worker is running"),
-            ev_completed("root-status"),
-        ]),
-    )
-    .await;
-    mount_child_answer(&server, root, "child done").await;
-    mount_sse_once_match(
-        &server,
-        from_thread(
-            root,
-            /*is_root*/ true,
-            |body| body.contains(FINAL_ANSWER),
-        ),
-        sse(vec![
-            ev_response_created("root-wake"),
-            ev_assistant_message("root-wake-msg", "integrated"),
-            ev_completed("root-wake"),
-        ]),
-    )
-    .await;
+    root_id.set(root.to_string()).expect("root id set once");
 
     test.submit_turn(ROOT_PROMPT).await?;
-    let delegating_requests = root_request_bodies(&server, root).await.len();
+    let delegating_requests = streaming_root_request_bodies(&server, root).await.len();
+    let _ = child_release_tx.send(());
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnStarted(_))
     })
@@ -385,7 +437,7 @@ async fn wake_mode_root_sleeps_until_child_reports() -> Result<()> {
     wait_for_turn_complete(&test.codex).await;
     assert_no_turn_starts(&test.codex, SETTLE).await;
 
-    let bodies = root_request_bodies(&server, root).await;
+    let bodies = streaming_root_request_bodies(&server, root).await;
     let wake_requests = &bodies[delegating_requests..];
     assert_eq!(
         (delegating_requests, wake_requests.len()),
@@ -394,6 +446,7 @@ async fn wake_mode_root_sleeps_until_child_reports() -> Result<()> {
     );
     assert!(wake_requests[0].to_string().contains(FINAL_ANSWER));
     assert_eq!(deliveries(&bodies, "child done"), 1);
+    server.shutdown().await;
     Ok(())
 }
 
@@ -413,57 +466,86 @@ async fn assert_wait_agent_polls_while_child_runs(
     session_source: SessionSource,
     agent_polling: Option<AgentPolling>,
 ) -> Result<()> {
-    let server = start_mock_server().await;
-    let test = build_multi_agent_with_source(&server, agent_polling, session_source).await?;
-    let root = test.session_configured.thread_id;
-    mount_spawn_then_status(&server, root).await;
-    let polls = Arc::new(AtomicUsize::new(0));
-    let poll_counter = Arc::clone(&polls);
-    Mock::given(method("POST"))
-        .and(path_regex(".*/responses$"))
-        .and(from_thread(root, /*is_root*/ true, root_before_report))
-        .respond_with(move |_: &wiremock::Request| {
-            let poll = poll_counter.fetch_add(1, Ordering::SeqCst);
-            let response_id = format!("root-poll-{poll}");
-            sse_response(sse(vec![
-                ev_response_created(&response_id),
-                ev_function_call_with_namespace(
-                    &format!("wait-call-{poll}"),
-                    NAMESPACE,
-                    "wait_agent",
-                    &json!({"timeout_ms": 100}).to_string(),
-                ),
-                ev_completed(&response_id),
-            ]))
-        })
-        .mount(&server)
-        .await;
-    mount_child_answer(&server, root, "child done").await;
-    mount_sse_once_match(
-        &server,
-        from_thread(
-            root,
-            /*is_root*/ true,
-            |body| body.contains(FINAL_ANSWER),
-        ),
-        sse(vec![
-            ev_response_created("root-final"),
-            ev_assistant_message("root-final-msg", "integrated"),
-            ev_completed("root-final"),
-        ]),
+    let (child_release_tx, child_release_rx) = oneshot::channel();
+    let root_id = Arc::new(OnceLock::<String>::new());
+    let root_id_for_matcher = Arc::clone(&root_id);
+    let wait_poll = |poll: usize, timeout_ms: i64| {
+        let response_id = format!("root-poll-{poll}");
+        sse_chunks(vec![
+            ev_response_created(&response_id),
+            ev_function_call_with_namespace(
+                &format!("wait-call-{poll}"),
+                NAMESPACE,
+                "wait_agent",
+                &json!({"timeout_ms": timeout_ms}).to_string(),
+            ),
+            ev_completed(&response_id),
+        ])
+    };
+    let (server, _completions) = start_routed_streaming_sse_server(
+        vec![
+            vec![spawn_worker_chunks()],
+            vec![
+                wait_poll(0, /*timeout_ms*/ 100),
+                wait_poll(1, /*timeout_ms*/ 10_000),
+            ],
+            vec![sse_chunks(vec![
+                ev_response_created("root-final"),
+                ev_assistant_message("root-final-msg", "integrated"),
+                ev_completed("root-final"),
+            ])],
+            vec![gated_child_answer_chunks(
+                child_release_rx,
+                "child",
+                "child-msg",
+                "child done",
+            )],
+        ],
+        move |_, body| {
+            let body: Value = serde_json::from_slice(body).ok()?;
+            let root = root_id_for_matcher.get()?.as_str();
+            let is_root = request_thread_id(&body) == Some(root);
+            if !is_root {
+                return Some(3);
+            }
+            let text = body.to_string();
+            if !text.contains(SPAWN_CALL_ID) {
+                Some(0)
+            } else if root_before_report(&text) {
+                Some(1)
+            } else if text.contains(FINAL_ANSWER) {
+                Some(2)
+            } else {
+                None
+            }
+        },
     )
     .await;
+    let test = build_streaming_multi_agent(&server, agent_polling, session_source).await?;
+    let root = test.session_configured.thread_id;
+    root_id.set(root.to_string()).expect("root id set once");
 
-    test.submit_turn(ROOT_PROMPT).await?;
+    submit_user_text(&test.codex, ROOT_PROMPT).await;
+    wait_for_event(&test.codex, |event| {
+        matches!(
+            event,
+            EventMsg::ItemStarted(started)
+                if matches!(&started.item, TurnItem::CollabAgentToolCall(call) if call.id == "wait-call-1")
+        )
+    })
+    .await;
+    let _ = child_release_tx.send(());
+    wait_for_turn_complete(&test.codex).await;
     assert_no_turn_starts(&test.codex, SETTLE).await;
 
-    let bodies = root_request_bodies(&server, root).await;
-    assert!(
-        polls.load(Ordering::SeqCst) > 1,
-        "wait_agent should poll more than once while the child runs"
+    let bodies = streaming_root_request_bodies(&server, root).await;
+    assert_eq!(
+        bodies.len(),
+        4,
+        "wait_agent should poll twice while the child runs: spawn, 2 polls, final"
     );
-    assert_eq!(bodies.len(), 2 + polls.load(Ordering::SeqCst));
     assert_eq!(deliveries(&bodies, "child done"), 1);
+    server.shutdown().await;
     Ok(())
 }
 
@@ -474,7 +556,80 @@ async fn wake_mode_help_round_trip_wakes_root_twice() -> Result<()> {
     const QUESTION: &str = "which color should I use?";
     const FOLLOWUP: &str = "use blue";
     const ANSWER: &str = "painted it blue";
-    let server = start_mock_server().await;
+    let (question_release_tx, question_release_rx) = oneshot::channel();
+    let (answer_release_tx, answer_release_rx) = oneshot::channel();
+    let root_id = Arc::new(OnceLock::<String>::new());
+    let root_id_for_matcher = Arc::clone(&root_id);
+    let followup_args = json!({"target": "worker", "message": FOLLOWUP}).to_string();
+    let (server, _completions) = start_routed_streaming_sse_server(
+        vec![
+            vec![spawn_worker_chunks()],
+            vec![sse_chunks(vec![
+                ev_response_created("root-status"),
+                ev_assistant_message("root-status-msg", "worker is running"),
+                ev_completed("root-status"),
+            ])],
+            vec![sse_chunks(vec![
+                ev_response_created("root-wake-1"),
+                ev_function_call_with_namespace(
+                    "followup-call",
+                    NAMESPACE,
+                    "followup_task",
+                    &followup_args,
+                ),
+                ev_completed("root-wake-1"),
+            ])],
+            vec![sse_chunks(vec![
+                ev_response_created("root-replied"),
+                ev_assistant_message("root-replied-msg", "answered the worker"),
+                ev_completed("root-replied"),
+            ])],
+            vec![sse_chunks(vec![
+                ev_response_created("root-wake-2"),
+                ev_assistant_message("root-wake-2-msg", "done"),
+                ev_completed("root-wake-2"),
+            ])],
+            vec![gated_child_answer_chunks(
+                question_release_rx,
+                "child-question",
+                "child-question-msg",
+                QUESTION,
+            )],
+            vec![gated_child_answer_chunks(
+                answer_release_rx,
+                "child-answer",
+                "child-answer-msg",
+                ANSWER,
+            )],
+        ],
+        move |_, body| {
+            let body: Value = serde_json::from_slice(body).ok()?;
+            let root = root_id_for_matcher.get()?.as_str();
+            let is_root = request_thread_id(&body) == Some(root);
+            let text = body.to_string();
+            if !is_root {
+                return if text.contains(FOLLOWUP) {
+                    Some(6)
+                } else {
+                    Some(5)
+                };
+            }
+            if !text.contains(SPAWN_CALL_ID) {
+                Some(0)
+            } else if root_before_report(&text) {
+                Some(1)
+            } else if text.contains(QUESTION) && !text.contains("followup-call") {
+                Some(2)
+            } else if text.contains("followup-call") && !text.contains(ANSWER) {
+                Some(3)
+            } else if text.contains(ANSWER) {
+                Some(4)
+            } else {
+                None
+            }
+        },
+    )
+    .await;
     let test = test_codex()
         .with_model("koffing")
         .with_session_source(SessionSource::Cli)
@@ -489,98 +644,28 @@ async fn wake_mode_help_round_trip_wakes_root_twice() -> Result<()> {
                 },
             );
         })
-        .build(&server)
+        .build_with_streaming_server(&server)
         .await?;
     let root = test.session_configured.thread_id;
-    mount_spawn_then_status(&server, root).await;
-    mount_sse_once_match(
-        &server,
-        from_thread(root, /*is_root*/ true, root_before_report),
-        sse(vec![
-            ev_response_created("root-status"),
-            ev_assistant_message("root-status-msg", "worker is running"),
-            ev_completed("root-status"),
-        ]),
-    )
-    .await;
-    mount_response_once_match(
-        &server,
-        from_thread(
-            root,
-            /*is_root*/ false,
-            |body| !body.contains(FOLLOWUP),
-        ),
-        sse_response(sse(vec![
-            ev_response_created("child-question"),
-            ev_assistant_message("child-question-msg", QUESTION),
-            ev_completed("child-question"),
-        ]))
-        .set_delay(CHILD_DELAY),
-    )
-    .await;
-    let followup_args = json!({"target": "worker", "message": FOLLOWUP}).to_string();
-    mount_sse_once_match(
-        &server,
-        from_thread(root, /*is_root*/ true, |body| {
-            body.contains(QUESTION) && !body.contains("followup-call")
-        }),
-        sse(vec![
-            ev_response_created("root-wake-1"),
-            ev_function_call_with_namespace(
-                "followup-call",
-                NAMESPACE,
-                "followup_task",
-                &followup_args,
-            ),
-            ev_completed("root-wake-1"),
-        ]),
-    )
-    .await;
-    mount_sse_once_match(
-        &server,
-        from_thread(root, /*is_root*/ true, |body| {
-            body.contains("followup-call") && !body.contains(ANSWER)
-        }),
-        sse(vec![
-            ev_response_created("root-replied"),
-            ev_assistant_message("root-replied-msg", "answered the worker"),
-            ev_completed("root-replied"),
-        ]),
-    )
-    .await;
-    mount_response_once_match(
-        &server,
-        from_thread(root, /*is_root*/ false, |body| body.contains(FOLLOWUP)),
-        sse_response(sse(vec![
-            ev_response_created("child-answer"),
-            ev_assistant_message("child-answer-msg", ANSWER),
-            ev_completed("child-answer"),
-        ]))
-        .set_delay(CHILD_DELAY),
-    )
-    .await;
-    mount_sse_once_match(
-        &server,
-        from_thread(root, /*is_root*/ true, |body| body.contains(ANSWER)),
-        sse(vec![
-            ev_response_created("root-wake-2"),
-            ev_assistant_message("root-wake-2-msg", "done"),
-            ev_completed("root-wake-2"),
-        ]),
-    )
-    .await;
+    root_id.set(root.to_string()).expect("root id set once");
 
     test.submit_turn(ROOT_PROMPT).await?;
-    for _ in 0..2 {
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::TurnStarted(_))
-        })
-        .await;
-        wait_for_turn_complete(&test.codex).await;
-    }
+    let _ = question_release_tx.send(());
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await;
+    wait_for_turn_complete(&test.codex).await;
+
+    let _ = answer_release_tx.send(());
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await;
+    wait_for_turn_complete(&test.codex).await;
     assert_no_turn_starts(&test.codex, SETTLE).await;
 
-    let bodies = root_request_bodies(&server, root).await;
+    let bodies = streaming_root_request_bodies(&server, root).await;
     assert_eq!(
         (
             bodies.len(),
@@ -589,6 +674,7 @@ async fn wake_mode_help_round_trip_wakes_root_twice() -> Result<()> {
         ),
         (5, 1, 1)
     );
+    server.shutdown().await;
     Ok(())
 }
 
@@ -1788,42 +1874,10 @@ fn assert_not_closable(observation: &WorkObservation) {
 /// open until the wake turn's output is forwarded, even after the first turn's output was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_wake_mode_stays_open_until_the_wake_turn_output_is_forwarded() -> Result<()> {
-    let server = start_mock_server().await;
-    let test = test_codex()
-        .with_model("koffing")
-        .with_session_source(SessionSource::Exec)
-        .with_config(|config| {
-            configure_multi_agent(config, None);
-        })
-        .build(&server)
-        .await?;
+    let (server, root_id, child_release_tx) = start_gated_child_wake_server("child done").await;
+    let test = build_streaming_multi_agent(&server, None, SessionSource::Exec).await?;
     let root = test.session_configured.thread_id;
-    mount_spawn_then_status(&server, root).await;
-    mount_sse_once_match(
-        &server,
-        from_thread(root, /*is_root*/ true, root_before_report),
-        sse(vec![
-            ev_response_created("root-status"),
-            ev_assistant_message("root-status-msg", "worker is running"),
-            ev_completed("root-status"),
-        ]),
-    )
-    .await;
-    mount_child_answer(&server, root, "child done").await;
-    mount_sse_once_match(
-        &server,
-        from_thread(
-            root,
-            /*is_root*/ true,
-            |body| body.contains(FINAL_ANSWER),
-        ),
-        sse(vec![
-            ev_response_created("root-wake"),
-            ev_assistant_message("root-wake-msg", "integrated"),
-            ev_completed("root-wake"),
-        ]),
-    )
-    .await;
+    root_id.set(root.to_string()).expect("root id set once");
 
     let observation = test
         .codex
@@ -1843,6 +1897,8 @@ async fn exec_wake_mode_stays_open_until_the_wake_turn_output_is_forwarded() -> 
     );
     assert!(waiting.running_finite_work >= 2, "{waiting:?}");
     assert_not_closable(&observation);
+
+    let _ = child_release_tx.send(());
 
     let wake_turn = wait_for_turn_complete_id(&test.codex).await;
     assert_ne!(wake_turn, first_turn);
@@ -1882,9 +1938,13 @@ async fn exec_wake_mode_stays_open_until_the_wake_turn_output_is_forwarded() -> 
     );
     assert!(observation.snapshot().closed);
     assert_eq!(
-        deliveries(&root_request_bodies(&server, root).await, "child done"),
+        deliveries(
+            &streaming_root_request_bodies(&server, root).await,
+            "child done"
+        ),
         1
     );
+    server.shutdown().await;
     Ok(())
 }
 
