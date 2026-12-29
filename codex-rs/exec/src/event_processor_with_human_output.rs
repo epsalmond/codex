@@ -520,7 +520,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             std::io::stdout().is_terminal(),
             std::io::stderr().is_terminal(),
         );
-        let mut first_error = None;
+        let mut first_error = self.output.take_error();
         let output_result = if self.emit_final_message_on_shutdown
             && let (Some(path), Some(file)) = (self.last_message_path.as_deref(), output)
             && !(print_to_stdout && file.is_stdout())

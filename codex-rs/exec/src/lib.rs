@@ -432,9 +432,10 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
     // Parse `-c` overrides from the CLI.
     let mut cli_kv_overrides = match config_overrides.parse_overrides() {
         Ok(v) => v,
-        #[allow(clippy::print_stderr)]
         Err(e) => {
-            eprintln!("Error parsing -c overrides: {e}");
+            event_processor::write_stderr_ignore_error(format_args!(
+                "Error parsing -c overrides: {e}"
+            ));
             std::process::exit(1);
         }
     };
@@ -448,11 +449,12 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
     };
 
     // we load config.toml here to determine project state.
-    #[allow(clippy::print_stderr)]
     let codex_home = match find_codex_home() {
         Ok(codex_home) => codex_home,
         Err(err) => {
-            eprintln!("Error finding codex home: {err}");
+            event_processor::write_stderr_ignore_error(format_args!(
+                "Error finding codex home: {err}"
+            ));
             std::process::exit(1);
         }
     };
@@ -732,7 +734,6 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         .build()
         .await?;
     embedded_network_policy.activate(&mut config);
-    #[allow(clippy::print_stderr)]
     if config
         .config_layer_stack
         .all_layers_low_to_high()
@@ -741,23 +742,22 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
                 && layer.disabled_reason.is_some()
         })
     {
-        eprintln!(
+        event_processor::write_stderr_line(format_args!(
             "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first."
-        );
+        ))?;
     }
     let daybreak_override = cli_kv_overrides
         .iter()
         .any(|(key, _)| key == "daybreak")
         .then_some(config.daybreak_enabled);
 
-    #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
         Ok(None) => {}
         Ok(Some(err)) | Err(err) => {
-            eprintln!(
+            event_processor::write_stderr_ignore_error(format_args!(
                 "Error loading rules:\n{}",
                 format_exec_policy_error_with_source(&err)
-            );
+            ));
             std::process::exit(1);
         }
     }
@@ -770,7 +770,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         && !is_workload_identity_selected()
         && let Err(err) = enforce_login_restrictions(&config.auth_config()).await
     {
-        eprintln!("{err}");
+        event_processor::write_stderr_ignore_error(format_args!("{err}"));
         std::process::exit(1);
     }
 
@@ -811,11 +811,15 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
     })) {
         Ok(Ok(otel)) => otel,
         Ok(Err(e)) => {
-            eprintln!("Could not create otel exporter: {e}");
+            event_processor::write_stderr_line(format_args!(
+                "Could not create otel exporter: {e}"
+            ))?;
             None
         }
         Err(_) => {
-            eprintln!("Could not create otel exporter: panicked during initialization");
+            event_processor::write_stderr_line(format_args!(
+                "Could not create otel exporter: panicked during initialization"
+            ))?;
             None
         }
     };
@@ -945,7 +949,6 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
     .await
 }
 
-#[allow(clippy::print_stderr)]
 async fn load_bootstrap_config_or_exit(
     codex_home: &Path,
     cwd: Option<&AbsolutePathBuf>,
@@ -973,12 +976,14 @@ async fn load_bootstrap_config_or_exit(
                 .and_then(|err| err.downcast_ref::<ConfigLoadError>())
                 .map(ConfigLoadError::config_error);
             if let Some(config_error) = config_error {
-                eprintln!(
+                event_processor::write_stderr_ignore_error(format_args!(
                     "Error loading config.toml:\n{}",
                     format_config_error_with_source(config_error)
-                );
+                ));
             } else {
-                eprintln!("Error loading config.toml: {err}");
+                event_processor::write_stderr_ignore_error(format_args!(
+                    "Error loading config.toml: {err}"
+                ));
             }
             std::process::exit(1);
         }
@@ -1163,7 +1168,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         && !dangerously_bypass_approvals_and_sandbox
         && get_git_repo_root(&default_cwd).is_none()
     {
-        eprintln!("Not inside a trusted directory and --skip-git-repo-check was not specified.");
+        event_processor::write_stderr_ignore_error(format_args!(
+            "Not inside a trusted directory and --skip-git-repo-check was not specified."
+        ));
         std::process::exit(1);
     }
 
@@ -1408,6 +1415,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let mut session_configured = fallback_session_configured;
     if matches!(initial_operation, InitialOperation::UserTurn { .. }) {
         approval_warning::warn_if_human_approval(
+            event_processor.output(),
             session_configured.approval_policy.into(),
             session_configured.approvals_reviewer.into(),
             /*flags_supported*/ true,
@@ -1495,7 +1503,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 event_processor::report_final_output_error(event_processor.as_mut(), &err);
                 std::process::exit(1);
             }
-            if event_processor.output().truncated() {
+            if event_processor.output().truncated() || event_processor.output().has_error() {
                 std::process::exit(1);
             }
             return Ok(());
@@ -2009,7 +2017,7 @@ async fn finish_turn(
         event_processor::report_final_output_error(event_processor.as_mut(), &err);
         error_seen = true;
     }
-    if error_seen || event_processor.output().truncated() {
+    if error_seen || event_processor.output().truncated() || event_processor.output().has_error() {
         std::process::exit(1);
     }
 
@@ -3015,10 +3023,10 @@ fn load_output_schema(path: Option<PathBuf>) -> Option<Value> {
     let schema_str = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(err) => {
-            eprintln!(
+            event_processor::write_stderr_ignore_error(format_args!(
                 "Failed to read output schema file {}: {err}",
                 path.display()
-            );
+            ));
             std::process::exit(1);
         }
     };
@@ -3026,10 +3034,10 @@ fn load_output_schema(path: Option<PathBuf>) -> Option<Value> {
     match serde_json::from_str::<Value>(&schema_str) {
         Ok(value) => Some(value),
         Err(err) => {
-            eprintln!(
+            event_processor::write_stderr_ignore_error(format_args!(
                 "Output schema file {} is not valid JSON: {err}",
                 path.display()
-            );
+            ));
             std::process::exit(1);
         }
     }
@@ -3111,31 +3119,45 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
 
     match behavior {
         StdinPromptBehavior::RequiredIfPiped if stdin_is_terminal => {
-            eprintln!(
+            event_processor::write_stderr_ignore_error(format_args!(
                 "No prompt provided. Either specify one as an argument or pipe the prompt into stdin."
-            );
+            ));
             std::process::exit(1);
         }
         StdinPromptBehavior::RequiredIfPiped => {
-            eprintln!("Reading prompt from stdin...");
+            if event_processor::write_stderr_line(format_args!("Reading prompt from stdin..."))
+                .is_err()
+            {
+                std::process::exit(1);
+            }
         }
         StdinPromptBehavior::Forced => {}
         StdinPromptBehavior::OptionalAppend if stdin_is_terminal => return None,
         StdinPromptBehavior::OptionalAppend => {
-            eprintln!("Reading additional input from stdin. Close stdin to start the turn.");
+            if event_processor::write_stderr_line(format_args!(
+                "Reading additional input from stdin. Close stdin to start the turn."
+            ))
+            .is_err()
+            {
+                std::process::exit(1);
+            }
         }
     }
 
     let mut bytes = Vec::new();
     if let Err(e) = std::io::stdin().read_to_end(&mut bytes) {
-        eprintln!("Failed to read prompt from stdin: {e}");
+        event_processor::write_stderr_ignore_error(format_args!(
+            "Failed to read prompt from stdin: {e}"
+        ));
         std::process::exit(1);
     }
 
     let buffer = match decode_prompt_bytes(&bytes) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to read prompt from stdin: {e}");
+            event_processor::write_stderr_ignore_error(format_args!(
+                "Failed to read prompt from stdin: {e}"
+            ));
             std::process::exit(1);
         }
     };
@@ -3144,7 +3166,9 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
         match behavior {
             StdinPromptBehavior::OptionalAppend => None,
             StdinPromptBehavior::RequiredIfPiped | StdinPromptBehavior::Forced => {
-                eprintln!("No prompt provided via stdin.");
+                event_processor::write_stderr_ignore_error(format_args!(
+                    "No prompt provided via stdin."
+                ));
                 std::process::exit(1);
             }
         }
