@@ -64,6 +64,7 @@ use futures::future::Shared;
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use tracing::instrument;
 
@@ -416,6 +417,8 @@ pub struct TurnContext {
     pub(super) active_host_plugin_identities: Option<Vec<PluginIdentity>>,
     /// Settings for the next step; environments are owned by `ThreadEnvironments`.
     pub(super) next_step_settings: ArcSwap<ResolvedStepSettings>,
+    /// Context-settings revision most recently captured by a step in this turn (`0` = none yet).
+    pub(super) last_captured_context_settings_revision: AtomicU64,
     /// Turn-wide telemetry; model-attributed step work should use `StepContext::session_telemetry`.
     pub(crate) session_telemetry: SessionTelemetry,
     pub(crate) provider: SharedModelProvider,
@@ -580,6 +583,7 @@ impl TurnContext {
             disabled_plugin_ids: self.disabled_plugin_ids.clone(),
             active_host_plugin_identities: None,
             next_step_settings: ArcSwap::from(step_settings),
+            last_captured_context_settings_revision: AtomicU64::new(0),
             session_telemetry,
             provider: self.provider.clone(),
             session_source: self.session_source.clone(),
@@ -724,6 +728,11 @@ impl TurnContext {
     /// Captures current model metadata without preparing a step.
     pub(crate) fn capture_current_model_info(&self) -> Arc<CatalogModel> {
         Arc::clone(&self.next_step_settings.load().model_info)
+    }
+
+    /// Captures the settings currently published for the next uncaptured step.
+    pub(crate) fn current_step_settings(&self) -> Arc<ResolvedStepSettings> {
+        self.next_step_settings.load_full()
     }
 
     /// Country captured when this turn was admitted. Subsequent steps capture their own settings.
@@ -1038,9 +1047,11 @@ impl TurnContext {
         );
         let mut step_settings =
             ResolvedStepSettings::new(Arc::new(selected), model_info, &config.features);
+        step_settings.catalog_model_info = Arc::new(catalog_model);
         step_settings.context_settings = Some(Arc::new(context_view));
         step_settings.context_baseline = self.initial_settings.context_baseline.clone();
         step_settings.context_selection = self.initial_settings.context_selection.clone();
+        step_settings.context_settings_revision = self.initial_settings.context_settings_revision;
         let step_settings = Arc::new(step_settings);
         config.service_tier = step_settings.service_tier.clone();
         let session_telemetry = step_settings.telemetry(&self.session_telemetry);
@@ -1075,6 +1086,7 @@ impl TurnContext {
             disabled_plugin_ids: self.disabled_plugin_ids.clone(),
             active_host_plugin_identities: self.active_host_plugin_identities.clone(),
             next_step_settings: ArcSwap::from(step_settings),
+            last_captured_context_settings_revision: AtomicU64::new(0),
             session_telemetry,
             provider: self.provider.clone(),
             session_source: self.session_source.clone(),
@@ -1389,6 +1401,7 @@ impl Session {
             disabled_plugin_ids: session_configuration.disabled_plugin_ids.clone(),
             active_host_plugin_identities: None,
             next_step_settings: ArcSwap::from(step_settings),
+            last_captured_context_settings_revision: AtomicU64::new(0),
             session_telemetry: session_telemetry_for_context,
             provider,
             session_source,
@@ -1677,11 +1690,13 @@ impl Session {
             model_info,
             &self.features,
         );
+        step_settings.catalog_model_info = Arc::new(catalog_model);
         step_settings.context_settings = Some(Arc::new(context_view));
         step_settings.context_baseline = Some(Arc::clone(
             &session_configuration.original_config_do_not_use,
         ));
         step_settings.context_selection = session_configuration.context_settings.clone();
+        step_settings.context_settings_revision = session_configuration.context_settings_revision;
         let step_settings = Arc::new(step_settings);
         let mut turn_context: TurnContext = self.make_turn_context(
             self.thread_id(),

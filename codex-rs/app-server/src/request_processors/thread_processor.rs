@@ -1011,6 +1011,24 @@ impl ThreadRequestProcessor {
         Ok(Some(ThreadShakePreviewResponse { preview }.into()))
     }
 
+    pub(crate) async fn thread_context_settings_read(
+        &self,
+        params: ThreadContextSettingsReadParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let snapshot = thread.context_settings_snapshot().await;
+        let usage = thread.context_usage_snapshot().await;
+        Ok(Some(
+            ThreadContextSettingsReadResponse {
+                applies_at: "next_uncaptured_request".to_string(),
+                snapshot: snapshot.into(),
+                usage: usage.map(Into::into),
+            }
+            .into(),
+        ))
+    }
+
     pub(crate) async fn thread_background_terminals_clean(
         &self,
         request_id: &ConnectionRequestId,

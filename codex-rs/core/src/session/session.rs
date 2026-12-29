@@ -149,6 +149,8 @@ pub(crate) struct Session {
 #[derive(Clone)]
 pub(crate) struct SessionConfiguration {
     pub(super) context_settings: codex_protocol::context_settings::ContextSettingsState,
+    /// Monotonic publication revision for `context_settings`, starting at 1.
+    pub(super) context_settings_revision: u64,
     /// Runtime provider and its provider-specific execution policy.
     pub(super) provider: SharedModelProvider,
 
@@ -488,9 +490,13 @@ impl SessionConfiguration {
         if let Some(state) = &updates.restored_context_settings {
             super::context_settings::validate_state(state)?;
             next_configuration.context_settings = state.clone();
+            next_configuration.context_settings_revision =
+                self.context_settings_revision.saturating_add(1);
         } else if let Some(update) = &updates.context_settings {
             next_configuration.context_settings =
                 super::context_settings::apply(&self.context_settings, update)?;
+            next_configuration.context_settings_revision =
+                self.context_settings_revision.saturating_add(1);
         }
         if let Some(turn_extension_init) = &updates.turn_extension_init {
             next_configuration.turn_extension_init = turn_extension_init.clone();
@@ -640,6 +646,12 @@ impl SessionConfiguration {
 pub(crate) struct SessionSettingsCommit {
     pub(crate) configuration: SessionConfiguration,
     pub(crate) snapshot: ThreadSettingsSnapshot,
+    /// Effective context settings view published directly into the active turn's next step,
+    /// when a running turn was updated atomically with this commit.
+    pub(crate) published_context_view:
+        Option<Arc<codex_protocol::context_settings::ContextSettingsView>>,
+    /// Active turn's last captured context-settings revision observed under the commit lock.
+    pub(crate) published_captured_revision: Option<u64>,
     /// Receipt for the host's local acceptance of this commit, when applicable.
     pub(crate) host_acceptance: Option<Shared<BoxFuture<'static, Result<(), String>>>>,
 }

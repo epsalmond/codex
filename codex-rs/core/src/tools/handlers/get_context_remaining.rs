@@ -90,11 +90,13 @@ impl ToolExecutor<ToolInvocation> for GetContextRemainingHandler {
                 ));
             }
 
-            let token_status = crate::session::context_window::context_window_token_status(
-                invocation.session.as_ref(),
-                invocation.step_context.turn.as_ref(),
-            )
-            .await;
+            let token_status =
+                crate::session::context_window::context_window_token_status_for_settings(
+                    invocation.session.as_ref(),
+                    invocation.step_context.turn.as_ref(),
+                    invocation.step_context.settings.as_ref(),
+                )
+                .await;
 
             Ok(boxed_tool_output(GetContextRemainingOutput::new(
                 token_status.base_window_tokens_remaining,

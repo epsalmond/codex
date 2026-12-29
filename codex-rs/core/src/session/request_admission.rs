@@ -17,7 +17,7 @@ use super::context_reduction_telemetry::PreparedContext;
 use super::mid_turn_reduction::record_reduction;
 use super::session::Session;
 use super::step_context::StepContext;
-use super::turn::maybe_run_auto_shake;
+use super::turn::maybe_run_auto_shake_with_settings;
 use super::turn::run_inline_compact;
 use crate::agent::types::ContextReductionOutcome;
 use crate::client::ModelClientSession;
@@ -89,10 +89,8 @@ impl ChildRequestAdmission {
         let status = &context.status;
         let additions = context.additions;
         let active = context.active;
-        let child_limit = turn.config.subagent_context_reduction.enabled.then(|| {
-            i64::try_from(turn.config.subagent_context_reduction.threshold_tokens)
-                .unwrap_or(i64::MAX)
-        });
+        let child_limit = step.settings.effective_child_reduction_limit(&turn.config);
+        let compaction_scope = step.settings.effective_compaction_scope(&turn.config);
         let limit_tokens = [child_limit, status.full_context_window_limit]
             .into_iter()
             .flatten()
@@ -109,7 +107,7 @@ impl ChildRequestAdmission {
                     .map_or(0, crate::config::TokenBudgetConfig::fallback_buffer_tokens),
             )
         });
-        let scope_tokens = match turn.config.model_auto_compact_token_limit_scope {
+        let scope_tokens = match compaction_scope {
             codex_protocol::config_types::AutoCompactTokenLimitScope::Total => active,
             codex_protocol::config_types::AutoCompactTokenLimitScope::BodyAfterPrefix => {
                 status.auto_compact_scope_tokens.saturating_add(additions)
@@ -125,7 +123,7 @@ impl ChildRequestAdmission {
         if !exceeds {
             if self.attempt.is_none() && !self.default_shake_checked {
                 self.default_shake_checked = true;
-                if maybe_run_auto_shake(sess, turn).await {
+                if maybe_run_auto_shake_with_settings(sess, turn, step.settings.as_ref()).await {
                     self.attempt = Some(ReductionAttempt {
                         before_tokens: active,
                         outcome: ContextReductionOutcome::Shaken,
@@ -178,7 +176,7 @@ impl ChildRequestAdmission {
         let marker = InsufficientContext {
             history: content.finish(),
             limits: (child_limit, status.full_context_window_limit, scope_limit),
-            scope: turn.config.model_auto_compact_token_limit_scope,
+            scope: compaction_scope,
         };
         if let Some(attempt) = self
             .attempt
@@ -205,7 +203,7 @@ impl ChildRequestAdmission {
                 before_tokens: active,
                 outcome: ContextReductionOutcome::Shaken,
             });
-            if maybe_run_auto_shake(sess, turn).await {
+            if maybe_run_auto_shake_with_settings(sess, turn, step.settings.as_ref()).await {
                 return Ok(Admission::Rebuild);
             }
         }

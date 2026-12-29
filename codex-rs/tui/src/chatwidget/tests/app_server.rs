@@ -41,6 +41,7 @@ pub(super) fn thread_settings_for_test(
             },
             multi_agent_mode: Default::default(),
             personality: None,
+            context_settings: None,
         },
     }
 }

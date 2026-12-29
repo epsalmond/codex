@@ -54,11 +54,12 @@ pub(crate) async fn thread_settings_updated_notification(
 ) -> Option<ThreadSettingsUpdatedNotification> {
     let (mut snapshot, selected_service_tier) = thread.resume_config_snapshot().await;
     snapshot.service_tier = selected_service_tier;
-    let thread_settings = thread_settings_from_config_snapshot(&snapshot)
+    let mut thread_settings = thread_settings_from_config_snapshot(&snapshot)
         .inspect_err(|error| {
             tracing::warn!(%thread_id, message = %error.message, "cannot publish thread settings");
         })
         .ok()?;
+    thread_settings.context_settings = Some(thread.context_settings_snapshot().await.into());
     Some(ThreadSettingsUpdatedNotification {
         thread_id: thread_id.to_string(),
         thread_settings,
@@ -92,6 +93,7 @@ pub(super) fn thread_settings_from_config_snapshot(
         collaboration_mode: config_snapshot.collaboration_mode.clone(),
         multi_agent_mode: MultiAgentMode::ExplicitRequestOnly,
         personality: config_snapshot.personality,
+        context_settings: None,
     })
 }
 

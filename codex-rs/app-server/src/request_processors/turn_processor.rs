@@ -154,6 +154,7 @@ struct ThreadEnvironmentOverride {
 
 struct ThreadSettingsBuildParams {
     method: &'static str,
+    context_settings: Option<ThreadContextSettingsUpdate>,
     disabled_plugin_ids: Option<Vec<String>>,
     environment_override: ThreadEnvironmentOverride,
     approval_policy: Option<codex_app_server_protocol::AskForApproval>,
@@ -825,6 +826,7 @@ impl TurnRequestProcessor {
                 Some(&requirements),
                 ThreadSettingsBuildParams {
                     method: "turn/start",
+                    context_settings: None,
                     disabled_plugin_ids: params.disabled_plugin_ids,
                     environment_override,
                     approval_policy: params.approval_policy,
@@ -993,6 +995,7 @@ impl TurnRequestProcessor {
     ) -> Result<codex_protocol::protocol::ThreadSettingsOverrides, JSONRPCErrorError> {
         let ThreadSettingsBuildParams {
             method,
+            context_settings,
             disabled_plugin_ids,
             environment_override:
                 ThreadEnvironmentOverride {
@@ -1026,7 +1029,9 @@ impl TurnRequestProcessor {
             None
         };
 
+        let context_settings = context_settings.map(Into::into);
         let has_any_overrides = has_environment_override
+            || context_settings.is_some()
             || disabled_plugin_ids.is_some()
             || approval_policy.is_some()
             || approvals_reviewer.is_some()
@@ -1152,7 +1157,7 @@ impl TurnRequestProcessor {
         if has_any_overrides {
             thread
                 .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-                    context_settings: None,
+                    context_settings: context_settings.clone(),
                     restored_context_settings: None,
                     request_country: None,
                     turn_extension_init: None,
@@ -1181,7 +1186,7 @@ impl TurnRequestProcessor {
         }
 
         Ok(codex_protocol::protocol::ThreadSettingsOverrides {
-            context_settings: None,
+            context_settings,
             request_country: None,
             disabled_plugin_ids,
             environments: environment_requests,
@@ -1227,6 +1232,7 @@ impl TurnRequestProcessor {
                 /*requirements*/ None,
                 ThreadSettingsBuildParams {
                     method: "thread/settings/update",
+                    context_settings: params.context_settings,
                     disabled_plugin_ids: params.disabled_plugin_ids,
                     environment_override,
                     approval_policy: params.approval_policy,

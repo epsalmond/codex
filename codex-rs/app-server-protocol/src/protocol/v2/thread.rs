@@ -325,6 +325,11 @@ pub struct ThreadSettingsUpdateParams {
     /// Changing this does not rewrite the thread's existing instructions.
     #[ts(optional = nullable)]
     pub personality: Option<Personality>,
+    /// Update or reset this thread's automatic context settings for future requests
+    /// without starting a turn, running maintenance, or superseding continuation.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_settings: Option<super::ThreadContextSettingsUpdate>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -379,6 +384,10 @@ pub struct ThreadSettings {
     pub multi_agent_mode: MultiAgentMode,
     /// @deprecated Reports the saved setting; `friendly` and `pragmatic` no longer select a style.
     pub personality: Option<Personality>,
+    /// Current automatic context settings policy and published/captured revision state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub context_settings: Option<super::ThreadContextSettingsSnapshot>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

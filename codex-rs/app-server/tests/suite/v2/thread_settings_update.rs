@@ -1049,3 +1049,128 @@ async fn thread_settings_update_preserves_session_profiles() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn thread_context_settings_read_update_and_reset_share_backend() -> Result<()> {
+    use codex_app_server_protocol::ClientRequest;
+    use codex_app_server_protocol::ThreadContextSettingsOverrides;
+    use codex_app_server_protocol::ThreadContextSettingsReadParams;
+    use codex_app_server_protocol::ThreadContextSettingsReadResponse;
+    use codex_app_server_protocol::ThreadContextSettingsUpdate;
+    use codex_app_server_protocol::ThreadShakeThreshold;
+
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), "http://127.0.0.1:0/v1")?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let start_id = mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let started: ThreadStartResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(start_id)).await??;
+    let thread_id = started.thread.id;
+
+    // Initial read returns current policy with unavailable usage (does not fabricate usage).
+    let initial: ThreadContextSettingsReadResponse = mcp
+        .request(|request_id| ClientRequest::ThreadContextSettingsRead {
+            request_id,
+            params: ThreadContextSettingsReadParams {
+                thread_id: thread_id.clone(),
+            },
+        })
+        .await?;
+    assert_eq!(initial.applies_at, "next_uncaptured_request");
+    assert_eq!(initial.usage, None);
+    assert_eq!(initial.snapshot.captured_revision, None);
+    assert!(!initial.snapshot.pending_next_request);
+
+    // Patch context settings through thread/settings/update and observe notification + readback.
+    let patch_id = mcp
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: thread_id.clone(),
+            context_settings: Some(ThreadContextSettingsUpdate::Patch {
+                overrides: ThreadContextSettingsOverrides {
+                    shake_threshold: Some(ThreadShakeThreshold::Percent { percent: 45 }),
+                    post_turn_compaction_percent: Some(65),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadSettingsUpdateResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(patch_id)).await??;
+    let applied = read_thread_settings_updated(&mut mcp).await?;
+    let notified_ctx = applied
+        .thread_settings
+        .context_settings
+        .expect("notification includes context settings snapshot");
+    assert_eq!(
+        notified_ctx.published_revision,
+        initial.snapshot.published_revision + 1
+    );
+    assert_eq!(
+        notified_ctx.policy.effective.shake_threshold,
+        ThreadShakeThreshold::Percent { percent: 45 }
+    );
+    assert_eq!(
+        notified_ctx.policy.effective.post_turn_compaction_percent,
+        65
+    );
+
+    // Invalid patch is rejected without partial mutation.
+    let invalid_id = mcp
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: thread_id.clone(),
+            context_settings: Some(ThreadContextSettingsUpdate::Patch {
+                overrides: ThreadContextSettingsOverrides {
+                    shake_cold_resume: Some(false),
+                    shake_threshold: Some(ThreadShakeThreshold::Percent { percent: 0 }),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let invalid_err = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(invalid_id)),
+    )
+    .await??;
+    assert_eq!(invalid_err.error.code, INVALID_REQUEST_ERROR_CODE);
+
+    // Reset restores baseline and leaves usage unavailable.
+    let reset_id = mcp
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: thread_id.clone(),
+            context_settings: Some(ThreadContextSettingsUpdate::Reset),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadSettingsUpdateResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(reset_id)).await??;
+    let _ = read_thread_settings_updated(&mut mcp).await?;
+
+    let after: ThreadContextSettingsReadResponse = mcp
+        .request(|request_id| ClientRequest::ThreadContextSettingsRead {
+            request_id,
+            params: ThreadContextSettingsReadParams {
+                thread_id: thread_id.clone(),
+            },
+        })
+        .await?;
+    assert_eq!(after.usage, None);
+    assert_eq!(after.snapshot.policy, initial.snapshot.policy);
+    assert_eq!(
+        after.snapshot.published_revision,
+        initial.snapshot.published_revision + 2
+    );
+    Ok(())
+}

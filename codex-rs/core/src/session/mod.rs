@@ -513,6 +513,16 @@ enum DurableRecord<'a> {
     RealtimeChunk,
 }
 
+struct LockedSettingsCommit {
+    commit: SessionSettingsCommit,
+    previous_config: Option<Config>,
+    new_config: Option<Config>,
+    refresh_network_proxy: bool,
+    mcp_inputs_changed: bool,
+    windows_sandbox_changed: bool,
+    credential_masking_warning: Option<&'static str>,
+}
+
 /// Queue and lifecycle endpoints for a running [`Session`].
 ///
 /// Runtime state lives on `Session`; keeping these endpoints separate lets all
@@ -1287,6 +1297,7 @@ impl Session {
         let session_configuration = SessionConfiguration {
             turn_extension_init,
             context_settings,
+            context_settings_revision: 1,
             provider: provider_auth.model_provider(config.model_provider.clone()),
             step_settings: Arc::new(StepSettings {
                 request_country,
@@ -2518,7 +2529,10 @@ impl Session {
             state.set_previous_turn_settings(previous_turn_settings.clone());
         }
         let prefix_tokens = if matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
+            turn_context
+                .next_step_settings
+                .load()
+                .effective_compaction_scope(&turn_context.config),
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             let history = self.clone_history().await;
@@ -2540,7 +2554,10 @@ impl Session {
         tokens: i64,
     ) {
         if !matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
+            turn_context
+                .next_step_settings
+                .load()
+                .effective_compaction_scope(&turn_context.config),
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             return;
@@ -2599,6 +2616,136 @@ impl Session {
         Ok(commit)
     }
 
+    fn commit_settings_locked(
+        &self,
+        state: &mut SessionState,
+        active_turn: Option<&crate::state::ActiveTurn>,
+        updates: &SessionSettingsUpdate,
+        should_commit: impl FnOnce(&SessionConfiguration, &SessionConfiguration) -> bool,
+        notify_config_contributors: bool,
+    ) -> ConstraintResult<Option<Box<LockedSettingsCommit>>> {
+        let mut updated = match self.apply_session_settings(&state.session_configuration, updates) {
+            Ok(updated) => updated,
+            Err(err) => {
+                warn!("rejected session settings update: {err}");
+                return Err(err);
+            }
+        };
+
+        if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
+            model_catalog_settings::normalize(&mut updated.step_settings, &catalog);
+        }
+
+        if !should_commit(&state.session_configuration, &updated) {
+            return Ok(None);
+        }
+
+        let credential_masking_warning = updated
+            .original_config_do_not_use
+            .credential_masking_warning(&updated.permission_profile())
+            .filter(|warning| {
+                Some(*warning)
+                    != state
+                        .session_configuration
+                        .original_config_do_not_use
+                        .credential_masking_warning(
+                            &state.session_configuration.permission_profile(),
+                        )
+            });
+        let previous_config = notify_config_contributors
+            .then(|| Self::build_effective_session_config(&state.session_configuration));
+        let current = &state.session_configuration;
+        let refresh_network_proxy = current.permission_profile() != updated.permission_profile()
+            || current.original_config_do_not_use.permissions.network
+                != updated.original_config_do_not_use.permissions.network;
+        let root_service_tier_changed = updated.parent_thread_id.is_none()
+            && state.session_configuration.step_settings.service_tier
+                != updated.step_settings.service_tier;
+        let mcp_inputs_changed = self.mcp_inputs_differ(&state.session_configuration, &updated);
+        if mcp_inputs_changed {
+            self.mark_mcp_runtime_dirty(McpRefreshReason::SessionMcpInputsChanged);
+        }
+        // Save new environment defaults for future turns. The running turn keeps its own.
+        let windows_sandbox_changed =
+            state.session_configuration.windows_sandbox_level != updated.windows_sandbox_level;
+        self.services
+            .turn_environments
+            .set_configured_thread_defaults(updated.inferred_environment_config());
+        if updated.environments != state.session_configuration.environments {
+            self.services
+                .turn_environments
+                .update_configured_selections(&updated.environments);
+        }
+        state.session_configuration = updated;
+        let mut published_context_view = None;
+        let mut published_captured_revision = None;
+        if let Some(task) = active_turn
+            .and_then(|active| active.task.as_ref())
+            .filter(|task| !task.cancellation_token.is_cancelled())
+        {
+            let current = task.turn_context.next_step_settings.load_full();
+            let next = current.with_context_settings(
+                &state.session_configuration.original_config_do_not_use,
+                state.session_configuration.context_settings.clone(),
+                state.session_configuration.context_settings_revision,
+                context_settings::ContextSettingsTarget::from(&task.turn_context.session_source),
+            );
+            published_context_view = next.context_settings.clone();
+            let last_captured = task
+                .turn_context
+                .last_captured_context_settings_revision
+                .load(std::sync::atomic::Ordering::Acquire);
+            published_captured_revision = (last_captured > 0).then_some(last_captured);
+            task.turn_context.next_step_settings.store(Arc::new(next));
+        }
+        let explicit_service_tier = updates.step_settings.service_tier.is_some();
+        let retry_failed_handoff = updates.host_acceptance_in_reply
+            && explicit_service_tier
+            && state
+                .service_tier_acceptance
+                .as_ref()
+                .and_then(futures::future::Shared::peek)
+                .is_some_and(Result::is_err);
+        if (root_service_tier_changed || retry_failed_handoff) && !state.shared_service_tier_pending
+        {
+            state.service_tier_acceptance = crate::agent::host::propagate_config_update(
+                self,
+                AgentConfigUpdate::ServiceTier(
+                    state
+                        .session_configuration
+                        .step_settings
+                        .service_tier
+                        .clone(),
+                ),
+            );
+        }
+        let host_acceptance = if root_service_tier_changed || explicit_service_tier {
+            state.service_tier_acceptance.clone()
+        } else {
+            None
+        };
+        let new_config = notify_config_contributors
+            .then(|| Self::build_effective_session_config(&state.session_configuration));
+        let commit = SessionSettingsCommit {
+            configuration: state.session_configuration.clone(),
+            snapshot: state
+                .session_configuration
+                .thread_settings_snapshot(&state.session_configuration.environments),
+            published_context_view,
+            published_captured_revision,
+            host_acceptance,
+        };
+        Ok(Some(Box::new(LockedSettingsCommit {
+            commit,
+            previous_config,
+            new_config,
+            refresh_network_proxy,
+            mcp_inputs_changed,
+            windows_sandbox_changed,
+            credential_masking_warning,
+        })))
+    }
+
     /// Evaluates the caller's synchronous predicate against the current configuration
     /// and validated candidate under the same state lock used for publication.
     /// This prevents a stale admission decision. Rejection has no settings or runtime
@@ -2608,122 +2755,50 @@ impl Session {
     /// other locks, or call back into `Session`.
     ///
     /// Returns any host receipt for the caller to await when it needs acknowledgment.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "active-turn context-settings publication must remain atomic with session state commit"
+    )]
     async fn update_settings_if(
         &self,
         updates: SessionSettingsUpdate,
         should_commit: impl FnOnce(&SessionConfiguration, &SessionConfiguration) -> bool + Send,
     ) -> ConstraintResult<Option<SessionSettingsCommit>> {
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
-        let windows_sandbox_changed;
-        let (
+        let touches_context_settings =
+            updates.context_settings.is_some() || updates.restored_context_settings.is_some();
+        let Some(locked_commit) = (if touches_context_settings {
+            // Match capture_step_context and apply_turn_settings: active_turn before state.
+            let active_turn = self.active_turn.lock().await;
+            let mut state = self.state.lock().await;
+            self.commit_settings_locked(
+                &mut state,
+                active_turn.as_ref(),
+                &updates,
+                should_commit,
+                notify_config_contributors,
+            )?
+        } else {
+            let mut state = self.state.lock().await;
+            self.commit_settings_locked(
+                &mut state,
+                /*active_turn*/ None,
+                &updates,
+                should_commit,
+                notify_config_contributors,
+            )?
+        }) else {
+            return Ok(None);
+        };
+        let LockedSettingsCommit {
             commit,
             previous_config,
             new_config,
             refresh_network_proxy,
             mcp_inputs_changed,
+            windows_sandbox_changed,
             credential_masking_warning,
-        ) = {
-            let mut state = self.state.lock().await;
-            let mut updated =
-                match self.apply_session_settings(&state.session_configuration, &updates) {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        warn!("rejected session settings update: {err}");
-                        return Err(err);
-                    }
-                };
-
-            if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
-                model_catalog_settings::normalize(&mut updated.step_settings, &catalog);
-            }
-
-            if !should_commit(&state.session_configuration, &updated) {
-                return Ok(None);
-            }
-
-            let credential_masking_warning = updated
-                .original_config_do_not_use
-                .credential_masking_warning(&updated.permission_profile())
-                .filter(|warning| {
-                    Some(*warning)
-                        != state
-                            .session_configuration
-                            .original_config_do_not_use
-                            .credential_masking_warning(
-                                &state.session_configuration.permission_profile(),
-                            )
-                });
-            let previous_config = notify_config_contributors
-                .then(|| Self::build_effective_session_config(&state.session_configuration));
-            let current = &state.session_configuration;
-            let refresh_network_proxy = current.permission_profile()
-                != updated.permission_profile()
-                || current.original_config_do_not_use.permissions.network
-                    != updated.original_config_do_not_use.permissions.network;
-            let root_service_tier_changed = updated.parent_thread_id.is_none()
-                && state.session_configuration.step_settings.service_tier
-                    != updated.step_settings.service_tier;
-            let mcp_inputs_changed = self.mcp_inputs_differ(&state.session_configuration, &updated);
-            if mcp_inputs_changed {
-                self.mark_mcp_runtime_dirty(McpRefreshReason::SessionMcpInputsChanged);
-            }
-            // Save new environment defaults for future turns. The running turn keeps its own.
-            windows_sandbox_changed =
-                state.session_configuration.windows_sandbox_level != updated.windows_sandbox_level;
-            self.services
-                .turn_environments
-                .set_configured_thread_defaults(updated.inferred_environment_config());
-            if updated.environments != state.session_configuration.environments {
-                self.services
-                    .turn_environments
-                    .update_configured_selections(&updated.environments);
-            }
-            state.session_configuration = updated;
-            let explicit_service_tier = updates.step_settings.service_tier.is_some();
-            let retry_failed_handoff = updates.host_acceptance_in_reply
-                && explicit_service_tier
-                && state
-                    .service_tier_acceptance
-                    .as_ref()
-                    .and_then(futures::future::Shared::peek)
-                    .is_some_and(Result::is_err);
-            if (root_service_tier_changed || retry_failed_handoff)
-                && !state.shared_service_tier_pending
-            {
-                state.service_tier_acceptance = crate::agent::host::propagate_config_update(
-                    self,
-                    AgentConfigUpdate::ServiceTier(
-                        state
-                            .session_configuration
-                            .step_settings
-                            .service_tier
-                            .clone(),
-                    ),
-                );
-            }
-            let host_acceptance = if root_service_tier_changed || explicit_service_tier {
-                state.service_tier_acceptance.clone()
-            } else {
-                None
-            };
-            let new_config = notify_config_contributors
-                .then(|| Self::build_effective_session_config(&state.session_configuration));
-            let commit = SessionSettingsCommit {
-                configuration: state.session_configuration.clone(),
-                snapshot: state
-                    .session_configuration
-                    .thread_settings_snapshot(&state.session_configuration.environments),
-                host_acceptance,
-            };
-            (
-                commit,
-                previous_config,
-                new_config,
-                refresh_network_proxy,
-                mcp_inputs_changed,
-                credential_masking_warning,
-            )
-        };
+        } = *locked_commit;
         if windows_sandbox_changed {
             crate::windows_sandbox::log_windows_sandbox_change(
                 commit.configuration.codex_home.as_path(),
@@ -2766,18 +2841,21 @@ impl Session {
     }
 
     pub(crate) async fn selected_model_info(&self) -> Arc<ModelInfo> {
-        let (settings, overrides) = {
-            let state = self.state.lock().await;
-            let config = &state.session_configuration;
-            (
-                Arc::clone(&config.step_settings),
-                config.model_info_overrides.clone(),
-            )
-        };
-        settings
+        let configuration = self.state.lock().await.session_configuration.clone();
+        let mut overrides = configuration.model_info_overrides.clone();
+        overrides.auto_compact_token_limit = None;
+        let catalog_model = configuration
+            .step_settings
             .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
-            .await
-            .model
+            .await;
+        context_settings::resolve(
+            &configuration.original_config_do_not_use,
+            &configuration.context_settings,
+            &catalog_model,
+            context_settings::ContextSettingsTarget::from(&configuration.session_source),
+        )
+        .0
+        .model
     }
 
     pub(crate) async fn configured_snapshot(&self) -> ThreadConfigSnapshot {
@@ -5271,6 +5349,10 @@ impl Session {
                 .await?;
             let state = self.state.lock().or_cancel(cancellation_token).await?;
             let settings = turn_context.next_step_settings.load_full();
+            turn_context.last_captured_context_settings_revision.store(
+                settings.context_settings_revision,
+                std::sync::atomic::Ordering::Release,
+            );
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
             (
@@ -5296,9 +5378,11 @@ impl Session {
                     Arc::clone(&settings.model_info),
                     &self.features,
                 );
+                inherited_settings.catalog_model_info = Arc::clone(&settings.catalog_model_info);
                 inherited_settings.context_settings = settings.context_settings.clone();
                 inherited_settings.context_baseline = settings.context_baseline.clone();
                 inherited_settings.context_selection = settings.context_selection.clone();
+                inherited_settings.context_settings_revision = settings.context_settings_revision;
                 inherited_settings.mcp_approvals_reviewer_override =
                     settings.mcp_approvals_reviewer_override;
                 settings = Arc::new(inherited_settings);
@@ -7052,7 +7136,10 @@ impl Session {
                             input_item_count,
                         );
                         if matches!(
-                            turn_context.config.model_auto_compact_token_limit_scope,
+                            turn_context
+                                .next_step_settings
+                                .load()
+                                .effective_compaction_scope(&turn_context.config),
                             AutoCompactTokenLimitScope::BodyAfterPrefix
                         ) {
                             state.ensure_auto_compact_window_server_prefill_from_usage(token_usage);

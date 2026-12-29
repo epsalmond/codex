@@ -5053,3 +5053,32 @@ async fn wake_mode_idle_delay_guard_predicate_respects_wake_and_polling_modes() 
     .await;
     assert_eq!(review_subagent, Some(false));
 }
+
+#[tokio::test]
+async fn context_settings_self_tools_are_available_even_when_collaboration_is_disabled() {
+    let direct = probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::Disabled;
+    })
+    .await;
+    direct.assert_visible_contains(&["get_context_settings", "update_context_settings"]);
+    direct.assert_registered_contains(&["get_context_settings", "update_context_settings"]);
+
+    let code_mode_only = probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::Disabled;
+        set_features(turn, &[Feature::CodeModeOnly]);
+    })
+    .await;
+    code_mode_only.assert_registered_contains(&["get_context_settings", "update_context_settings"]);
+    assert!(
+        code_mode_only
+            .code_mode_tool_names
+            .values()
+            .any(|name| *name == ToolName::plain("get_context_settings"))
+    );
+    assert!(
+        code_mode_only
+            .code_mode_tool_names
+            .values()
+            .any(|name| *name == ToolName::plain("update_context_settings"))
+    );
+}

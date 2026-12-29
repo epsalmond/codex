@@ -717,12 +717,19 @@ enabled = false
 
 ## Thread context selections
 
-The core thread-settings contract now accepts a sparse
-`ContextSettingsUpdate::Patch { overrides }` or named `Reset`. This stage adds
-storage, policy readback and application to subsequent turns. Self tools, new
-operator update fields, `/context`, and updates to the next request within an
-already running turn are subsequent stages (#129/#131). An accepted write does
-not run Shake or compaction. Existing captured turns retain their settings.
+Every agent can inspect and tune its own automatic context settings through
+built-in self tools (`get_context_settings` and `update_context_settings`),
+available even when multi-agent collaboration is disabled. Operator clients
+share the same backend through app-server v2 (`thread/contextSettings/read`,
+`thread/settings/update`'s `contextSettings` field, and
+`ThreadSettings.contextSettings` on `thread/settings/updated`). Descendant
+target controls (#128) and the `/context` TUI screen (#131) build on this
+backend in later stages. An accepted write updates thread defaults and the next
+uncaptured request boundary without starting a turn, running Shake or
+compaction, clearing `last_started_turn_id`, or superseding an active
+assignment or automatic continuation. Already-captured in-flight requests
+retain their settings, and ongoing tool, MCP, Code Mode, and environment
+bindings remain intact.
 
 | Thread field | Values and baseline |
 | --- | --- |
@@ -735,12 +742,95 @@ not run Shake or compaction. Existing captured turns retain their settings.
 | `post_turn_compaction_percent` | 0–100 percent of usable full model window; baseline zero. Zero disables the post-turn trigger, as in startup configuration. |
 | `child_reduction_enabled`, `child_reduction_threshold_tokens` | Boolean and positive tokens; configured baseline enabled at 272,000, bounded by a smaller usable model window. |
 
+### Self tools and v2 contract
+
+Self identity is derived strictly from the trusted `ToolInvocation.session`
+(the self tools accept no target parameter). Model-facing outputs and errors
+are bounded to at most 4,096 UTF-8 bytes and 768 approximate tokens, with no
+history content, family/provider maps, implicit wakes, or polling.
+
+- `get_context_settings`: takes `{}` (unknown fields are rejected). Returns
+  `applies_at: "next_uncaptured_request"`, `snapshot`
+  (`published_revision`, `captured_revision`, `pending_next_request`),
+  `policy` (`requested`, `baseline`, `effective`, `model`,
+  `model_provider_id`, window bases, effective thresholds, and inherited child
+  default/cap), and `usage` (read strictly from `context_usage_snapshot`, or
+  `null` when no observation has been captured).
+- `update_context_settings`: accepts either `{"reset": true}` alone to clear
+  this thread's overrides and restore its configured or inherited baseline, or
+  any non-empty subset of the nine fields above. Unknown fields, explicit
+  `null` field values, combining `reset: true` with override fields, empty
+  patches, and out-of-range numeric values are rejected atomically with no
+  partial writes.
+
+Bounded self-tool update example:
+
+```json
+{
+  "shake_threshold": { "type": "percent", "percent": 50 },
+  "post_turn_compaction_percent": 75
+}
+```
+
+Bounded self-tool readback shape:
+
+```json
+{
+  "applies_at": "next_uncaptured_request",
+  "snapshot": {
+    "published_revision": 2,
+    "captured_revision": 1,
+    "pending_next_request": true
+  },
+  "policy": {
+    "model": "gpt-5.6-sol",
+    "model_provider_id": "openai",
+    "resolved_context_window": 272000,
+    "usable_context_window": 258400,
+    "shake_threshold_tokens": 136000,
+    "compaction_scope_token_limit": 244800
+  },
+  "usage": null
+}
+```
+
+When a write runs inside an active request, `published_revision` advances while
+`captured_revision` remains on the revision captured by the in-flight request,
+so `pending_next_request` is `true` until the next uncaptured request boundary
+captures the new `ResolvedStepSettings` snapshot (including refreshed
+compaction-dependent model metadata). Automatic Shake, scoped compaction
+limits, prepared child admission, post-turn compaction decisions, context
+observations, and new-child spawn overlays all read that coherent captured
+selection.
+
+Operator v2 clients use the same serialized settings backend:
+
+- `thread/contextSettings/read` (`{"threadId": "..."}`) returns
+  `{appliesAt, snapshot, usage}` without preparing a request or mutating
+  observation timestamps.
+- `thread/settings/update` accepts optional `contextSettings`:
+  `{"type": "patch", "overrides": { ...camelCase fields... }}` or
+  `{"type": "reset"}`. Accepted updates publish to `ThreadSettings.contextSettings`
+  on `thread/settings/updated`.
+
+### Capture freshness, safeguards, and persistence
+
+`get_context_settings`, `thread/contextSettings/read`, and
+`CodexThread::context_settings_snapshot()` read existing captured policy and
+`context_usage_snapshot` without preparing a request or changing history,
+artifact files, observation timestamps, or the Shake seal watermark. Policy
+readback reflects the latest published selection, whereas `usage` describes the
+most recent captured request (possibly an earlier model/request) and remains
+`null`/unavailable when no observation exists, including on legacy rollouts.
+
 Shake percentages use the resolved raw model window. Shake token triggers are
 bounded by a known raw window and any internal child cap. Total compaction
 retains the model's 90% upper bound; BodyAfterPrefix retains its configured body
-limit. Full prepared-request admission remains independent and uses the usable
-model window. Provider/family maps and cache TTL remain startup configuration,
-not thread controls; the internal Shake maximum is not exposed as a setter.
+limit. Full prepared-request admission remains independent and enforces the
+usable model window even when optional early triggers (such as auto-Shake or
+`child_reduction_enabled`) are disabled. Provider/family maps and cache TTL
+remain startup configuration, not thread controls; the internal Shake maximum
+is not exposed as a setter.
 
 Omitted fields preserve the current selection. Reset removes this thread's
 choices and recovers the configured/inherited baseline. Explicit ModelDefault
@@ -751,12 +841,13 @@ effective values, the selected model/provider and both window bases. It does
 not prepare a request or refresh usage observations. A root's child threshold
 is a descendant default; only children report an inherited active cap.
 
-New children inherit the invoking step's sparse choices, then resolve them
-against their final selected model. The original compaction and internal Shake
-limits survive the inherited minimum clamp, nesting and saved state. Raising a
-child threshold or disabling its reduction clamp can therefore recover those
-limits. Reset restores its inherited choices. Mandatory usable model-window
-admission and ephemeral-thread recovery restrictions still apply.
+New children inherit the invoking step's sparse choices and unprojected
+startup baseline, then resolve them against their final selected model. The
+original compaction and internal Shake limits survive the inherited minimum
+clamp, nesting and saved state. Raising a child threshold or disabling its
+reduction clamp can therefore recover those limits. Reset restores its
+inherited choices. Mandatory usable model-window admission and ephemeral-thread
+recovery restrictions still apply.
 
 For example, with a raw 400,000-token window, a thread Shake override of 50%
 selects 200,000 tokens. A child threshold of 120,000 caps that child at 120,000;

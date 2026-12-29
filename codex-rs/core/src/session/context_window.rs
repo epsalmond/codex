@@ -1,4 +1,5 @@
 use super::session::Session;
+use super::step_settings::ResolvedStepSettings;
 use super::turn_context::TurnContext;
 use crate::config::Config;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
@@ -54,14 +55,33 @@ fn tokens_remaining(limit: Option<i64>, used: i64) -> Option<i64> {
     limit.map(|limit| limit.saturating_sub(used).max(0))
 }
 
+#[cfg(test)]
 pub(crate) async fn context_window_token_status(
     sess: &Session,
     turn_context: &TurnContext,
 ) -> ContextWindowTokenStatus {
-    context_window_token_status_with_config(
+    let settings = turn_context.next_step_settings.load_full();
+    context_window_token_status_for_settings(sess, turn_context, settings.as_ref()).await
+}
+
+pub(crate) async fn context_window_token_status_for_settings(
+    sess: &Session,
+    turn_context: &TurnContext,
+    settings: &ResolvedStepSettings,
+) -> ContextWindowTokenStatus {
+    let model_info = settings.model_info.as_ref();
+    let token_budget = super::token_budget::resolve_token_budget(
+        turn_context.configured_token_budget.as_ref(),
+        turn_context.use_model_token_budget_defaults,
+        model_info,
+    );
+    context_window_token_status_inner(
         sess,
-        turn_context.config.as_ref(),
-        turn_context.model_info().as_ref(),
+        settings.effective_compaction_scope(&turn_context.config),
+        settings.compaction_scope_token_limit(&turn_context.config),
+        settings.effective_post_turn_compaction_percent(&turn_context.config),
+        token_budget.as_ref(),
+        model_info,
     )
     .await
 }
@@ -109,23 +129,40 @@ async fn context_window_token_status_with_config(
     config: &Config,
     model_info: &ModelInfo,
 ) -> ContextWindowTokenStatus {
+    context_window_token_status_inner(
+        sess,
+        config.model_auto_compact_token_limit_scope,
+        auto_compact_scope_limit(config, model_info),
+        config.model_post_turn_compact_threshold_percent,
+        config.token_budget.as_ref(),
+        model_info,
+    )
+    .await
+}
+
+async fn context_window_token_status_inner(
+    sess: &Session,
+    compaction_scope: AutoCompactTokenLimitScope,
+    auto_compact_scope_limit: Option<i64>,
+    post_turn_percent: u8,
+    token_budget: Option<&crate::config::TokenBudgetConfig>,
+    model_info: &ModelInfo,
+) -> ContextWindowTokenStatus {
     let state = sess.state.lock().await;
     let active_context_tokens = state.get_total_token_usage();
 
-    let auto_compact_scope_limit = auto_compact_scope_limit(config, model_info);
     // Count either the full active context or only the tokens added after the initial prefix.
-    let (auto_compact_scope_tokens, auto_compact_window_prefill_tokens) =
-        match config.model_auto_compact_token_limit_scope {
-            AutoCompactTokenLimitScope::Total => (active_context_tokens, None),
-            AutoCompactTokenLimitScope::BodyAfterPrefix => {
-                let window = state.auto_compact_window_snapshot();
-                let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
-                (
-                    active_context_tokens.saturating_sub(baseline),
-                    window.prefill_input_tokens,
-                )
-            }
-        };
+    let (auto_compact_scope_tokens, auto_compact_window_prefill_tokens) = match compaction_scope {
+        AutoCompactTokenLimitScope::Total => (active_context_tokens, None),
+        AutoCompactTokenLimitScope::BodyAfterPrefix => {
+            let window = state.auto_compact_window_snapshot();
+            let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
+            (
+                active_context_tokens.saturating_sub(baseline),
+                window.prefill_input_tokens,
+            )
+        }
+    };
 
     // The model's full context window is a hard cap, independent of the auto-compaction scope.
     let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {
@@ -142,10 +179,8 @@ async fn context_window_token_status_with_config(
     .min();
 
     // Only reserve the fallback buffer when there is a fallback prompt to use it.
-    let auto_compact_fallback_buffer_tokens = config
-        .token_budget
-        .as_ref()
-        .map_or(0, crate::config::TokenBudgetConfig::fallback_buffer_tokens);
+    let auto_compact_fallback_buffer_tokens =
+        token_budget.map_or(0, crate::config::TokenBudgetConfig::fallback_buffer_tokens);
     let buffered_auto_compact_limit = auto_compact_scope_limit
         .map(|limit| limit.saturating_add(auto_compact_fallback_buffer_tokens));
 
@@ -155,7 +190,6 @@ async fn context_window_token_status_with_config(
     let token_limit_reached = buffered_auto_compact_limit
         .is_some_and(|limit| auto_compact_scope_tokens >= limit)
         || full_context_window_limit_reached;
-    let post_turn_percent = config.model_post_turn_compact_threshold_percent;
     let turn_end_compaction_threshold_reached = post_turn_percent > 0
         && (token_limit_reached
             || full_context_window_limit.is_some_and(|limit| {

@@ -295,6 +295,7 @@ pub(super) mod tests {
             },
             multi_agent_mode: Default::default(),
             personality: None,
+            context_settings: None,
         }
     }
 

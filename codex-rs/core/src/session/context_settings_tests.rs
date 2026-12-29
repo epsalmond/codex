@@ -473,3 +473,175 @@ async fn review_retains_captured_context_selection_and_model_limit(
         .abort_all_tasks(codex_protocol::protocol::TurnAbortReason::Interrupted)
         .await;
 }
+
+#[tokio::test]
+async fn live_context_update_refreshes_next_step_metadata_and_auto_shake_while_captured_stays_immutable()
+ {
+    let (session, _) = make_session_and_context().await;
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.session_source = SessionSource::SubAgent(
+            codex_protocol::protocol::SubAgentSource::Other("live-child".into()),
+        );
+        let config = Arc::make_mut(&mut state.session_configuration.original_config_do_not_use);
+        config.model_context_window = Some(200_000);
+        config.model_auto_compact_token_limit = Some(90_000);
+        config.subagent_context_reduction.enabled = true;
+        config.subagent_context_reduction.threshold_tokens = 30_000;
+        state.session_configuration.context_settings.inherited = Some(configured_baseline(config));
+    }
+    let turn = session.new_default_turn().await;
+    let captured_before = turn.next_step_settings.load_full();
+    assert_eq!(
+        captured_before.compaction_scope_token_limit(&turn.config),
+        Some(30_000)
+    );
+    assert_eq!(
+        auto_shake_config(&turn, &captured_before).max_threshold_tokens,
+        Some(30_000)
+    );
+    let session = Arc::new(session);
+    let finish = Arc::new(tokio::sync::Notify::new());
+    session
+        .spawn_task(
+            Arc::clone(&turn),
+            Vec::new(),
+            super::super::tests::HeldStepTask {
+                kind: crate::state::TaskKind::Regular,
+                finish: Arc::clone(&finish),
+            },
+        )
+        .await;
+
+    // Raise child cap mid-turn: next_step_settings and auto_shake recover toward 70_000 while captured stays at 30_000.
+    session
+        .update_settings(super::super::session::SessionSettingsUpdate {
+            context_settings: Some(ContextSettingsUpdate::Patch {
+                overrides: ContextSettingsOverrides {
+                    child_reduction_threshold_tokens: Some(70_000),
+                    post_turn_compaction_percent: Some(65),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("live raise");
+    let raised = turn.next_step_settings.load_full();
+    assert_eq!(
+        captured_before.compaction_scope_token_limit(&turn.config),
+        Some(30_000)
+    );
+    assert_eq!(
+        raised.compaction_scope_token_limit(&turn.config),
+        Some(70_000)
+    );
+    assert_eq!(raised.model_info.auto_compact_token_limit, Some(70_000));
+    assert_eq!(
+        raised.effective_post_turn_compaction_percent(&turn.config),
+        65
+    );
+    assert_eq!(
+        auto_shake_config(&turn, &raised).max_threshold_tokens,
+        Some(70_000)
+    );
+    assert_eq!(
+        raised.context_settings_revision,
+        captured_before.context_settings_revision + 1
+    );
+
+    // Disable child cap mid-turn: recovers original 90_000 compaction limit and removes child cap from auto_shake.
+    session
+        .update_settings(super::super::session::SessionSettingsUpdate {
+            context_settings: Some(ContextSettingsUpdate::Patch {
+                overrides: ContextSettingsOverrides {
+                    child_reduction_enabled: Some(false),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("live disable");
+    let disabled = turn.next_step_settings.load_full();
+    assert_eq!(
+        disabled.compaction_scope_token_limit(&turn.config),
+        Some(90_000)
+    );
+    assert_eq!(disabled.model_info.auto_compact_token_limit, Some(90_000));
+    assert_eq!(
+        auto_shake_config(&turn, &disabled).max_threshold_tokens,
+        None
+    );
+    assert_eq!(
+        session.selected_model_info().await.auto_compact_token_limit,
+        Some(90_000)
+    );
+
+    // Reset restores inherited 30_000 cap.
+    session
+        .update_settings(super::super::session::SessionSettingsUpdate {
+            context_settings: Some(ContextSettingsUpdate::Reset),
+            ..Default::default()
+        })
+        .await
+        .expect("live reset");
+    let reset = turn.next_step_settings.load_full();
+    assert_eq!(
+        reset.compaction_scope_token_limit(&turn.config),
+        Some(30_000)
+    );
+    assert_eq!(reset.model_info.auto_compact_token_limit, Some(30_000));
+    assert_eq!(
+        reset.effective_post_turn_compaction_percent(&turn.config),
+        0
+    );
+    assert_eq!(
+        auto_shake_config(&turn, &reset).max_threshold_tokens,
+        Some(30_000)
+    );
+    finish.notify_waiters();
+}
+
+#[tokio::test]
+async fn root_spawn_inherit_from_baseline_ignores_stale_projected_turn_config() {
+    let (_, turn) = make_session_and_context().await;
+    let mut baseline = (*turn.config).clone();
+    baseline.model_auto_compact_token_limit = Some(80_000);
+    baseline.subagent_context_reduction.threshold_tokens = 200_000;
+
+    let mut projected_turn_config = baseline.clone();
+    let old_override = ContextSettingsState {
+        overrides: ContextSettingsOverrides {
+            compaction_threshold: Some(CompactionThreshold::Tokens { tokens: 25_000 }),
+            ..Default::default()
+        },
+        inherited: None,
+    };
+    project(
+        &mut projected_turn_config,
+        &old_override,
+        ContextSettingsTarget::Root,
+    );
+    assert_eq!(
+        projected_turn_config.model_auto_compact_token_limit,
+        Some(25_000)
+    );
+
+    // After a mid-turn Reset, spawning a child must inherit baseline's 80_000 rather than turn.config's stale 25_000.
+    let mut child_config = projected_turn_config;
+    inherit_from_baseline(
+        &mut child_config,
+        Some(&baseline),
+        &ContextSettingsState::default(),
+    );
+    assert_eq!(child_config.model_auto_compact_token_limit, Some(80_000));
+    assert_eq!(
+        child_config
+            .context_settings
+            .as_ref()
+            .and_then(|state| state.inherited.as_ref())
+            .and_then(|basis| basis.compaction_token_limit),
+        Some(80_000)
+    );
+}
