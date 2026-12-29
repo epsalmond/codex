@@ -2775,6 +2775,31 @@
           "type": "object"
         },
         {
+          "description": "Read a thread's current automatic context settings, published/captured revision, and most recent captured usage snapshot without preparing a request.",
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
+                "thread/contextSettings/read"
+              ],
+              "title": "Thread/contextSettings/readRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ThreadContextSettingsReadParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Thread/contextSettings/readRequest",
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "$ref": "#/definitions/RequestId"
@@ -22195,6 +22220,47 @@
       "title": "ThreadCompactStartResponse",
       "type": "object"
     },
+    "ThreadCompactionThreshold": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "modelDefault"
+              ],
+              "title": "ModelDefaultThreadCompactionThresholdType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "ModelDefaultThreadCompactionThreshold",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tokens": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "tokens"
+              ],
+              "title": "TokensThreadCompactionThresholdType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tokens",
+            "type"
+          ],
+          "title": "TokensThreadCompactionThreshold",
+          "type": "object"
+        }
+      ]
+    },
     "ThreadContextReduction": {
       "properties": {
         "afterTokens": {
@@ -22232,6 +22298,322 @@
         "cancelled"
       ],
       "type": "string"
+    },
+    "ThreadContextSettingsOverrides": {
+      "additionalProperties": false,
+      "description": "Sparse automatic context settings patch for `thread/settings/update`.",
+      "properties": {
+        "childReductionEnabled": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "childReductionThresholdTokens": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "compactionScope": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AutoCompactTokenLimitScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "compactionThreshold": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadCompactionThreshold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "postTurnCompactionPercent": {
+          "default": null,
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shakeColdResume": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shakeMinElidablePercent": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shakeMinSavingsTokens": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shakeThreshold": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadShakeThreshold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "ThreadContextSettingsReadParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "title": "ThreadContextSettingsReadParams",
+      "type": "object"
+    },
+    "ThreadContextSettingsReadResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "appliesAt": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/definitions/ThreadContextSettingsSnapshot"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadContextUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "appliesAt",
+        "snapshot"
+      ],
+      "title": "ThreadContextSettingsReadResponse",
+      "type": "object"
+    },
+    "ThreadContextSettingsSnapshot": {
+      "description": "Policy and application-state snapshot distinguishing publication from capture.",
+      "properties": {
+        "capturedRevision": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pendingNextRequest": {
+          "type": "boolean"
+        },
+        "policy": {
+          "$ref": "#/definitions/ThreadContextSettingsView"
+        },
+        "publishedRevision": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pendingNextRequest",
+        "policy",
+        "publishedRevision"
+      ],
+      "type": "object"
+    },
+    "ThreadContextSettingsUpdate": {
+      "description": "Sparse patch or named reset applied to automatic context settings for future requests.",
+      "oneOf": [
+        {
+          "properties": {
+            "overrides": {
+              "$ref": "#/definitions/ThreadContextSettingsOverrides"
+            },
+            "type": {
+              "enum": [
+                "patch"
+              ],
+              "title": "PatchThreadContextSettingsUpdateType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "overrides",
+            "type"
+          ],
+          "title": "PatchThreadContextSettingsUpdate",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "reset"
+              ],
+              "title": "ResetThreadContextSettingsUpdateType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "ResetThreadContextSettingsUpdate",
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadContextSettingsValues": {
+      "properties": {
+        "childReductionEnabled": {
+          "type": "boolean"
+        },
+        "childReductionThresholdTokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "compactionScope": {
+          "$ref": "#/definitions/AutoCompactTokenLimitScope"
+        },
+        "compactionThreshold": {
+          "$ref": "#/definitions/ThreadCompactionThreshold"
+        },
+        "postTurnCompactionPercent": {
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "shakeColdResume": {
+          "type": "boolean"
+        },
+        "shakeMinElidablePercent": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "shakeMinSavingsTokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "shakeThreshold": {
+          "$ref": "#/definitions/ThreadShakeThreshold"
+        }
+      },
+      "required": [
+        "childReductionEnabled",
+        "childReductionThresholdTokens",
+        "compactionScope",
+        "compactionThreshold",
+        "postTurnCompactionPercent",
+        "shakeColdResume",
+        "shakeMinElidablePercent",
+        "shakeMinSavingsTokens",
+        "shakeThreshold"
+      ],
+      "type": "object"
+    },
+    "ThreadContextSettingsView": {
+      "description": "Bounded policy readback for one thread's automatic context controls.",
+      "properties": {
+        "baseline": {
+          "$ref": "#/definitions/ThreadContextSettingsValues"
+        },
+        "compactionScopeTokenLimit": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "effective": {
+          "$ref": "#/definitions/ThreadContextSettingsValues"
+        },
+        "inheritedChildActiveCap": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "inheritedChildDefaultTokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "modelProviderId": {
+          "type": "string"
+        },
+        "requested": {
+          "$ref": "#/definitions/ThreadContextSettingsOverrides"
+        },
+        "resolvedContextWindow": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shakeThresholdTokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "usableContextWindow": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "baseline",
+        "effective",
+        "model",
+        "modelProviderId",
+        "requested"
+      ],
+      "type": "object"
     },
     "ThreadContextTokenBasis": {
       "enum": [
@@ -25939,6 +26321,17 @@
         "collaborationMode": {
           "$ref": "#/definitions/CollaborationMode"
         },
+        "contextSettings": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadContextSettingsSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Current automatic context settings policy and published/captured revision state."
+        },
         "cwd": {
           "$ref": "#/definitions/AbsolutePathBuf"
         },
@@ -26085,6 +26478,68 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "ThreadShakeStartResponse",
       "type": "object"
+    },
+    "ThreadShakeThreshold": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "off"
+              ],
+              "title": "OffThreadShakeThresholdType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "OffThreadShakeThreshold",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "percent": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "percent"
+              ],
+              "title": "PercentThreadShakeThresholdType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "percent",
+            "type"
+          ],
+          "title": "PercentThreadShakeThreshold",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tokens": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "tokens"
+              ],
+              "title": "TokensThreadShakeThresholdType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tokens",
+            "type"
+          ],
+          "title": "TokensThreadShakeThreshold",
+          "type": "object"
+        }
+      ]
     },
     "ThreadShellCommandParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",

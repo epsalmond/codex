@@ -56,6 +56,11 @@ pub(crate) struct ResolvedStepSettings {
     pub(crate) context_baseline: Option<Arc<Config>>,
     pub(crate) context_settings: Option<Arc<codex_protocol::context_settings::ContextSettingsView>>,
     pub(crate) context_selection: codex_protocol::context_settings::ContextSettingsState,
+    /// Monotonic revision identifying this captured context-settings publication.
+    pub(crate) context_settings_revision: u64,
+    /// Catalog model resolved before per-thread compaction overrides, so live raises/resets
+    /// can recompute resolved model metadata synchronously without losing catalog defaults.
+    pub(crate) catalog_model_info: Arc<CatalogModel>,
     /// Inputs for later sparse patches. Unset defaults and unsupported requested
     /// tiers must not be reconstructed from the effective values below.
     selected: Arc<StepSettings>,
@@ -93,12 +98,87 @@ impl ResolvedStepSettings {
             context_baseline: None,
             context_settings: None,
             context_selection: Default::default(),
+            context_settings_revision: 1,
+            catalog_model_info: Arc::clone(&model_info),
             selected,
             model_info,
             reasoning_summary,
             service_tier,
             mcp_approvals_reviewer_override: None,
         }
+    }
+
+    /// Re-resolves context settings and compaction-dependent model metadata against the
+    /// retained catalog model without disturbing MCP, tools, Code Mode, or environments.
+    pub(crate) fn with_context_settings(
+        &self,
+        fallback_config: &Config,
+        selection: codex_protocol::context_settings::ContextSettingsState,
+        revision: u64,
+        target: super::context_settings::ContextSettingsTarget,
+    ) -> Self {
+        let baseline = self.context_baseline.as_deref().unwrap_or(fallback_config);
+        let (model, view) = super::context_settings::resolve(
+            baseline,
+            &selection,
+            &self.catalog_model_info,
+            target,
+        );
+        let mut next = self.clone();
+        next.model_info = Arc::new(model);
+        next.context_settings = Some(Arc::new(view));
+        next.context_selection = selection;
+        next.context_settings_revision = revision;
+        next
+    }
+
+    pub(crate) fn effective_compaction_scope(
+        &self,
+        fallback: &Config,
+    ) -> codex_protocol::config_types::AutoCompactTokenLimitScope {
+        self.context_settings
+            .as_ref()
+            .map_or(fallback.model_auto_compact_token_limit_scope, |view| {
+                view.effective.compaction_scope
+            })
+    }
+
+    pub(crate) fn compaction_scope_token_limit(&self, fallback: &Config) -> Option<i64> {
+        self.context_settings.as_ref().map_or_else(
+            || super::context_window::auto_compact_scope_limit(fallback, &self.model_info),
+            |view| view.compaction_scope_token_limit,
+        )
+    }
+
+    pub(crate) fn effective_post_turn_compaction_percent(&self, fallback: &Config) -> u8 {
+        self.context_settings
+            .as_ref()
+            .map_or(fallback.model_post_turn_compact_threshold_percent, |view| {
+                view.effective.post_turn_compaction_percent
+            })
+    }
+
+    pub(crate) fn effective_child_reduction_enabled(&self, fallback: &Config) -> bool {
+        self.context_settings
+            .as_ref()
+            .map_or(fallback.subagent_context_reduction.enabled, |view| {
+                view.effective.child_reduction_enabled
+            })
+    }
+
+    pub(crate) fn effective_child_reduction_threshold_tokens(&self, fallback: &Config) -> i64 {
+        self.context_settings.as_ref().map_or_else(
+            || {
+                i64::try_from(fallback.subagent_context_reduction.threshold_tokens)
+                    .unwrap_or(i64::MAX)
+            },
+            |view| view.effective.child_reduction_threshold_tokens,
+        )
+    }
+
+    pub(crate) fn effective_child_reduction_limit(&self, fallback: &Config) -> Option<i64> {
+        self.effective_child_reduction_enabled(fallback)
+            .then(|| self.effective_child_reduction_threshold_tokens(fallback))
     }
 
     pub(crate) fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
@@ -174,13 +254,17 @@ impl ResolvedStepSettings {
         features: &Features,
     ) -> ConstraintResult<Self> {
         let selected = self.selected.apply(update, constraints)?;
-        let model_info =
-            if selected.collaboration_mode.model() == self.selected.collaboration_mode.model() {
-                Arc::clone(&self.model_info)
-            } else {
-                Arc::new(selected.resolve_model_info(models_manager, overrides).await)
-            };
+        let model_changed =
+            selected.collaboration_mode.model() != self.selected.collaboration_mode.model();
+        let model_info = if !model_changed {
+            Arc::clone(&self.model_info)
+        } else {
+            Arc::new(selected.resolve_model_info(models_manager, overrides).await)
+        };
         let mut next = Self::new(Arc::new(selected), model_info, features);
+        if !model_changed {
+            next.catalog_model_info = Arc::clone(&self.catalog_model_info);
+        }
         next.context_settings = self
             .context_settings
             .as_ref()
@@ -188,6 +272,7 @@ impl ResolvedStepSettings {
             .cloned();
         next.context_baseline = self.context_baseline.clone();
         next.context_selection = self.context_selection.clone();
+        next.context_settings_revision = self.context_settings_revision;
         next.mcp_approvals_reviewer_override = update
             .approvals_reviewer
             .or(self.mcp_approvals_reviewer_override);

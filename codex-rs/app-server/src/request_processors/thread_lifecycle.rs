@@ -445,7 +445,10 @@ async fn start_listener(
         .multi_agent_version()
         .is_some_and(MultiAgentVersion::uses_v2_runtime)
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
-    let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot).ok();
+    let mut thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot).ok();
+    if let Some(baseline) = &mut thread_settings_baseline {
+        baseline.context_settings = Some(conversation.context_settings_snapshot().await.into());
+    }
     let thread_state = Arc::clone(listener_state.state());
     let (mut listener_command_rx, listener_generation, mut unloading_state, attached) = {
         let (created, connection_ids, raw_events_enabled) = match &startup {

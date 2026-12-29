@@ -5956,12 +5956,49 @@ class ThreadCompactStartResponse(BaseModel):
     )
 
 
+class ModelDefaultThreadCompactionThreshold(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[
+        Literal["modelDefault"], Field(title="ModelDefaultThreadCompactionThresholdType")
+    ]
+
+
+class TokensThreadCompactionThreshold(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    tokens: int
+    type: Annotated[Literal["tokens"], Field(title="TokensThreadCompactionThresholdType")]
+
+
+class ThreadCompactionThreshold(
+    RootModel[ModelDefaultThreadCompactionThreshold | TokensThreadCompactionThreshold]
+):
+    root: ModelDefaultThreadCompactionThreshold | TokensThreadCompactionThreshold
+
+
 class ThreadContextReductionOutcome(Enum):
     shaken = "shaken"
     compacted = "compacted"
     insufficient = "insufficient"
     failed = "failed"
     cancelled = "cancelled"
+
+
+class ThreadContextSettingsReadParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ResetThreadContextSettingsUpdate(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["reset"], Field(title="ResetThreadContextSettingsUpdateType")]
 
 
 class ThreadContextTokenBasis(Enum):
@@ -7153,6 +7190,35 @@ class ThreadShakeStartResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+
+
+class OffThreadShakeThreshold(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["off"], Field(title="OffThreadShakeThresholdType")]
+
+
+class PercentThreadShakeThreshold(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    percent: int
+    type: Annotated[Literal["percent"], Field(title="PercentThreadShakeThresholdType")]
+
+
+class TokensThreadShakeThreshold(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    tokens: int
+    type: Annotated[Literal["tokens"], Field(title="TokensThreadShakeThresholdType")]
+
+
+class ThreadShakeThreshold(
+    RootModel[OffThreadShakeThreshold | PercentThreadShakeThreshold | TokensThreadShakeThreshold]
+):
+    root: OffThreadShakeThreshold | PercentThreadShakeThreshold | TokensThreadShakeThreshold
 
 
 class ThreadShellCommandParams(BaseModel):
@@ -8472,6 +8538,18 @@ class ThreadSectionMoveRequest(BaseModel):
         Literal["thread/section/move"], Field(title="Thread/section/moveRequestMethod")
     ]
     params: ThreadSectionMoveParams
+
+
+class ThreadContextSettingsReadRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/contextSettings/read"],
+        Field(title="Thread/contextSettings/readRequestMethod"),
+    ]
+    params: ThreadContextSettingsReadParams
 
 
 class ThreadUnarchiveRequest(BaseModel):
@@ -11738,6 +11816,85 @@ class ThreadContextReduction(BaseModel):
     outcome: ThreadContextReductionOutcome
 
 
+class ThreadContextSettingsOverrides(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    child_reduction_enabled: Annotated[bool | None, Field(alias="childReductionEnabled")] = None
+    child_reduction_threshold_tokens: Annotated[
+        int | None, Field(alias="childReductionThresholdTokens")
+    ] = None
+    compaction_scope: Annotated[
+        AutoCompactTokenLimitScope | None, Field(alias="compactionScope")
+    ] = None
+    compaction_threshold: Annotated[
+        ThreadCompactionThreshold | None, Field(alias="compactionThreshold")
+    ] = None
+    post_turn_compaction_percent: Annotated[
+        int | None, Field(alias="postTurnCompactionPercent", ge=0)
+    ] = None
+    shake_cold_resume: Annotated[bool | None, Field(alias="shakeColdResume")] = None
+    shake_min_elidable_percent: Annotated[int | None, Field(alias="shakeMinElidablePercent")] = None
+    shake_min_savings_tokens: Annotated[int | None, Field(alias="shakeMinSavingsTokens")] = None
+    shake_threshold: Annotated[ThreadShakeThreshold | None, Field(alias="shakeThreshold")] = None
+
+
+class PatchThreadContextSettingsUpdate(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    overrides: ThreadContextSettingsOverrides
+    type: Annotated[Literal["patch"], Field(title="PatchThreadContextSettingsUpdateType")]
+
+
+class ThreadContextSettingsUpdate(
+    RootModel[PatchThreadContextSettingsUpdate | ResetThreadContextSettingsUpdate]
+):
+    root: Annotated[
+        PatchThreadContextSettingsUpdate | ResetThreadContextSettingsUpdate,
+        Field(
+            description="Sparse patch or named reset applied to automatic context settings for future requests."
+        ),
+    ]
+
+
+class ThreadContextSettingsValues(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    child_reduction_enabled: Annotated[bool, Field(alias="childReductionEnabled")]
+    child_reduction_threshold_tokens: Annotated[int, Field(alias="childReductionThresholdTokens")]
+    compaction_scope: Annotated[AutoCompactTokenLimitScope, Field(alias="compactionScope")]
+    compaction_threshold: Annotated[ThreadCompactionThreshold, Field(alias="compactionThreshold")]
+    post_turn_compaction_percent: Annotated[int, Field(alias="postTurnCompactionPercent", ge=0)]
+    shake_cold_resume: Annotated[bool, Field(alias="shakeColdResume")]
+    shake_min_elidable_percent: Annotated[int, Field(alias="shakeMinElidablePercent")]
+    shake_min_savings_tokens: Annotated[int, Field(alias="shakeMinSavingsTokens")]
+    shake_threshold: Annotated[ThreadShakeThreshold, Field(alias="shakeThreshold")]
+
+
+class ThreadContextSettingsView(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    baseline: ThreadContextSettingsValues
+    compaction_scope_token_limit: Annotated[
+        int | None, Field(alias="compactionScopeTokenLimit")
+    ] = None
+    effective: ThreadContextSettingsValues
+    inherited_child_active_cap: Annotated[int | None, Field(alias="inheritedChildActiveCap")] = None
+    inherited_child_default_tokens: Annotated[
+        int | None, Field(alias="inheritedChildDefaultTokens")
+    ] = None
+    model: str
+    model_provider_id: Annotated[str, Field(alias="modelProviderId")]
+    requested: ThreadContextSettingsOverrides
+    resolved_context_window: Annotated[int | None, Field(alias="resolvedContextWindow")] = None
+    shake_threshold_tokens: Annotated[int | None, Field(alias="shakeThresholdTokens")] = None
+    usable_context_window: Annotated[int | None, Field(alias="usableContextWindow")] = None
+
+
 class ThreadContextUsage(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12498,46 +12655,6 @@ class ThreadSectionUpdateResponse(BaseModel):
         populate_by_name=True,
     )
     section: ThreadSection
-
-
-class ThreadSettings(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    active_permission_profile: Annotated[
-        ActivePermissionProfile | None, Field(alias="activePermissionProfile")
-    ] = None
-    approval_policy: Annotated[AskForApproval, Field(alias="approvalPolicy")]
-    approvals_reviewer: Annotated[ApprovalsReviewer, Field(alias="approvalsReviewer")]
-    collaboration_mode: Annotated[CollaborationMode, Field(alias="collaborationMode")]
-    cwd: AbsolutePathBuf
-    disabled_plugin_ids: Annotated[
-        list[str] | None,
-        Field(
-            alias="disabledPluginIds",
-            description="Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.",
-        ),
-    ] = []
-    effort: ReasoningEffort | None = None
-    model: str
-    model_provider: Annotated[str, Field(alias="modelProvider")]
-    personality: Annotated[
-        Personality | None,
-        Field(
-            description="@deprecated Reports the saved setting; `friendly` and `pragmatic` no longer select a style."
-        ),
-    ] = None
-    sandbox_policy: Annotated[SandboxPolicy, Field(alias="sandboxPolicy")]
-    service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
-    summary: ReasoningSummary | None = None
-
-
-class ThreadSettingsUpdatedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    thread_id: Annotated[str, Field(alias="threadId")]
-    thread_settings: Annotated[ThreadSettings, Field(alias="threadSettings")]
 
 
 class ThreadStartParams(BaseModel):
@@ -13678,23 +13795,6 @@ class ThreadGoalUpdatedServerNotification(BaseModel):
     params: ThreadGoalUpdatedNotification
 
 
-class ThreadSettingsUpdatedServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    emitted_at_ms: Annotated[
-        int | None,
-        Field(
-            alias="emittedAtMs",
-            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
-        ),
-    ] = None
-    method: Annotated[
-        Literal["thread/settings/updated"], Field(title="Thread/settings/updatedNotificationMethod")
-    ]
-    params: ThreadSettingsUpdatedNotification
-
-
 class ThreadTokenUsageUpdatedServerNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -13882,6 +13982,16 @@ class SessionSource(RootModel[SessionSourceValue | CustomSessionSource | SubAgen
     root: SessionSourceValue | CustomSessionSource | SubAgentSessionSource
 
 
+class ThreadContextSettingsSnapshot(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    captured_revision: Annotated[int | None, Field(alias="capturedRevision", ge=0)] = None
+    pending_next_request: Annotated[bool, Field(alias="pendingNextRequest")]
+    policy: ThreadContextSettingsView
+    published_revision: Annotated[int, Field(alias="publishedRevision", ge=0)]
+
+
 class AgentMessageThreadItem(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -14055,6 +14165,53 @@ class ThreadRealtimeEntry(BaseModel):
     )
     item: ThreadRealtimeItem
     position: Annotated[int, Field(ge=0)]
+
+
+class ThreadSettings(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    active_permission_profile: Annotated[
+        ActivePermissionProfile | None, Field(alias="activePermissionProfile")
+    ] = None
+    approval_policy: Annotated[AskForApproval, Field(alias="approvalPolicy")]
+    approvals_reviewer: Annotated[ApprovalsReviewer, Field(alias="approvalsReviewer")]
+    collaboration_mode: Annotated[CollaborationMode, Field(alias="collaborationMode")]
+    context_settings: Annotated[
+        ThreadContextSettingsSnapshot | None,
+        Field(
+            alias="contextSettings",
+            description="Current automatic context settings policy and published/captured revision state.",
+        ),
+    ] = None
+    cwd: AbsolutePathBuf
+    disabled_plugin_ids: Annotated[
+        list[str] | None,
+        Field(
+            alias="disabledPluginIds",
+            description="Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.",
+        ),
+    ] = []
+    effort: ReasoningEffort | None = None
+    model: str
+    model_provider: Annotated[str, Field(alias="modelProvider")]
+    personality: Annotated[
+        Personality | None,
+        Field(
+            description="@deprecated Reports the saved setting; `friendly` and `pragmatic` no longer select a style."
+        ),
+    ] = None
+    sandbox_policy: Annotated[SandboxPolicy, Field(alias="sandboxPolicy")]
+    service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
+    summary: ReasoningSummary | None = None
+
+
+class ThreadSettingsUpdatedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    thread_id: Annotated[str, Field(alias="threadId")]
+    thread_settings: Annotated[ThreadSettings, Field(alias="threadSettings")]
 
 
 class ItemThreadTimelineEntry(BaseModel):
@@ -14683,6 +14840,23 @@ class ReviewStartResponse(BaseModel):
     turn: Turn
 
 
+class ThreadSettingsUpdatedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["thread/settings/updated"], Field(title="Thread/settings/updatedNotificationMethod")
+    ]
+    params: ThreadSettingsUpdatedNotification
+
+
 class TurnStartedServerNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -14917,6 +15091,15 @@ class Thread(BaseModel):
             description="Unix timestamp (in seconds) when the thread was last updated.",
         ),
     ]
+
+
+class ThreadContextSettingsReadResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    applies_at: Annotated[str, Field(alias="appliesAt")]
+    snapshot: ThreadContextSettingsSnapshot
+    usage: ThreadContextUsage | None = None
 
 
 class ThreadForkResponse(BaseModel):
@@ -15378,6 +15561,7 @@ class ClientRequest(
         | ThreadAttachmentOwnerListRequest
         | ThreadAttachmentRemoveRequest
         | ThreadSectionMoveRequest
+        | ThreadContextSettingsReadRequest
         | ThreadUnarchiveRequest
         | ThreadCompactStartRequest
         | ThreadShakeStartRequest
@@ -15494,6 +15678,7 @@ class ClientRequest(
         | ThreadAttachmentOwnerListRequest
         | ThreadAttachmentRemoveRequest
         | ThreadSectionMoveRequest
+        | ThreadContextSettingsReadRequest
         | ThreadUnarchiveRequest
         | ThreadCompactStartRequest
         | ThreadShakeStartRequest

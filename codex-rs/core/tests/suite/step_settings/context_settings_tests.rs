@@ -6,6 +6,7 @@ use codex_protocol::context_settings::ContextSettingsOverrides;
 use codex_protocol::context_settings::ContextSettingsState;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed_with_tokens;
 use pretty_assertions::assert_eq;
 
@@ -178,5 +179,211 @@ async fn resumed_child_keeps_saved_compaction_limit(
         ]
     );
     resumed.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_context_tools_work_with_collaboration_disabled_and_apply_at_next_request_boundary()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = step_settings_test()
+        .with_config(|config| {
+            config
+                .features
+                .disable(codex_features::Feature::Collab)
+                .expect("disable collab");
+            config
+                .features
+                .disable(codex_features::Feature::MultiAgentV2)
+                .expect("disable multi_agent_v2");
+            config.model_context_window = Some(100_000);
+            config.model_auto_compact_token_limit = Some(80_000);
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.auto_shake.threshold = Some(AutoShakeThresholdToml::Off);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    // Idle read leaves captured usage unavailable.
+    assert_eq!(test.codex.context_usage_snapshot().await, None);
+    let initial_snapshot = test.codex.context_settings_snapshot().await;
+    assert_eq!(initial_snapshot.captured_revision, None);
+    assert!(!initial_snapshot.pending_next_request);
+
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            // Step 1: agent updates its own post-turn compaction threshold to 50%.
+            sse(vec![
+                ev_response_created("step-1"),
+                ev_function_call(
+                    "update-1",
+                    "update_context_settings",
+                    &serde_json::json!({
+                        "post_turn_compaction_percent": 50,
+                        "compaction_threshold": {"type": "tokens", "tokens": 60000}
+                    })
+                    .to_string(),
+                ),
+                ev_completed_with_tokens("step-1", /*total_tokens*/ 55_000),
+            ]),
+            // Step 2: agent reads back its settings (now captured at revision 2) and finishes.
+            sse(vec![
+                ev_response_created("step-2"),
+                ev_function_call("read-2", "get_context_settings", "{}"),
+                ev_completed_with_tokens("step-2", /*total_tokens*/ 56_000),
+            ]),
+            // Step 3: final assistant reply; post-turn compaction triggers at 50% of 95k usable window.
+            sse(vec![
+                ev_response_created("step-3"),
+                ev_assistant_message("msg-3", "done"),
+                ev_completed_with_tokens("step-3", /*total_tokens*/ 57_000),
+            ]),
+            // Post-turn compaction request triggered by the live-updated 50% threshold.
+            sse(vec![
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "item": {"type": "compaction", "encrypted_content": "Post-turn summary"}
+                }),
+                ev_completed_with_tokens("post-turn-compact", /*total_tokens*/ 2_000),
+            ]),
+        ],
+    )
+    .await;
+
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Tune your own context settings".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let requests = requests.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "expected 3 sampling steps plus 1 post-turn compaction triggered by live setting"
+    );
+    // Verify step 1's update tool output reported pending_next_request = true.
+    let step2_outputs = requests[1].function_call_output_text("update-1");
+    let update_json: serde_json::Value =
+        serde_json::from_str(step2_outputs.as_deref().expect("update-1 output"))?;
+    assert_eq!(update_json["applies_at"], "next_uncaptured_request");
+    assert_eq!(update_json["snapshot"]["pending_next_request"], true);
+    assert_eq!(
+        update_json["snapshot"]["published_revision"],
+        initial_snapshot.published_revision + 1
+    );
+    assert_eq!(
+        update_json["snapshot"]["captured_revision"],
+        initial_snapshot.published_revision
+    );
+
+    // Verify step 2's read tool output reported pending_next_request = false (revision consumed).
+    let step3_outputs = requests[2].function_call_output_text("read-2");
+    let read_json: serde_json::Value =
+        serde_json::from_str(step3_outputs.as_deref().expect("read-2 output"))?;
+    assert_eq!(read_json["snapshot"]["pending_next_request"], false);
+    assert_eq!(
+        read_json["snapshot"]["captured_revision"],
+        initial_snapshot.published_revision + 1
+    );
+    assert_eq!(
+        read_json["policy"]["effective"]["post_turn_compaction_percent"],
+        50
+    );
+    // Request 4 is the post-turn compaction triggered by the live-updated 50% threshold.
+    assert_eq!(requests[3].inputs_of_type("compaction_trigger").len(), 1);
+
+    // Settings survive into subsequent thread snapshot readback.
+    let after = test.codex.context_settings().await;
+    assert_eq!(after.effective.post_turn_compaction_percent, 50);
+    assert_eq!(
+        after.effective.compaction_threshold,
+        CompactionThreshold::Tokens { tokens: 60_000 }
+    );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_self_update_migrates_prepared_admission_and_context_observation_mid_turn()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = step_settings_test()
+        .with_session_source(SessionSource::SubAgent(SubAgentSource::Other(
+            "self-tuning-child".into(),
+        )))
+        .with_config(|config| {
+            config.model_context_window = Some(100_000);
+            config.model_auto_compact_token_limit = Some(90_000);
+            config.subagent_context_reduction.enabled = true;
+            config.subagent_context_reduction.threshold_tokens = 30_000;
+            config.auto_shake.threshold = Some(AutoShakeThresholdToml::Off);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            // Step 1 starts under the initial 30k child cap and raises its own cap to 80k.
+            sse(vec![
+                ev_response_created("child-step-1"),
+                ev_function_call(
+                    "raise-cap",
+                    "update_context_settings",
+                    &serde_json::json!({
+                        "child_reduction_threshold_tokens": 80000
+                    })
+                    .to_string(),
+                ),
+                ev_completed_with_tokens("child-step-1", /*total_tokens*/ 40_000),
+            ]),
+            // Step 2 runs at 40k tokens — previously over 30k cap, now admitted under 80k without compacting.
+            sse(vec![
+                ev_response_created("child-step-2"),
+                ev_assistant_message("child-done", "finished without spurious compaction"),
+                ev_completed_with_tokens("child-step-2", /*total_tokens*/ 42_000),
+            ]),
+        ],
+    )
+    .await;
+
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Raise child threshold mid-turn".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let requests = requests.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "step 2 should proceed under the raised 80k cap without compacting"
+    );
+    assert_eq!(requests[1].inputs_of_type("compaction_trigger").len(), 0);
+
+    // Context observation captured on step 2 reflects the live 80k child cap, not frozen 30k turn.config.
+    let usage = test
+        .codex
+        .context_usage_snapshot()
+        .await
+        .expect("step 2 captured usage snapshot");
+    assert_eq!(usage.child_policy_enabled, Some(true));
+    assert_eq!(usage.child_active_cap_tokens, Some(80_000));
+
+    test.codex.shutdown_and_wait().await?;
     Ok(())
 }

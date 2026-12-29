@@ -1717,6 +1717,14 @@ impl CodexThread {
         self.session.context_settings_view().await
     }
 
+    /// Reads current context-settings policy and published/captured revision state without
+    /// preparing a request or refreshing usage observation timestamps.
+    pub async fn context_settings_snapshot(
+        &self,
+    ) -> codex_protocol::context_settings::ContextSettingsSnapshot {
+        self.session.context_settings_snapshot().await
+    }
+
     /// Returns thread-owned settings suitable for rollout persistence and resume.
     pub async fn thread_settings_snapshot(&self) -> ThreadSettingsSnapshot {
         self.session.thread_settings_snapshot().await

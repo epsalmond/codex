@@ -19,6 +19,7 @@ use crate::tools::handlers::EnvironmentInfoHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
 use crate::tools::handlers::GetContextRemainingHandler;
+use crate::tools::handlers::GetContextSettingsHandler;
 use crate::tools::handlers::LEGACY_ENVIRONMENT_ID_DESCRIPTION;
 use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
 use crate::tools::handlers::ListMcpResourceTemplatesHandler;
@@ -34,6 +35,7 @@ use crate::tools::handlers::SendMessageToUserAsyncHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
+use crate::tools::handlers::UpdateContextSettingsHandler;
 use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
 use crate::tools::handlers::WriteStdinHandler;
@@ -1789,6 +1791,9 @@ fn add_core_utility_tools(
             messages.and_then(|messages| messages.get_context_remaining.as_ref()),
         ));
     }
+
+    registry.add(GetContextSettingsHandler);
+    registry.add(UpdateContextSettingsHandler);
 
     let current_time_reminder_enabled = features.enabled(Feature::CurrentTimeReminder);
     let model_has_clock = context

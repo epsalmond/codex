@@ -1,5 +1,6 @@
 //! Resolution and per-turn projection of retained thread context choices.
 
+use crate::config::AutoShakeConfig;
 use crate::config::Config;
 use crate::config::ConstraintError;
 use crate::config::ConstraintResult;
@@ -9,6 +10,7 @@ use codex_config::RequirementSource;
 use codex_config::config_toml::AutoShakeThresholdToml;
 use codex_protocol::context_settings::CompactionThreshold;
 use codex_protocol::context_settings::ContextSettingsOverrides;
+use codex_protocol::context_settings::ContextSettingsSnapshot;
 use codex_protocol::context_settings::ContextSettingsState;
 use codex_protocol::context_settings::ContextSettingsUpdate;
 use codex_protocol::context_settings::ContextSettingsValues;
@@ -18,7 +20,9 @@ use codex_protocol::context_settings::ShakeThreshold;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextSettingsTarget {
@@ -265,11 +269,27 @@ pub(super) fn configured_baseline(config: &Config) -> InheritedContextBaseline {
 }
 
 /// Inherit selected inputs rather than effective model/window-dependent token counts.
+#[cfg(test)]
 pub(crate) fn inherit(config: &mut Config, state: &ContextSettingsState) {
-    let mut basis = state
-        .inherited
-        .clone()
-        .unwrap_or_else(|| configured_baseline(config));
+    inherit_from_baseline(config, /*baseline_config*/ None, state);
+}
+
+/// Inherit selected inputs using the unprojected startup baseline when spawning from a root.
+pub(crate) fn inherit_from_baseline(
+    config: &mut Config,
+    baseline_config: Option<&Config>,
+    state: &ContextSettingsState,
+) {
+    let mut basis = state.inherited.clone().unwrap_or_else(|| {
+        let mut baseline = configured_baseline(baseline_config.unwrap_or(config));
+        if config
+            .features
+            .enabled(codex_features::Feature::SubagentDefaultContextLimits)
+        {
+            baseline.compaction_token_limit = None;
+        }
+        baseline
+    });
     basis.overrides = selected(state);
     let child = ContextSettingsState {
         overrides: ContextSettingsOverrides::default(),
@@ -277,6 +297,47 @@ pub(crate) fn inherit(config: &mut Config, state: &ContextSettingsState) {
     };
     project(config, &child, ContextSettingsTarget::Child);
     config.context_settings_from_spawn = true;
+}
+
+/// Projects the captured step's automatic Shake configuration from retained inputs,
+/// keeping startup-only family/provider tables and cache TTL intact.
+pub(crate) fn auto_shake_config(
+    turn: &super::turn_context::TurnContext,
+    settings: &super::step_settings::ResolvedStepSettings,
+) -> AutoShakeConfig {
+    let mut auto_shake = turn.config.auto_shake.clone();
+    if settings.context_settings.is_none() {
+        return auto_shake;
+    }
+    let baseline = settings.context_baseline.as_deref().unwrap_or(&turn.config);
+    auto_shake.threshold = baseline.auto_shake.threshold;
+    auto_shake.max_threshold_tokens = baseline.auto_shake.max_threshold_tokens;
+    auto_shake.cold_resume = baseline.auto_shake.cold_resume;
+    auto_shake.min_elidable_percent = baseline.auto_shake.min_elidable_percent;
+    auto_shake.min_savings_tokens = baseline.auto_shake.min_savings_tokens;
+    let state = &settings.context_selection;
+    if let Some(basis) = &state.inherited {
+        auto_shake.threshold = basis.shake_threshold.map(|threshold| match threshold {
+            ShakeThreshold::Off => AutoShakeThresholdToml::Off,
+            ShakeThreshold::Percent { percent } => AutoShakeThresholdToml::Percent(percent),
+            ShakeThreshold::Tokens { tokens } => AutoShakeThresholdToml::Tokens(tokens),
+        });
+        auto_shake.max_threshold_tokens = basis.shake_max_threshold_tokens;
+        auto_shake.cold_resume = basis.shake_cold_resume;
+        auto_shake.min_elidable_percent = basis.shake_min_elidable_percent;
+        auto_shake.min_savings_tokens = basis.shake_min_savings_tokens;
+    }
+    auto_shake.thread_overrides = selected(state);
+    if ContextSettingsTarget::from(&turn.session_source) == ContextSettingsTarget::Child
+        && let Some(cap) = settings.effective_child_reduction_limit(baseline)
+    {
+        auto_shake.max_threshold_tokens = Some(
+            auto_shake
+                .max_threshold_tokens
+                .map_or(cap, |limit| limit.min(cap)),
+        );
+    }
+    auto_shake
 }
 
 fn overlay_values(values: &mut ContextSettingsValues, overrides: &ContextSettingsOverrides) {
@@ -469,6 +530,99 @@ impl super::session::Session {
             ContextSettingsTarget::from(&configuration.session_source),
         )
         .1
+    }
+
+    /// Reads the current policy and published/captured revision without preparing a request
+    /// or touching usage observation timestamps.
+    pub(crate) async fn context_settings_snapshot(&self) -> ContextSettingsSnapshot {
+        self.context_settings_snapshot_for_step(/*explicit_captured_revision*/ None)
+            .await
+    }
+
+    /// Reads the current policy alongside an explicit in-flight step revision when called
+    /// from a tool invocation on an active request.
+    pub(crate) async fn context_settings_snapshot_for_step(
+        &self,
+        explicit_captured_revision: Option<u64>,
+    ) -> ContextSettingsSnapshot {
+        let active_view = {
+            let active = self.active_turn.lock().await;
+            active
+                .as_ref()
+                .and_then(|active| active.task.as_ref())
+                .filter(|task| !task.cancellation_token.is_cancelled())
+                .and_then(|task| {
+                    let next = task.turn_context.next_step_settings.load_full();
+                    let policy = next.context_settings.as_ref()?.as_ref().clone();
+                    let last_captured = task
+                        .turn_context
+                        .last_captured_context_settings_revision
+                        .load(Ordering::Acquire);
+                    let captured_revision =
+                        explicit_captured_revision.or((last_captured > 0).then_some(last_captured));
+                    Some((next.context_settings_revision, captured_revision, policy))
+                })
+        };
+        if let Some((published_revision, captured_revision, policy)) = active_view {
+            return ContextSettingsSnapshot {
+                published_revision,
+                captured_revision,
+                pending_next_request: captured_revision
+                    .is_some_and(|captured| captured != published_revision),
+                policy,
+            };
+        }
+        let (configuration, published_revision) = {
+            let state = self.state.lock().await;
+            (
+                state.session_configuration.clone(),
+                state.session_configuration.context_settings_revision,
+            )
+        };
+        let mut overrides = configuration.model_info_overrides.clone();
+        overrides.auto_compact_token_limit = None;
+        let model = configuration
+            .step_settings
+            .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
+            .await;
+        let policy = resolve(
+            &configuration.original_config_do_not_use,
+            &configuration.context_settings,
+            &model,
+            ContextSettingsTarget::from(&configuration.session_source),
+        )
+        .1;
+        ContextSettingsSnapshot {
+            published_revision,
+            captured_revision: explicit_captured_revision,
+            pending_next_request: explicit_captured_revision
+                .is_some_and(|captured| captured != published_revision),
+            policy,
+        }
+    }
+
+    /// Commits a self-scoped context settings update through the shared serialized
+    /// thread-settings persistence path without starting a turn or running maintenance.
+    pub(crate) async fn apply_self_context_settings_update(
+        &self,
+        update: ContextSettingsUpdate,
+        captured_revision: Option<u64>,
+    ) -> ConstraintResult<ContextSettingsSnapshot> {
+        let _settings_guard = super::thread_settings::acquire_persistence_lock(self).await;
+        let commit = super::thread_settings::update(
+            self,
+            ThreadSettingsOverrides {
+                context_settings: Some(update),
+                ..Default::default()
+            },
+            /*reply_requested*/ false,
+        )
+        .await?;
+        super::thread_settings::emit_applied(self, super::new_submission_id(), commit.snapshot)
+            .await;
+        Ok(self
+            .context_settings_snapshot_for_step(captured_revision)
+            .await)
     }
 }
 

@@ -703,3 +703,47 @@ async fn context_settings_direct_child_start_retains_basis_and_owned_selection()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn context_settings_updates_serialize_cleanly_with_concurrent_checkpoints() -> Result<()> {
+    use codex_protocol::context_settings::ContextSettingsOverrides;
+    use codex_protocol::context_settings::ContextSettingsUpdate;
+    use codex_protocol::context_settings::ShakeThreshold;
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+
+    let update_a = test.codex.update_thread_settings(ThreadSettingsOverrides {
+        context_settings: Some(ContextSettingsUpdate::Patch {
+            overrides: ContextSettingsOverrides {
+                shake_threshold: Some(ShakeThreshold::Tokens { tokens: 90_000 }),
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    });
+    let checkpoint = test.codex.checkpoint_thread_settings();
+    let update_b = test.codex.update_thread_settings(ThreadSettingsOverrides {
+        context_settings: Some(ContextSettingsUpdate::Patch {
+            overrides: ContextSettingsOverrides {
+                post_turn_compaction_percent: Some(70),
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    });
+    let (res_a, res_cp, res_b) = tokio::join!(update_a, checkpoint, update_b);
+    res_a?;
+    res_cp?;
+    res_b?;
+
+    let snapshot = test.codex.context_settings_snapshot().await;
+    assert_eq!(
+        snapshot.policy.effective.shake_threshold,
+        ShakeThreshold::Tokens { tokens: 90_000 }
+    );
+    assert_eq!(snapshot.policy.effective.post_turn_compaction_percent, 70);
+    assert!(snapshot.published_revision >= 3);
+    assert_eq!(test.codex.context_usage_snapshot().await, None);
+    Ok(())
+}

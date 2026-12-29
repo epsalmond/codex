@@ -1287,6 +1287,7 @@ impl Session {
         let session_configuration = SessionConfiguration {
             turn_extension_init,
             context_settings,
+            context_settings_revision: 1,
             provider: provider_auth.model_provider(config.model_provider.clone()),
             step_settings: Arc::new(StepSettings {
                 request_country,
@@ -2518,7 +2519,10 @@ impl Session {
             state.set_previous_turn_settings(previous_turn_settings.clone());
         }
         let prefix_tokens = if matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
+            turn_context
+                .next_step_settings
+                .load()
+                .effective_compaction_scope(&turn_context.config),
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             let history = self.clone_history().await;
@@ -2540,7 +2544,10 @@ impl Session {
         tokens: i64,
     ) {
         if !matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
+            turn_context
+                .next_step_settings
+                .load()
+                .effective_compaction_scope(&turn_context.config),
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             return;
@@ -2615,6 +2622,8 @@ impl Session {
     ) -> ConstraintResult<Option<SessionSettingsCommit>> {
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
         let windows_sandbox_changed;
+        let touches_context_settings =
+            updates.context_settings.is_some() || updates.restored_context_settings.is_some();
         let (
             commit,
             previous_config,
@@ -2623,6 +2632,12 @@ impl Session {
             mcp_inputs_changed,
             credential_masking_warning,
         ) = {
+            // Match capture_step_context and apply_turn_settings: active_turn before state.
+            let active_turn = if touches_context_settings {
+                Some(self.active_turn.lock().await)
+            } else {
+                None
+            };
             let mut state = self.state.lock().await;
             let mut updated =
                 match self.apply_session_settings(&state.session_configuration, &updates) {
@@ -2679,6 +2694,23 @@ impl Session {
                     .update_configured_selections(&updated.environments);
             }
             state.session_configuration = updated;
+            if let Some(active_turn) = active_turn
+                && let Some(task) = active_turn
+                    .as_ref()
+                    .and_then(|active| active.task.as_ref())
+                    .filter(|task| !task.cancellation_token.is_cancelled())
+            {
+                let current = task.turn_context.next_step_settings.load_full();
+                let next = current.with_context_settings(
+                    &state.session_configuration.original_config_do_not_use,
+                    state.session_configuration.context_settings.clone(),
+                    state.session_configuration.context_settings_revision,
+                    context_settings::ContextSettingsTarget::from(
+                        &task.turn_context.session_source,
+                    ),
+                );
+                task.turn_context.next_step_settings.store(Arc::new(next));
+            }
             let explicit_service_tier = updates.step_settings.service_tier.is_some();
             let retry_failed_handoff = updates.host_acceptance_in_reply
                 && explicit_service_tier
@@ -2766,18 +2798,21 @@ impl Session {
     }
 
     pub(crate) async fn selected_model_info(&self) -> Arc<ModelInfo> {
-        let (settings, overrides) = {
-            let state = self.state.lock().await;
-            let config = &state.session_configuration;
-            (
-                Arc::clone(&config.step_settings),
-                config.model_info_overrides.clone(),
-            )
-        };
-        settings
+        let configuration = self.state.lock().await.session_configuration.clone();
+        let mut overrides = configuration.model_info_overrides.clone();
+        overrides.auto_compact_token_limit = None;
+        let catalog_model = configuration
+            .step_settings
             .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
-            .await
-            .model
+            .await;
+        context_settings::resolve(
+            &configuration.original_config_do_not_use,
+            &configuration.context_settings,
+            &catalog_model,
+            context_settings::ContextSettingsTarget::from(&configuration.session_source),
+        )
+        .0
+        .model
     }
 
     pub(crate) async fn configured_snapshot(&self) -> ThreadConfigSnapshot {
@@ -5271,6 +5306,10 @@ impl Session {
                 .await?;
             let state = self.state.lock().or_cancel(cancellation_token).await?;
             let settings = turn_context.next_step_settings.load_full();
+            turn_context.last_captured_context_settings_revision.store(
+                settings.context_settings_revision,
+                std::sync::atomic::Ordering::Release,
+            );
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
             (
@@ -5296,9 +5335,11 @@ impl Session {
                     Arc::clone(&settings.model_info),
                     &self.features,
                 );
+                inherited_settings.catalog_model_info = Arc::clone(&settings.catalog_model_info);
                 inherited_settings.context_settings = settings.context_settings.clone();
                 inherited_settings.context_baseline = settings.context_baseline.clone();
                 inherited_settings.context_selection = settings.context_selection.clone();
+                inherited_settings.context_settings_revision = settings.context_settings_revision;
                 inherited_settings.mcp_approvals_reviewer_override =
                     settings.mcp_approvals_reviewer_override;
                 settings = Arc::new(inherited_settings);
@@ -7052,7 +7093,10 @@ impl Session {
                             input_item_count,
                         );
                         if matches!(
-                            turn_context.config.model_auto_compact_token_limit_scope,
+                            turn_context
+                                .next_step_settings
+                                .load()
+                                .effective_compaction_scope(&turn_context.config),
                             AutoCompactTokenLimitScope::BodyAfterPrefix
                         ) {
                             state.ensure_auto_compact_window_server_prefill_from_usage(token_usage);

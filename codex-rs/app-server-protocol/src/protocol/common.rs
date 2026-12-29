@@ -786,6 +786,13 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadSettingsUpdateResponse,
     },
+    /// Read a thread's current automatic context settings, published/captured revision,
+    /// and most recent captured usage snapshot without preparing a request.
+    ThreadContextSettingsRead => "thread/contextSettings/read" {
+        params: v2::ThreadContextSettingsReadParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadContextSettingsReadResponse,
+    },
     #[experimental("thread/memoryMode/set")]
     ThreadMemoryModeSet => "thread/memoryMode/set" {
         params: v2::ThreadMemoryModeSetParams,
@@ -4871,6 +4878,7 @@ mod tests {
                     },
                     multi_agent_mode: Default::default(),
                     personality: None,
+                    context_settings: None,
                 },
             });
 

@@ -555,6 +555,7 @@ mod tests {
             },
             multi_agent_mode: MultiAgentMode::ExplicitRequestOnly,
             personality: None,
+            context_settings: None,
         }
     }
 }

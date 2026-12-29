@@ -226,6 +226,7 @@ pub(crate) fn build_agent_spawn_config(
 ) -> Result<Config, String> {
     let mut config = build_agent_shared_config(
         step_context.turn.as_ref(),
+        step_context.settings.context_baseline.as_deref(),
         &step_context.settings.context_selection,
     )?;
     let settings = &step_context.settings;
@@ -238,7 +239,12 @@ pub(crate) fn build_agent_spawn_config(
 }
 
 pub(crate) fn build_agent_resume_config(turn: &TurnContext) -> Result<Config, String> {
-    let mut config = build_agent_shared_config(turn, &turn.initial_settings.context_selection)?;
+    let settings = turn.current_step_settings();
+    let mut config = build_agent_shared_config(
+        turn,
+        settings.context_baseline.as_deref(),
+        &settings.context_selection,
+    )?;
     // For resume, keep base instructions sourced from rollout/session metadata.
     config.base_instructions = None;
     config.base_instructions_provenance = None;
@@ -247,6 +253,7 @@ pub(crate) fn build_agent_resume_config(turn: &TurnContext) -> Result<Config, St
 
 fn build_agent_shared_config(
     turn: &TurnContext,
+    baseline_config: Option<&Config>,
     state: &codex_protocol::context_settings::ContextSettingsState,
 ) -> Result<Config, String> {
     let base_config = turn.config.clone();
@@ -279,7 +286,11 @@ fn build_agent_shared_config(
         .cloned();
     config.model_reasoning_summary = Some(turn.reasoning_summary());
     config.developer_instructions = inherited_developer_instructions(turn);
-    super::super::session::context_settings::inherit(&mut config, state);
+    super::super::session::context_settings::inherit_from_baseline(
+        &mut config,
+        baseline_config,
+        state,
+    );
     apply_spawn_agent_runtime_overrides(&mut config, turn)?;
 
     Ok(config)
