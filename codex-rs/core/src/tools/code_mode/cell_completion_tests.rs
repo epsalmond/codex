@@ -324,6 +324,58 @@ async fn cell_completion_media_ready_publishes_text_and_omission_when_wait_is_hi
 }
 
 #[tokio::test]
+async fn cell_completion_enforces_768_token_cap_on_token_dense_output() {
+    use crate::context::AsyncToolCompletion;
+    use crate::context::ContextualUserFragment;
+    use crate::session::async_completion::MAX_FRAGMENT_TOKENS;
+    use crate::session::async_completion::count_fragment_tokens;
+
+    let mut dense = String::with_capacity(2400);
+    for i in 0u32..750 {
+        let ch = char::from_u32(0x4E00 + (i * 19) % 0x4E00).unwrap();
+        dense.push(ch);
+    }
+    dense.push_str("CELL_TAIL");
+    assert!(dense.len() < MAX_FRAGMENT_BYTES - 256);
+    assert!(count_fragment_tokens(&dense) > MAX_FRAGMENT_TOKENS);
+
+    let fixture = Fixture::yielded(
+        RuntimeResponse::Result {
+            cell_id: cell_id(),
+            content_items: vec![text(&dense), image()],
+            error_text: None,
+            result_buffered_for: Duration::ZERO,
+            code_mode_host_duration: None,
+        },
+        /*wait_hidden*/ true,
+    )
+    .await;
+    fixture.completion.ready(ready(CellOutputKind::Media));
+    let published = fixture.published().await;
+    assert_eq!(published.len(), 1);
+    let (start, end) = AsyncToolCompletion::type_markers();
+    let rendered = format!("{start}{}{end}", published[0]);
+    let tokens = count_fragment_tokens(&rendered);
+    assert!(
+        tokens <= MAX_FRAGMENT_TOKENS,
+        "cell completion fragment exceeded {MAX_FRAGMENT_TOKENS} tokens (got {tokens})"
+    );
+    assert!(published[0].contains(&format!("kind=cell cell={CELL}")));
+    assert!(published[0].contains("status=completed"));
+    let omitted: usize = published[0]
+        .lines()
+        .next()
+        .unwrap()
+        .split(' ')
+        .find_map(|field| field.strip_prefix("truncated="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(omitted > 0);
+    assert!(published[0].ends_with("CELL_TAIL\n[1 image/audio items omitted]"));
+}
+
+#[tokio::test]
 async fn cell_completion_model_read_releases_without_publication() {
     let fixture = Fixture::yielded(yielded(), /*wait_hidden*/ false).await;
     fixture
