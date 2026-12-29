@@ -68,7 +68,7 @@ fn exec_command_tool_matches_expected_spec() {
             "work_kind".to_string(),
             JsonSchema::string_enum(
                 vec![json!("task"), json!("service")],
-                Some("Defaults to task. A service stays owned until session shutdown but does not hold exec drain open. TTY allocation does not change the kind.".to_string()),
+                Some("Use `task` (the default) for finite work whose completion should wake you when automatic delivery is enabled. A `service` stays owned until session shutdown, can outlive the current assignment, and does not keep it or exec drain open; its exit may be recorded without waking you. If an event from a service should wake you, start a separate `task` that waits for the event and exits with the result (for example, run a tunnel as a `service` and the one-shot command waiting for an approval as a `task`). TTY allocation does not change the kind.".to_string()),
             ),
         ),
         (
@@ -133,6 +133,20 @@ fn login_description_follows_the_reported_shell() {
         };
         let schema = serde_json::to_value(tool.parameters).unwrap();
         assert_eq!(schema["properties"]["login"]["description"], expected);
+    }
+}
+
+#[test]
+fn exec_command_work_kind_description_explains_task_wake_and_service_lifetime() {
+    let expected = "Use `task` (the default) for finite work whose completion should wake you when automatic delivery is enabled. A `service` stays owned until session shutdown, can outlive the current assignment, and does not keep it or exec drain open; its exit may be recorded without waking you. If an event from a service should wake you, start a separate `task` that waits for the event and exits with the result (for example, run a tunnel as a `service` and the one-shot command waiting for an approval as a `task`). TTY allocation does not change the kind.";
+    for context in [ShellToolContext::Direct, ShellToolContext::CodeMode] {
+        let ToolSpec::Function(tool) =
+            create_exec_command_tool(ExecCommandHandlerOptions::default(), context)
+        else {
+            panic!("expected a function tool");
+        };
+        let schema = serde_json::to_value(tool.parameters).unwrap();
+        assert_eq!(schema["properties"]["work_kind"]["description"], expected);
     }
 }
 
