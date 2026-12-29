@@ -493,12 +493,12 @@ impl App {
             }
             self.refresh_agent_picker_threads(app_server, root);
         }
+        let scope_root = self.current_conversation_root_thread_id();
+        let scoped_thread_ids = self
+            .agents()
+            .tracked_thread_ids_matching(|id| self.thread_in_conversation_scope(id, scope_root));
         if refresh_ok {
-            self.refresh_agent_picker_pending_jobs(
-                app_server,
-                root,
-                self.agents().tracked_thread_ids(),
-            );
+            self.refresh_agent_picker_pending_jobs(app_server, root, scoped_thread_ids.clone());
         }
 
         // Also syncs the active agent label and pending approvals before updating rows.
@@ -506,11 +506,7 @@ impl App {
             && refresh_ok
             && self.chat_widget.active_view_id() == Some(AGENT_PICKER_VIEW_ID)
         {
-            self.refresh_agent_picker_previews(
-                app_server,
-                root,
-                self.agents().tracked_thread_ids(),
-            );
+            self.refresh_agent_picker_previews(app_server, root, scoped_thread_ids);
         }
         self.chat_widget.request_redraw();
         pending_link.filter(|link| self.is_confirmed_sidebar_agent(root, link.agent))

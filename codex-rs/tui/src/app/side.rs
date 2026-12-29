@@ -699,8 +699,16 @@ impl App {
         side_thread_id: ThreadId,
     ) -> bool {
         let subagents = self.side_subagent_thread_ids(side_thread_id);
-        let mut closed_all = true;
+        let mut failed_subagents = Vec::new();
         for subagent_id in subagents {
+            // Never discard an ancestor of an unclosed descendant; removing its `parent_threads`
+            // edge would sever the descendant's link to `side_thread_id` and leak it into main.
+            if failed_subagents
+                .iter()
+                .any(|failed_id| self.agents().is_descendant_of(*failed_id, subagent_id))
+            {
+                continue;
+            }
             let turn_id = self.active_turn_id_for_thread(subagent_id).await;
             let attachment = self
                 .threads
@@ -715,7 +723,7 @@ impl App {
                 );
                 tracing::warn!("{message}");
                 self.add_agents_overview_error(message);
-                closed_all = false;
+                failed_subagents.push(subagent_id);
                 continue;
             }
             if let Err(err) = app_server.thread_unsubscribe(subagent_id).await {
@@ -724,13 +732,13 @@ impl App {
                 );
                 tracing::warn!("{message}");
                 self.add_agents_overview_error(message);
-                closed_all = false;
+                failed_subagents.push(subagent_id);
                 continue;
             }
             self.threads.abandoned_side_threads.insert(subagent_id);
             self.discard_thread_local_state(subagent_id).await;
         }
-        closed_all
+        failed_subagents.is_empty()
     }
 
     pub(super) async fn discard_side_thread(

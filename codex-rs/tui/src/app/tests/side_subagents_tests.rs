@@ -733,3 +733,299 @@ async fn sidebar_close_warns_about_open_side_subagents_before_closing() {
         "expected warning about closing side subagent, got:\n{text}"
     );
 }
+
+async fn start_mock_rpc_server(
+    fail_unsubscribe_ids: HashSet<ThreadId>,
+) -> Result<(
+    AppServerSession,
+    tokio::task::JoinHandle<Result<Vec<(String, Option<String>)>>>,
+)> {
+    use codex_app_server_protocol::JSONRPCMessage;
+    use futures::SinkExt;
+    use futures::StreamExt;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let websocket_url = format!("ws://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let mut recorded = Vec::new();
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let JSONRPCMessage::Request(request) = serde_json::from_str(&text)? else {
+                continue;
+            };
+            let thread_id = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("threadId"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            if request.method != "initialize" {
+                recorded.push((request.method.clone(), thread_id.clone()));
+            }
+            let mut reply = match request.method.as_str() {
+                "initialize" => json!({"result": {"userAgent": "side-subagents-test/1.0"}}),
+                "turn/interrupt" => json!({"result": {}}),
+                "thread/unsubscribe" => {
+                    let should_fail = thread_id
+                        .as_deref()
+                        .and_then(|id| ThreadId::from_string(id).ok())
+                        .is_some_and(|id| fail_unsubscribe_ids.contains(&id));
+                    if should_fail {
+                        json!({"error": {"code": -32603, "message": "simulated unsubscribe failure"}})
+                    } else {
+                        json!({"result": {"status": "unsubscribed"}})
+                    }
+                }
+                "thread/archive" => json!({"result": {}}),
+                "thread/list" => json!({"result": {"data": [], "nextCursor": null}}),
+                "thread/pendingCompletions/list" => {
+                    json!({"result": {"data": [], "nextCursor": null}})
+                }
+                "thread/turns/list" => {
+                    json!({"result": {"data": [], "nextCursor": null, "backwardsCursor": null}})
+                }
+                method => panic!("unexpected RPC method in mock server: {method}"),
+            };
+            reply["id"] = json!(request.id);
+            socket.send(Message::Text(reply.to_string().into())).await?;
+        }
+        Ok::<_, color_eyre::Report>(recorded)
+    });
+    let client = crate::connect_remote_app_server(crate::RemoteAppServerEndpoint::WebSocket {
+        websocket_url,
+        auth_token: None,
+    })
+    .await?;
+    let app_server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        client,
+        crate::app_server_session::ThreadParamsMode::Remote,
+    );
+    Ok((app_server, server))
+}
+
+#[tokio::test]
+async fn discard_side_thread_partial_subagent_failure_preserves_ancestry_and_keeps_side()
+-> Result<()> {
+    let mut app = make_test_app().await;
+    let main = ThreadId::from_u128(/*value*/ 800);
+    let side = ThreadId::from_u128(/*value*/ 801);
+    let side_child = ThreadId::from_u128(/*value*/ 802);
+    let side_grandchild = ThreadId::from_u128(/*value*/ 803);
+    let side_sibling = ThreadId::from_u128(/*value*/ 804);
+
+    let (mut app_server, server) = start_mock_rpc_server(HashSet::from([side_grandchild])).await?;
+    app.bind_test_backend(app_server.backend_id());
+    app.bind_task_root(main);
+    app.bind_thread_view(Some(main));
+    app.upsert_agent_picker_thread(main, None, None, /*is_closed*/ false);
+
+    app.threads
+        .side_threads
+        .insert(side, SideThreadState::new(main));
+    for id in [side, side_child, side_grandchild, side_sibling] {
+        app.ensure_thread_channel(id);
+        app.upsert_agent_picker_thread(id, None, None, /*is_closed*/ false);
+    }
+    app.agents_mut().set_parent_thread(side_child, side);
+    app.agents_mut()
+        .set_parent_thread(side_grandchild, side_child);
+    app.agents_mut().set_parent_thread(side_sibling, side);
+
+    assert!(!app.discard_side_thread(&mut app_server, side).await);
+
+    // Ancestors of the failed grandchild (`side_child` and `side`) stay intact so the grandchild
+    // remains owned by `side` and never leaks into main's `/subagents`, while the unrelated
+    // sibling branch could still close cleanly.
+    assert!(app.threads.side_threads.contains_key(&side));
+    assert!(app.agents().get(&side_child).is_some());
+    assert!(app.agents().get(&side_grandchild).is_some());
+    assert_eq!(app.owning_side_thread_id(side_grandchild), Some(side));
+    assert_eq!(app.agents().get(&side_sibling), None);
+    assert_eq!(picker_selection_keys(&app), vec![main]);
+
+    app_server.shutdown().await?;
+    let recorded = server.await??;
+    assert!(
+        !recorded.iter().any(|(method, id)| {
+            method == "thread/unsubscribe"
+                && (id.as_deref() == Some(&side_child.to_string())
+                    || id.as_deref() == Some(&side.to_string()))
+        }),
+        "ancestors of failed grandchild must not be unsubscribed: {recorded:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_agent_picker_thread_and_close_idle_skip_archive_for_temporary_side_subagents()
+-> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let main = ThreadId::from_u128(/*value*/ 900);
+    let main_child = ThreadId::from_u128(/*value*/ 901);
+    let side = ThreadId::from_u128(/*value*/ 902);
+    let side_child = ThreadId::from_u128(/*value*/ 903);
+    let side_grandchild = ThreadId::from_u128(/*value*/ 904);
+    let side_idle = ThreadId::from_u128(/*value*/ 905);
+    let side_partial_parent = ThreadId::from_u128(/*value*/ 906);
+    let side_partial_grandchild = ThreadId::from_u128(/*value*/ 907);
+
+    let (mut app_server, server) =
+        start_mock_rpc_server(HashSet::from([side_partial_parent])).await?;
+    app.bind_test_backend(app_server.backend_id());
+    app.bind_task_root(main);
+    app.bind_thread_view(Some(main));
+    app.upsert_agent_picker_thread(main, None, None, /*is_closed*/ false);
+    app.upsert_agent_picker_thread(main_child, None, None, /*is_closed*/ false);
+    app.agents_mut().set_parent_thread(main_child, main);
+    app.agents_mut().set_pending_jobs(main_child, Some(vec![]));
+
+    app.threads
+        .side_threads
+        .insert(side, SideThreadState::new(main));
+    for id in [
+        side,
+        side_child,
+        side_grandchild,
+        side_idle,
+        side_partial_parent,
+        side_partial_grandchild,
+    ] {
+        app.upsert_agent_picker_thread(id, None, None, /*is_closed*/ false);
+    }
+    app.agents_mut().set_parent_thread(side_child, side);
+    app.agents_mut()
+        .set_parent_thread(side_grandchild, side_child);
+    app.agents_mut().set_parent_thread(side_idle, side);
+    app.agents_mut()
+        .set_parent_thread(side_partial_parent, side);
+    app.agents_mut()
+        .set_parent_thread(side_partial_grandchild, side_partial_parent);
+    for id in [side_child, side_grandchild, side_idle] {
+        app.agents_mut().set_pending_jobs(id, Some(vec![]));
+    }
+    // Keep partial-failure subtree busy so `close_idle_agent_picker_threads` only targets
+    // `side_idle`.
+    app.agents_mut().mark_running(side_partial_parent);
+
+    // Per-row close of a temporary side subagent interrupts + unsubscribes its subtree without
+    // calling `thread/archive`, while keeping the side conversation active and alive.
+    app.bind_thread_view(Some(side));
+    app.close_agent_picker_thread(&mut tui, &mut app_server, side_child)
+        .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(side));
+    assert!(app.threads.side_threads.contains_key(&side));
+    assert!(app.agents().get(&side_child).unwrap().is_closed);
+    assert!(app.agents().get(&side_grandchild).unwrap().is_closed);
+
+    // Close-all-idle in a temporary side conversation interrupts + unsubscribes `side_idle`
+    // without calling `thread/archive` and without touching `main_child`.
+    app.close_idle_agent_picker_threads(&mut tui, &mut app_server)
+        .await?;
+    assert!(app.agents().get(&side_idle).unwrap().is_closed);
+    assert!(!app.agents().get(&main_child).unwrap().is_closed);
+
+    // Partial failure in `close_agent_picker_thread`: `side_partial_grandchild` unsubscribes
+    // before `side_partial_parent` fails, so the grandchild is still marked closed locally.
+    app.close_agent_picker_thread(&mut tui, &mut app_server, side_partial_parent)
+        .await?;
+    assert!(
+        app.agents()
+            .get(&side_partial_grandchild)
+            .unwrap()
+            .is_closed
+    );
+    assert!(!app.agents().get(&side_partial_parent).unwrap().is_closed);
+
+    // Main subagents still close through `thread/archive`.
+    app.bind_thread_view(Some(main));
+    app.close_agent_picker_thread(&mut tui, &mut app_server, main_child)
+        .await?;
+    assert!(app.agents().get(&main_child).unwrap().is_closed);
+
+    app_server.shutdown().await?;
+    let recorded = server.await??;
+
+    let archived_ids: Vec<&str> = recorded
+        .iter()
+        .filter(|(method, _)| method == "thread/archive")
+        .filter_map(|(_, id)| id.as_deref())
+        .collect();
+    assert_eq!(archived_ids, vec![main_child.to_string().as_str()]);
+
+    let unsubscribed_ids: Vec<&str> = recorded
+        .iter()
+        .filter(|(method, _)| method == "thread/unsubscribe")
+        .filter_map(|(_, id)| id.as_deref())
+        .collect();
+    assert_eq!(
+        unsubscribed_ids,
+        vec![
+            side_grandchild.to_string().as_str(),
+            side_child.to_string().as_str(),
+            side_idle.to_string().as_str(),
+            side_partial_grandchild.to_string().as_str(),
+            side_partial_parent.to_string().as_str(),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_thread_started_from_abandoned_side_thread_is_rejected_by_ownership_routing()
+-> Result<()> {
+    let mut app = make_test_app().await;
+    let mut app_server =
+        crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    app.bind_test_backend(app_server.backend_id());
+
+    let main = ThreadId::from_u128(/*value*/ 950);
+    let side = ThreadId::from_u128(/*value*/ 951);
+    let late_child = ThreadId::from_u128(/*value*/ 952);
+
+    app.bind_task_root(main);
+    app.bind_thread_view(Some(main));
+    app.upsert_agent_picker_thread(main, None, None, /*is_closed*/ false);
+    app.threads
+        .side_threads
+        .insert(side, SideThreadState::new(main));
+    app.ensure_thread_channel(side);
+    app.upsert_agent_picker_thread(side, None, None, /*is_closed*/ false);
+
+    app.discard_side_thread_in_background(&mut app_server, side)
+        .await;
+
+    let late_started = spawned_thread_started_notification(
+        late_child,
+        side,
+        /*depth*/ 1,
+        Some("/root/late_child"),
+        Some("LateChild"),
+        Some("worker"),
+        /*ephemeral*/ true,
+    );
+
+    assert!(!app.owns_thread_for_routing(side));
+    assert!(
+        !app.owns_untracked_notification(&app_server, late_child, &late_started)
+            .await
+    );
+
+    app.handle_app_server_event(
+        &app_server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(late_started)),
+    )
+    .await;
+
+    assert_eq!(app.agents().get(&late_child), None);
+    assert!(!app.threads.thread_event_channels.contains_key(&late_child));
+    assert_eq!(picker_selection_keys(&app), vec![main]);
+
+    app_server.shutdown().await?;
+    Ok(())
+}

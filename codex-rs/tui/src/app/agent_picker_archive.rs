@@ -21,7 +21,7 @@ impl App {
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
-    ) -> Result<Vec<ThreadId>> {
+    ) -> (Vec<ThreadId>, Result<()>) {
         let is_temporary_side_subagent = self
             .owning_side_thread_id(thread_id)
             .and_then(|side_id| self.threads.side_threads.get(&side_id))
@@ -31,23 +31,32 @@ impl App {
         if is_temporary_side_subagent {
             let mut targets = self.agents().descendants_of(thread_id);
             targets.push(thread_id);
-            for target_id in &targets {
-                let turn_id = self.active_turn_id_for_thread(*target_id).await;
+            let mut closed = Vec::with_capacity(targets.len());
+            for target_id in targets {
+                let turn_id = self.active_turn_id_for_thread(target_id).await;
                 let attachment = self
                     .threads
                     .thread_event_channels
-                    .get(target_id)
+                    .get(&target_id)
                     .map(ThreadEventChannel::attachment);
-                super::side::interrupt_subagent_for_close(
-                    app_server, *target_id, turn_id, attachment,
+                if let Err(err) = super::side::interrupt_subagent_for_close(
+                    app_server, target_id, turn_id, attachment,
                 )
-                .await?;
-                app_server.thread_unsubscribe(*target_id).await?;
+                .await
+                {
+                    return (closed, Err(err.into()));
+                }
+                if let Err(err) = app_server.thread_unsubscribe(target_id).await {
+                    return (closed, Err(err));
+                }
+                closed.push(target_id);
             }
-            Ok(targets)
+            (closed, Ok(()))
         } else {
-            app_server.thread_archive(thread_id).await?;
-            Ok(vec![thread_id])
+            match app_server.thread_archive(thread_id).await {
+                Ok(()) => (vec![thread_id], Ok(())),
+                Err(err) => (Vec::new(), Err(err)),
+            }
         }
     }
 
@@ -85,19 +94,17 @@ impl App {
         {
             return Ok(());
         }
-        let closed_threads = match self.close_subagent_on_backend(app_server, thread_id).await {
-            Ok(closed_threads) => closed_threads,
-            Err(error) => {
-                self.chat_widget
-                    .add_error_message(format!("Failed to close agent: {error:#}"));
-                return Ok(());
-            }
-        };
-        // The backend closed the agent subtree; descendants follow their archive notifications
-        // or were explicitly unsubscribed for temporary side conversations.
+        let (closed_threads, result) = self.close_subagent_on_backend(app_server, thread_id).await;
+        // The backend closed the agent subtree (or any already-unsubscribed descendants before a
+        // later failure); descendants follow their archive notifications or explicit unsubscribes.
         for closed_id in closed_threads {
             self.mark_agent_picker_thread_closed(closed_id);
             self.set_agent_picker_thread_visibility(closed_id, AgentPickerThreadVisibility::Hidden);
+        }
+        if let Err(error) = result {
+            self.chat_widget
+                .add_error_message(format!("Failed to close agent: {error:#}"));
+            return Ok(());
         }
         if self.root_thread_id() == Some(scope_root)
             && !self.agents_mut().queue_picker_refresh(scope_root)
@@ -161,17 +168,17 @@ impl App {
         let mut closed = 0usize;
         let mut failures = Vec::new();
         for thread_id in targets {
-            match self.close_subagent_on_backend(app_server, thread_id).await {
-                Ok(closed_threads) => {
-                    for closed_id in closed_threads {
-                        self.mark_agent_picker_thread_closed(closed_id);
-                        self.set_agent_picker_thread_visibility(
-                            closed_id,
-                            AgentPickerThreadVisibility::Hidden,
-                        );
-                    }
-                    closed += 1;
-                }
+            let (closed_threads, result) =
+                self.close_subagent_on_backend(app_server, thread_id).await;
+            for closed_id in closed_threads {
+                self.mark_agent_picker_thread_closed(closed_id);
+                self.set_agent_picker_thread_visibility(
+                    closed_id,
+                    AgentPickerThreadVisibility::Hidden,
+                );
+            }
+            match result {
+                Ok(()) => closed += 1,
                 Err(error) => failures.push(format!("{error:#}")),
             }
         }
