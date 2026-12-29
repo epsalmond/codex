@@ -9,6 +9,7 @@ use codex_protocol::protocol::AgentStatus;
 use codex_tools::ToolCallSource;
 use codex_tools::ToolPayload;
 use serde::Deserialize;
+use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -158,6 +159,87 @@ struct AgentArgs {
     path_prefix: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedAgentsResult {
+    agents: Vec<ObservedAgent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedAgent {
+    agent_name: String,
+    agent_status: ObservedAgentStatus,
+    context: ObservedContext,
+    #[serde(default)]
+    pending_work: Option<ObservedPendingWork>,
+}
+
+struct ObservedContext;
+
+impl<'de> Deserialize<'de> for ObservedContext {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ObservedContext;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("null or a JSON object")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ObservedContext)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ObservedContext)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum ObservedAgentStatus {
+    Live(AgentStatus),
+    Unloaded(UnloadedAgentStatus),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UnloadedAgentStatus {
+    Unloaded,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedPendingWork {
+    count: usize,
+    jobs: Vec<ObservedPendingWorkItem>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedPendingWorkItem {
+    id: String,
+    call_id: String,
+    title: Option<String>,
+    command: Option<String>,
+    process_id: Option<String>,
+    cell_id: Option<String>,
+    ready: bool,
+}
+
 pub(super) fn check(name: &str, arguments: &str) -> Option<Check> {
     if arguments.len() > MAX_BYTES {
         return None;
@@ -222,8 +304,16 @@ pub(super) fn outcome(check: Check, output: &ResponseInputItem) -> Option<Finger
             if !duration.is_finite() || duration < 0.0 {
                 return None;
             }
-            let target = lines
-                .next()?
+            let line = lines.next()?;
+            let (work_kind, session_line) = if let Some(kind) = line.strip_prefix("Work kind: ") {
+                if !matches!(kind, "task" | "service") {
+                    return None;
+                }
+                (Some(kind), lines.next()?)
+            } else {
+                (None, line)
+            };
+            let target = session_line
                 .strip_prefix("Process running with session ID ")?
                 .parse::<i32>()
                 .ok()?;
@@ -240,38 +330,32 @@ pub(super) fn outcome(check: Check, output: &ResponseInputItem) -> Option<Finger
                 line
             };
             // Any actual output (including truncation notices) or exit resets the episode.
-            (output_label == "Output:" && lines.next().is_none()).then(|| digest(b"running-empty"))
+            (output_label == "Output:" && lines.next().is_none()).then(|| match work_kind {
+                Some(kind) => digest(format!("running-empty:{kind}").as_bytes()),
+                None => digest(b"running-empty"),
+            })
         }
         Check::Agents(_) => {
-            let value: serde_json::Value = serde_json::from_str(text).ok()?;
-            let object = value.as_object()?;
-            if object.len() != 1 {
+            let parsed: ObservedAgentsResult = serde_json::from_str(text).ok()?;
+            if parsed.agents.len() > 32 {
                 return None;
             }
-            let agents = object.get("agents")?.as_array()?;
-            if agents.len() > 32 {
-                return None;
-            }
-            let mut lifecycle = Vec::with_capacity(agents.len());
-            for agent in agents {
-                let object = agent.as_object()?;
-                if object.len() != 3 || !object.contains_key("context") {
+            let mut lifecycle = Vec::with_capacity(parsed.agents.len());
+            for mut agent in parsed.agents {
+                let ObservedContext = agent.context;
+                if agent.agent_name.is_empty() || agent.agent_name.len() > MAX_ID_BYTES {
                     return None;
                 }
-                let name = object.get("agent_name")?.as_str()?;
-                if name.is_empty() || name.len() > MAX_ID_BYTES {
-                    return None;
+                if let Some(pending_work) = &mut agent.pending_work {
+                    pending_work.jobs.sort_unstable_by(|left, right| {
+                        (&left.id, &left.call_id).cmp(&(&right.id, &right.call_id))
+                    });
                 }
-                let _: AgentStatus =
-                    serde_json::from_value(object.get("agent_status")?.clone()).ok()?;
-                if !object["context"].is_null() && !object["context"].is_object() {
-                    return None;
-                }
-                lifecycle.push((name, &object["agent_status"]));
+                lifecycle.push((agent.agent_name, agent.agent_status, agent.pending_work));
             }
             // Context token estimates/timestamps advance merely from checking status.
-            // Compare structured lifecycle, preserving completion/error content.
-            lifecycle.sort_unstable_by_key(|(name, _)| *name);
+            // Compare structured lifecycle and pending work, preserving completion/error content.
+            lifecycle.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             if lifecycle.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                 return None;
             }
