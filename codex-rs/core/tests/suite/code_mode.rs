@@ -6881,6 +6881,11 @@ async fn code_mode_background_keeps_running_on_later_turn(
         .with_model("test-gpt-5.1-codex")
         .with_config(|config| {
             config.features.enable(Feature::CodeMode).unwrap();
+            // Legacy polling: the model reads this finished cell through `wait`.
+            config
+                .features
+                .disable(Feature::AsyncProcessCompletion)
+                .unwrap();
             config.features.enable(Feature::CriticalPathTiming).unwrap();
         });
     let test = builder.build(&server).await?;
@@ -7118,6 +7123,8 @@ async fn code_mode_interrupt_terminates_active_cells_and_nested_tools(
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
             let _ = config.features.enable(Feature::CodeMode);
+            // Legacy polling: the model checks terminated cells through `wait`.
+            let _ = config.features.disable(Feature::AsyncProcessCompletion);
             let _ = config.features.enable(Feature::CodeModeHost);
             match termination {
                 HostTurnEnd::Interrupt => {
