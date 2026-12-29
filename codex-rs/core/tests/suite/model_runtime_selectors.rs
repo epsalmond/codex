@@ -203,8 +203,11 @@ async fn remote_tool_mode_selector_overrides_feature_flags() -> Result<()> {
             // Code-mode entrypoints.
             codex_code_mode::PUBLIC_TOOL_NAME.to_string(),
             codex_code_mode::WAIT_TOOL_NAME.to_string(),
-            // Multi-agent v2 is on by default in the fork and stays a direct model tool.
+            // Multi-agent v2 (with model lookup and `close_agents`) is on by default in the fork
+            // and stays a direct model tool.
+            "list_agent_models".to_string(),
             MULTI_AGENT_V2_NAMESPACE.to_string(),
+            "close_agents".to_string(),
             // Hosted Responses tool.
             "web_search".to_string(),
         ]
@@ -438,7 +441,7 @@ async fn migrating_only_the_project_agent_setting_preserves_v1_tools() -> Result
     std::fs::write(
         home.path().join(CONFIG_TOML_FILE),
         format!(
-            "[features]\nmulti_agent = false\n[projects.{project_key}]\ntrust_level = 'trusted'"
+            "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n[projects.{project_key}]\ntrust_level = 'trusted'"
         ),
     )?;
     let project_dir = project.path().join(".codex");
