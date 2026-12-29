@@ -414,6 +414,85 @@ fn strict_action_and_output_grammar_preserves_real_targets_and_progress() {
 }
 
 #[test]
+fn process_outcome_accepts_work_kind_and_rejects_unknown_work_kind() {
+    let task_a = output(
+        "Chunk ID: aaa111\nWall time: 5.0010 seconds\nWork kind: task\nProcess running with session ID 7\nOriginal token count: 0\nOutput:\n",
+    );
+    let task_b = output(
+        "Chunk ID: bbb222\nWall time: 5.0099 seconds\nWork kind: task\nProcess running with session ID 7\nOriginal token count: 0\nOutput:\n",
+    );
+    let service = output(
+        "Chunk ID: ccc333\nWall time: 5.0010 seconds\nWork kind: service\nProcess running with session ID 7\nOriginal token count: 0\nOutput:\n",
+    );
+    let unknown_kind = output(
+        "Chunk ID: ddd444\nWall time: 5.0010 seconds\nWork kind: daemon\nProcess running with session ID 7\nOriginal token count: 0\nOutput:\n",
+    );
+    let with_output = output(
+        "Chunk ID: eee555\nWall time: 5.0010 seconds\nWork kind: task\nProcess running with session ID 7\nOriginal token count: 0\nOutput:\nhello",
+    );
+    let task_outcome = observation::outcome(Check::Process(7), &task_a);
+    assert!(task_outcome.is_some());
+    assert_eq!(
+        task_outcome,
+        observation::outcome(Check::Process(7), &task_b)
+    );
+    assert_ne!(
+        task_outcome,
+        observation::outcome(Check::Process(7), &service)
+    );
+    assert_eq!(observation::outcome(Check::Process(7), &unknown_kind), None);
+    assert_eq!(observation::outcome(Check::Process(7), &with_output), None);
+    assert_eq!(observation::outcome(Check::Process(8), &task_a), None);
+}
+
+#[test]
+fn list_agents_outcome_accepts_pending_work_and_unloaded_status() {
+    let action = observation::check("list_agents", "{}").unwrap();
+    let legacy =
+        output(r#"{"agents":[{"agent_name":"worker","agent_status":"running","context":null}]}"#);
+    let with_null_pending = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"running","context":{"active_tokens":100},"pending_work":null}]}"#,
+    );
+    let unloaded = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"unloaded","context":null,"pending_work":{"count":0,"jobs":[]}}]}"#,
+    );
+    let job_running = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"running","context":null,"pending_work":{"count":1,"jobs":[{"id":"c1","call_id":"call-1","title":"build","command":"cargo test","process_id":"7","cell_id":null,"ready":false}]}}]}"#,
+    );
+    let job_ready = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"running","context":null,"pending_work":{"count":1,"jobs":[{"id":"c1","call_id":"call-1","title":"build","command":"cargo test","process_id":"7","cell_id":null,"ready":true}]}}]}"#,
+    );
+    let unknown_field = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"running","context":null,"pending_work":null,"extra":1}]}"#,
+    );
+    let missing_context = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"running","pending_work":null}]}"#,
+    );
+    let invalid_context = output(
+        r#"{"agents":[{"agent_name":"worker","agent_status":"running","context":"bad","pending_work":null}]}"#,
+    );
+
+    assert!(observation::outcome(action, &with_null_pending).is_some());
+    assert_eq!(
+        observation::outcome(action, &legacy),
+        observation::outcome(action, &with_null_pending)
+    );
+    assert!(observation::outcome(action, &unloaded).is_some());
+    assert_ne!(
+        observation::outcome(action, &with_null_pending),
+        observation::outcome(action, &unloaded)
+    );
+    assert!(observation::outcome(action, &job_running).is_some());
+    assert_ne!(
+        observation::outcome(action, &job_running),
+        observation::outcome(action, &job_ready)
+    );
+    assert_eq!(observation::outcome(action, &unknown_field), None);
+    assert_eq!(observation::outcome(action, &missing_context), None);
+    assert_eq!(observation::outcome(action, &invalid_context), None);
+}
+
+#[test]
 fn timer_only_wrapper_recognizes_ordinary_timer_variations_and_preserves_real_cells() {
     for code in [
         "await new Promise(resolve=>setTimeout(resolve,14000))",
