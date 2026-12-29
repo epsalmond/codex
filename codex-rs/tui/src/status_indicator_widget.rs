@@ -303,8 +303,10 @@ impl StatusIndicator<'_> {
     fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let row = self.row;
         let now = row.prepared_at.unwrap_or_else(Instant::now);
-        let elapsed_duration = self.timer.display_elapsed_at(now);
-        let pretty_elapsed = fmt_elapsed_compact(elapsed_duration.as_secs());
+        let pretty_elapsed = self
+            .timer
+            .display_elapsed_at(now)
+            .map(|elapsed| fmt_elapsed_compact(elapsed.as_secs()));
         let progress =
             MotionMode::from_animations_enabled(row.animations_enabled && row.effects.progress);
         let mut spans = Vec::with_capacity(5);
@@ -319,17 +321,34 @@ impl StatusIndicator<'_> {
             spans.push(" ".into());
         }
         spans.extend(row.header_spans(now, label_columns));
-        if !spans.is_empty() {
-            spans.push(" ".into());
-        }
-        if self.show_interrupt_hint
-            && let Some(interrupt_binding) = row.interrupt_binding
-        {
-            spans.push(format!("({pretty_elapsed} • ").dim());
-            spans.extend(interrupt_binding.spans());
-            spans.push(" to interrupt)".dim());
-        } else {
-            spans.push(format!("({pretty_elapsed})").dim());
+        let interrupt_binding = self
+            .show_interrupt_hint
+            .then_some(row.interrupt_binding)
+            .flatten();
+        match (pretty_elapsed, interrupt_binding) {
+            (Some(pretty_elapsed), Some(interrupt_binding)) => {
+                if !spans.is_empty() {
+                    spans.push(" ".into());
+                }
+                spans.push(format!("({pretty_elapsed} • ").dim());
+                spans.extend(interrupt_binding.spans());
+                spans.push(" to interrupt)".dim());
+            }
+            (Some(pretty_elapsed), None) => {
+                if !spans.is_empty() {
+                    spans.push(" ".into());
+                }
+                spans.push(format!("({pretty_elapsed})").dim());
+            }
+            (None, Some(interrupt_binding)) => {
+                if !spans.is_empty() {
+                    spans.push(" ".into());
+                }
+                spans.push("(".dim());
+                spans.extend(interrupt_binding.spans());
+                spans.push(" to interrupt)".dim());
+            }
+            (None, None) => {}
         }
         if let Some(message) = &row.inline_message {
             // Keep optional context after elapsed/interrupt text so that core
@@ -563,6 +582,40 @@ mod tests {
             .collect::<String>();
 
         insta::assert_snapshot!(line.trim_end(), @"Working (1s • esc to interrupt)");
+    }
+
+    #[test]
+    fn renders_unknown_elapsed_without_zero_timer() {
+        let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut w = StatusIndicatorWidget::new(
+            tx,
+            crate::tui::FrameRequester::test_dummy(),
+            /*animations_enabled*/ false,
+            Default::default(),
+        );
+        let mut timer = StatusTimer::default();
+        timer.reset_at(/*elapsed*/ None, Instant::now());
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 1)).expect("terminal");
+        terminal
+            .draw(|f| w.with_timer(&timer).render(f.area(), f.buffer_mut()))
+            .expect("draw");
+        let with_hint = terminal.backend().buffer().content()[..80]
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert_eq!(with_hint.trim_end(), "Working (esc to interrupt)");
+
+        w.set_interrupt_hint_visible(/*visible*/ false);
+        terminal
+            .draw(|f| w.with_timer(&timer).render(f.area(), f.buffer_mut()))
+            .expect("draw");
+        let without_hint = terminal.backend().buffer().content()[..80]
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert_eq!(without_hint.trim_end(), "Working");
     }
 
     #[test]

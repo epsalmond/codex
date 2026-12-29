@@ -61,11 +61,19 @@ impl TurnLifecycleState {
     }
 
     pub(super) fn start(&mut self, now: Instant) {
+        self.start_with_timestamp(Some(now));
+    }
+
+    pub(super) fn start_replayed(&mut self, started_at: Option<Instant>) {
+        self.start_with_timestamp(started_at);
+    }
+
+    fn start_with_timestamp(&mut self, started_at: Option<Instant>) {
         self.steer_hint = SteerHint::Hidden;
         self.agent_turn_running = true;
         self.sleep_item_id = None;
         self.running_from_history = false;
-        self.goal_status_active_turn_started_at = Some(now);
+        self.goal_status_active_turn_started_at = started_at;
         self.sleep_inhibitor.set_turn_running(/*turn_running*/ true);
     }
 
@@ -89,9 +97,26 @@ impl TurnLifecycleState {
     }
 
     pub(super) fn restore_running(&mut self, running: bool, now: Instant) {
+        let started_at = if running {
+            if self.agent_turn_running {
+                self.goal_status_active_turn_started_at
+            } else {
+                Some(now)
+            }
+        } else {
+            None
+        };
+        self.restore_running_with_started_at(running, started_at);
+    }
+
+    pub(super) fn restore_running_with_started_at(
+        &mut self,
+        running: bool,
+        started_at: Option<Instant>,
+    ) {
         self.steer_hint = SteerHint::Hidden;
         self.agent_turn_running = running;
-        self.goal_status_active_turn_started_at = running.then_some(now);
+        self.goal_status_active_turn_started_at = if running { started_at } else { None };
         self.sleep_inhibitor.set_turn_running(running);
     }
 
@@ -148,5 +173,31 @@ mod tests {
 
         assert!(state.take_budget_limited("turn-1"));
         assert!(!state.take_budget_limited("turn-1"));
+    }
+
+    #[test]
+    fn start_replayed_preserves_known_or_unknown_start_timestamp() {
+        let mut state = TurnLifecycleState::new(/*prevent_idle_sleep*/ false);
+        let now = Instant::now();
+        let earlier = now - std::time::Duration::from_secs(/*secs*/ 45);
+
+        state.start_replayed(Some(earlier));
+        assert!(state.agent_turn_running);
+        assert_eq!(state.goal_status_active_turn_started_at, Some(earlier));
+        assert!(state.sleep_inhibitor.is_turn_running());
+
+        state.restore_running(/*running*/ true, now);
+        assert_eq!(state.goal_status_active_turn_started_at, Some(earlier));
+
+        state.start_replayed(/*started_at*/ None);
+        assert!(state.agent_turn_running);
+        assert_eq!(state.goal_status_active_turn_started_at, None);
+        assert!(state.sleep_inhibitor.is_turn_running());
+
+        state.restore_running(/*running*/ true, now);
+        assert_eq!(state.goal_status_active_turn_started_at, None);
+
+        state.start(now);
+        assert_eq!(state.goal_status_active_turn_started_at, Some(now));
     }
 }

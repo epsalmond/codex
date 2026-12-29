@@ -52,6 +52,11 @@ impl ChatWidget {
     /// The bottom pane only has one running flag, but this module treats it as a derived state of
     /// both the agent turn lifecycle and MCP startup lifecycle.
     pub(super) fn update_task_running_state(&mut self) {
+        self.sync_bottom_pane_task_running();
+        self.refresh_status_surfaces();
+    }
+
+    pub(super) fn sync_bottom_pane_task_running(&mut self) {
         self.bottom_pane
             .set_persistent_turn(self.turn_lifecycle.is_persistent_turn());
         self.bottom_pane.set_task_running(
@@ -65,7 +70,6 @@ impl ChatWidget {
         {
             self.bottom_pane.hide_status_indicator();
         }
-        self.refresh_status_surfaces();
     }
 
     pub(super) fn collect_runtime_metrics_delta(&mut self) {
@@ -97,6 +101,31 @@ impl ChatWidget {
     // Raw reasoning uses the same flow as summarized reasoning
 
     pub(super) fn on_task_started(&mut self) {
+        self.start_task(TurnStartMode::Live(Instant::now()));
+    }
+
+    pub(super) fn on_replayed_task_started(&mut self, started_at: Option<i64>) {
+        self.on_replayed_task_started_at(
+            started_at,
+            chrono::Utc::now().timestamp(),
+            Instant::now(),
+        );
+    }
+
+    pub(super) fn on_replayed_task_started_at(
+        &mut self,
+        started_at: Option<i64>,
+        now_unix_secs: i64,
+        now_instant: Instant,
+    ) {
+        let clock = restored_turn_clock(started_at, now_unix_secs, now_instant);
+        self.start_task(TurnStartMode::Replayed {
+            clock,
+            now: now_instant,
+        });
+    }
+
+    fn start_task(&mut self, mode: TurnStartMode) {
         self.retire_year_recap();
         self.status_state.program_status_after_turn =
             crate::terminal_program_status::ProgramStatus::Idle;
@@ -108,7 +137,12 @@ impl ChatWidget {
         }
         self.input_queue.user_turn_pending_start = false;
         self.reset_safety_buffering_for_turn_start();
-        self.turn_lifecycle.start(Instant::now());
+        match mode {
+            TurnStartMode::Live(now) => self.turn_lifecycle.start(now),
+            TurnStartMode::Replayed { clock, .. } => {
+                self.turn_lifecycle.start_replayed(clock.started_at)
+            }
+        }
         self.transcript.reset_turn_flags();
         self.adaptive_chunking.reset();
         if self.plan_stream_controller.take().is_some() {
@@ -119,9 +153,15 @@ impl ChatWidget {
         self.bottom_pane.clear_quit_shortcut_hint();
         self.quit_shortcut_expires_at = None;
         self.quit_shortcut_key = None;
-        self.update_task_running_state();
+        self.sync_bottom_pane_task_running();
         self.bottom_pane.ensure_status_indicator();
-        self.bottom_pane.reset_status_timer(Duration::ZERO);
+        match mode {
+            TurnStartMode::Live(_) => self.bottom_pane.reset_status_timer(Duration::ZERO),
+            TurnStartMode::Replayed { clock, now } => {
+                self.bottom_pane.reset_status_timer_at(clock.elapsed, now)
+            }
+        }
+        self.refresh_status_surfaces();
         self.status_state.retry_status_header = None;
         self.clear_active_hook_cell();
         self.status_state.pending_status_indicator_restore = false;
@@ -141,16 +181,6 @@ impl ChatWidget {
             /*body*/ None,
         );
         self.request_redraw();
-    }
-
-    pub(super) fn on_replayed_task_started(&mut self, started_at: Option<i64>) {
-        self.on_task_started();
-        if let Some(started_at) = started_at {
-            let elapsed_secs = chrono::Utc::now().timestamp().saturating_sub(started_at);
-            self.bottom_pane.reset_status_timer(Duration::from_secs(
-                elapsed_secs.try_into().unwrap_or_default(),
-            ));
-        }
     }
 
     pub(super) fn on_task_complete(
@@ -711,5 +741,87 @@ impl ChatWidget {
         self.transcript.last_plan_progress = (total > 0).then_some((completed, total));
         self.refresh_status_surfaces();
         self.add_to_history(history_cell::new_plan_update(update));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStartMode {
+    Live(Instant),
+    Replayed {
+        clock: RestoredTurnClock,
+        now: Instant,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RestoredTurnClock {
+    pub(super) elapsed: Option<Duration>,
+    pub(super) started_at: Option<Instant>,
+}
+
+pub(super) fn restored_turn_clock(
+    started_at: Option<i64>,
+    now_unix_secs: i64,
+    now_instant: Instant,
+) -> RestoredTurnClock {
+    let Some(started_at) = started_at else {
+        return RestoredTurnClock {
+            elapsed: None,
+            started_at: None,
+        };
+    };
+    let elapsed_secs = u64::try_from(now_unix_secs.saturating_sub(started_at)).unwrap_or(0);
+    let elapsed = Duration::from_secs(elapsed_secs);
+    RestoredTurnClock {
+        elapsed: Some(elapsed),
+        started_at: now_instant.checked_sub(elapsed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn restored_turn_clock_anchors_past_timestamp() {
+        let now_instant = Instant::now();
+        let now_unix = 1_760_000_200;
+        let clock = restored_turn_clock(Some(now_unix - 125), now_unix, now_instant);
+
+        assert_eq!(clock.elapsed, Some(Duration::from_secs(/*secs*/ 125)));
+        assert_eq!(
+            clock.started_at,
+            now_instant.checked_sub(Duration::from_secs(/*secs*/ 125))
+        );
+    }
+
+    #[test]
+    fn restored_turn_clock_clamps_future_and_skewed_timestamps() {
+        let now_instant = Instant::now();
+        let now_unix = 1_760_000_200;
+
+        for skewed in [now_unix + 90, i64::MAX] {
+            let clock = restored_turn_clock(Some(skewed), now_unix, now_instant);
+            assert_eq!(clock.elapsed, Some(Duration::ZERO));
+            assert_eq!(clock.started_at, Some(now_instant));
+        }
+
+        let extreme_past = restored_turn_clock(Some(i64::MIN), now_unix, now_instant);
+        let expected_elapsed = Duration::from_secs(i64::MAX as u64);
+        assert_eq!(extreme_past.elapsed, Some(expected_elapsed));
+        assert_eq!(
+            extreme_past.started_at,
+            now_instant.checked_sub(expected_elapsed)
+        );
+    }
+
+    #[test]
+    fn restored_turn_clock_preserves_unknown_when_started_at_missing() {
+        let now_instant = Instant::now();
+        let clock = restored_turn_clock(/*started_at*/ None, 1_760_000_200, now_instant);
+
+        assert_eq!(clock.elapsed, None);
+        assert_eq!(clock.started_at, None);
     }
 }

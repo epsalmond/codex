@@ -2028,3 +2028,155 @@ async fn stream_recovery_restores_previous_status_header() {
     assert!(chat.bottom_pane.status_widget().is_none());
     assert!(chat.active_cell_is_stream_tail());
 }
+
+#[tokio::test]
+async fn replayed_in_progress_turn_restores_lifecycle_and_working_timer_from_started_at() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    let started_at = chrono::Utc::now().timestamp() - 125;
+    let replay_instant = Instant::now();
+
+    chat.replay_thread_turns(
+        vec![AppServerTurn {
+            started_at: Some(started_at),
+            ..app_server_turn(
+                "turn-1",
+                AppServerTurnStatus::InProgress,
+                /*duration_ms*/ None,
+                /*error*/ None,
+            )
+        }],
+        ReplayKind::ThreadSnapshot,
+    );
+    drain_insert_history(&mut rx);
+
+    let before = chrono::Utc::now().timestamp() - started_at;
+    let elapsed = chat.bottom_pane.status_elapsed().unwrap().as_secs() as i64;
+    let after = chrono::Utc::now().timestamp() - started_at;
+    assert!(
+        (before - 1..=after).contains(&elapsed),
+        "{elapsed} not in {before}..={after}"
+    );
+    let lifecycle_start = chat
+        .turn_lifecycle
+        .goal_status_active_turn_started_at
+        .expect("replayed turn with started_at should anchor lifecycle start");
+    assert!(
+        replay_instant.saturating_duration_since(lifecycle_start)
+            >= std::time::Duration::from_secs(/*secs*/ 120),
+        "lifecycle start should be anchored to started_at, not Instant::now()"
+    );
+
+    // Reconnected input restoration must preserve the restored timer and lifecycle anchor.
+    let input = chat.capture_thread_input_state();
+    chat.restore_reconnected_input(input, &[]);
+    assert_eq!(
+        chat.turn_lifecycle.goal_status_active_turn_started_at,
+        Some(lifecycle_start)
+    );
+    assert!(
+        chat.bottom_pane.status_elapsed().unwrap()
+            >= std::time::Duration::from_secs(/*secs*/ 120)
+    );
+
+    // Completing the turn stops the timer; starting a live next turn resets it to 0s.
+    super::helpers::handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+    assert!(!chat.bottom_pane.is_task_running());
+    assert_eq!(chat.bottom_pane.status_elapsed(), None);
+    assert_eq!(chat.turn_lifecycle.goal_status_active_turn_started_at, None);
+
+    handle_turn_started(&mut chat, "turn-2");
+    assert!(chat.bottom_pane.is_task_running());
+    assert!(
+        chat.bottom_pane.status_elapsed().unwrap()
+            < std::time::Duration::from_secs(/*secs*/ 10)
+    );
+    assert!(
+        chat.turn_lifecycle
+            .goal_status_active_turn_started_at
+            .is_some_and(|next_start| next_start > lifecycle_start)
+    );
+}
+
+#[tokio::test]
+async fn replayed_in_progress_turn_clamps_future_started_at_working_timer() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let before = Instant::now();
+    let future_started_at = chrono::Utc::now().timestamp() + 300;
+
+    chat.replay_thread_turns(
+        vec![AppServerTurn {
+            started_at: Some(future_started_at),
+            ..app_server_turn(
+                "turn-skewed",
+                AppServerTurnStatus::InProgress,
+                /*duration_ms*/ None,
+                /*error*/ None,
+            )
+        }],
+        ReplayKind::ThreadSnapshot,
+    );
+    drain_insert_history(&mut rx);
+
+    assert!(chat.bottom_pane.is_task_running());
+    let elapsed = chat
+        .bottom_pane
+        .status_elapsed()
+        .expect("future timestamp should clamp to zero, not panic or wrap");
+    assert!(elapsed < std::time::Duration::from_secs(/*secs*/ 10));
+    let lifecycle_start = chat
+        .turn_lifecycle
+        .goal_status_active_turn_started_at
+        .expect("clamped timestamp should anchor lifecycle start at now");
+    assert!(lifecycle_start >= before);
+    let first_row = render_bottom_first_row(&chat, /*width*/ 80);
+    assert!(
+        first_row.contains("Working (0s • esc to interrupt)"),
+        "expected clamped 0s working row, got: {first_row:?}"
+    );
+}
+
+#[tokio::test]
+async fn replayed_in_progress_turn_without_started_at_preserves_unknown_working_timer() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+
+    chat.replay_thread_turns(
+        vec![app_server_turn(
+            "turn-unknown",
+            AppServerTurnStatus::InProgress,
+            /*duration_ms*/ None,
+            /*error*/ None,
+        )],
+        ReplayKind::ThreadSnapshot,
+    );
+    drain_insert_history(&mut rx);
+
+    assert!(chat.bottom_pane.is_task_running());
+    assert_eq!(chat.bottom_pane.status_elapsed(), None);
+    assert_eq!(chat.turn_lifecycle.goal_status_active_turn_started_at, None);
+    let first_row = render_bottom_first_row(&chat, /*width*/ 80);
+    assert_eq!(first_row.trim(), "• Working (esc to interrupt)");
+
+    // Completing without server duration_ms must not fabricate a bogus elapsed duration.
+    super::helpers::handle_turn_completed(&mut chat, "turn-unknown", /*duration_ms*/ None);
+    let completion = drain_insert_history(&mut rx)
+        .into_iter()
+        .map(|lines| lines_to_single_string(&lines))
+        .collect::<String>();
+    assert!(
+        !completion.contains("Worked for"),
+        "missing started_at must not fabricate completion duration: {completion}"
+    );
+    assert!(!chat.bottom_pane.is_task_running());
+
+    // Starting a new live turn restores known elapsed accounting starting from 0s.
+    handle_turn_started(&mut chat, "turn-live");
+    assert!(chat.bottom_pane.is_task_running());
+    assert!(chat.bottom_pane.status_elapsed().is_some());
+    assert!(
+        chat.turn_lifecycle
+            .goal_status_active_turn_started_at
+            .is_some()
+    );
+}
