@@ -3,6 +3,8 @@
 //! fields (including `prompt_cache_key`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -23,17 +25,18 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
-use core_test_support::responses::mount_response_once_match;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::received_responses_requests;
 use core_test_support::responses::sse;
-use core_test_support::responses::sse_response;
 use core_test_support::responses::start_mock_server;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_routed_streaming_sse_server;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
 
@@ -51,7 +54,6 @@ const ROOT_API_KEY: &str = "root-primary-secret";
 const LOCAL_BEARER_TOKEN: &str = "local-provider-secret";
 const LOCAL_CUSTOM_HEADER: &str = "x-local-provider";
 const LOCAL_CUSTOM_HEADER_VALUE: &str = "local-provider-header-value";
-const CHILD_DELAY: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(750);
 
 struct LocalRoleOptions {
@@ -60,6 +62,47 @@ struct LocalRoleOptions {
     custom_header: Option<(&'static str, &'static str)>,
     reasoning_effort: Option<&'static str>,
     lifetime: Option<AgentLifetime>,
+}
+
+#[derive(Clone, Debug)]
+struct CapturedLocalRequest {
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+impl CapturedLocalRequest {
+    fn from_raw(raw_headers: &str, body_bytes: &[u8]) -> Self {
+        let headers = raw_headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let line = line.trim_end_matches('\r');
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect();
+        let body = serde_json::from_slice(body_bytes)
+            .expect("alternate-provider request body should be valid JSON");
+        Self { headers, body }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn body_contains_text(&self, text: &str) -> bool {
+        self.body.to_string().contains(text)
+    }
+}
+
+fn gated_sse_chunk(gate: oneshot::Receiver<()>, events: Vec<Value>) -> StreamingSseChunk {
+    StreamingSseChunk {
+        gate: Some(gate),
+        body: sse(events),
+    }
 }
 
 fn body_contains(request: &wiremock::Request, text: &str) -> bool {
@@ -136,28 +179,37 @@ fn assert_no_header_contains(requests: &[wiremock::Request], forbidden: &str, co
     }
 }
 
+fn assert_no_captured_header_contains(
+    requests: &[CapturedLocalRequest],
+    forbidden: &str,
+    context: &str,
+) {
+    for request in requests {
+        for (name, value) in &request.headers {
+            assert!(
+                !value.contains(forbidden),
+                "{context}: header `{name}` leaked forbidden value `{forbidden}`"
+            );
+        }
+    }
+}
+
 fn assert_alternate_provider_request_fields(
-    request: &ResponsesRequest,
+    request: &CapturedLocalRequest,
     child_thread_id: ThreadId,
     root_thread_id: ThreadId,
     expected_reasoning_effort: Option<&str>,
 ) {
-    let body = request.body_json();
+    let body = &request.body;
     let child_id = child_thread_id.to_string();
     let session_id = root_thread_id.to_string();
     assert_eq!(body["model"], json!(LOCAL_MODEL));
-    assert_eq!(request_thread_id(&body), Some(child_id.as_str()));
+    assert_eq!(request_thread_id(body), Some(child_id.as_str()));
     assert_ne!(child_id, session_id);
     assert_eq!(body["client_metadata"]["session_id"], json!(session_id));
     assert_eq!(body["prompt_cache_key"], json!(session_id));
-    assert_eq!(
-        request.header("session-id").as_deref(),
-        Some(session_id.as_str())
-    );
-    assert_eq!(
-        request.header("thread-id").as_deref(),
-        Some(child_id.as_str())
-    );
+    assert_eq!(request.header("session-id"), Some(session_id.as_str()));
+    assert_eq!(request.header("thread-id"), Some(child_id.as_str()));
     assert_eq!(body["store"], json!(false));
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["tool_choice"], json!("auto"));
@@ -170,7 +222,7 @@ fn assert_alternate_provider_request_fields(
     assert_eq!(
         body.get("service_tier"),
         None,
-        "OpenAI service_tier should be omitted for alternate-provider fallback models"
+        "service_tier should be omitted when not configured and fallback model metadata advertises no service_tiers"
     );
     let reasoning = body["reasoning"]
         .as_object()
@@ -279,7 +331,51 @@ async fn mount_root_spawn(server: &wiremock::MockServer) -> ResponseMock {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     let root_server = start_mock_server().await;
-    let local_server = start_mock_server().await;
+    let (release_child_initial, child_initial_gate) = oneshot::channel();
+    let (release_child_followup, child_followup_gate) = oneshot::channel();
+    let captured_local_requests = Arc::new(Mutex::new(Vec::<CapturedLocalRequest>::new()));
+    let captured_for_matcher = Arc::clone(&captured_local_requests);
+    let (local_server, _completions) = start_routed_streaming_sse_server(
+        vec![
+            // Route 0: child initial turn on the alternate provider reports a question.
+            vec![vec![gated_sse_chunk(
+                child_initial_gate,
+                vec![
+                    ev_response_created("child-initial"),
+                    ev_assistant_message("child-initial-message", CHILD_QUESTION),
+                    ev_completed("child-initial"),
+                ],
+            )]],
+            // Route 1: child follow-up turn stays on the alternate provider and reports the answer.
+            vec![vec![gated_sse_chunk(
+                child_followup_gate,
+                vec![
+                    ev_response_created("child-followup"),
+                    ev_assistant_message("child-followup-message", CHILD_FINAL_ANSWER),
+                    ev_completed("child-followup"),
+                ],
+            )]],
+        ],
+        move |raw_headers, body| {
+            let captured = CapturedLocalRequest::from_raw(raw_headers, body);
+            let is_child = captured.body_contains_text(CHILD_PROMPT)
+                && !captured.body_contains_text(ROOT_PROMPT);
+            let is_followup = captured.body_contains_text(FOLLOWUP_PROMPT);
+            captured_for_matcher
+                .lock()
+                .expect("capture lock")
+                .push(captured);
+            if !is_child {
+                None
+            } else if is_followup {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        },
+    )
+    .await;
+
     let local_base_url = format!("{}/v1", local_server.uri());
     let mut builder = test_codex()
         .with_auth(CodexAuth::from_api_key(ROOT_API_KEY))
@@ -302,21 +398,6 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     let mut created_threads = test.thread_manager.subscribe_thread_created();
 
     mount_root_spawn(&root_server).await;
-
-    // Child initial turn on the alternate provider reports a question that wakes the root.
-    mount_response_once_match(
-        &local_server,
-        |request: &wiremock::Request| {
-            is_child_request(request) && !body_contains(request, FOLLOWUP_PROMPT)
-        },
-        sse_response(sse(vec![
-            ev_response_created("child-initial"),
-            ev_assistant_message("child-initial-message", CHILD_QUESTION),
-            ev_completed("child-initial"),
-        ]))
-        .set_delay(CHILD_DELAY),
-    )
-    .await;
 
     // Root Wake #1 consumes the child report on the primary provider and sends a follow-up.
     let followup_args = json!({
@@ -354,21 +435,6 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     )
     .await;
 
-    // Child follow-up turn stays on the alternate provider and reports the final answer.
-    mount_response_once_match(
-        &local_server,
-        |request: &wiremock::Request| {
-            is_child_request(request) && body_contains(request, FOLLOWUP_PROMPT)
-        },
-        sse_response(sse(vec![
-            ev_response_created("child-followup"),
-            ev_assistant_message("child-followup-message", CHILD_FINAL_ANSWER),
-            ev_completed("child-followup"),
-        ]))
-        .set_delay(CHILD_DELAY),
-    )
-    .await;
-
     // Root Wake #2 consumes the child's final report on the primary provider.
     mount_sse_once_match(
         &root_server,
@@ -381,21 +447,35 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     )
     .await;
 
+    // Root finishes its delegating turn before releasing the child's initial report.
     test.submit_text_turn(ROOT_PROMPT).await?;
     let child_thread_id = created_threads.recv().await?;
     let child = test.thread_manager.get_thread(child_thread_id).await?;
+    local_server.wait_for_request_count(1).await;
+    let _ = release_child_initial.send(());
 
-    // Wait for both root wake turns (initial report -> followup -> final report).
-    for _ in 0..2 {
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::TurnStarted(_))
-        })
-        .await;
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::TurnComplete(_))
-        })
-        .await;
-    }
+    // Wait for Root Wake #1 (consumes CHILD_QUESTION, calls followup_task, finishes turn) before
+    // releasing the child's follow-up report.
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    local_server.wait_for_request_count(2).await;
+    let _ = release_child_followup.send(());
+
+    // Wait for Root Wake #2 (consumes CHILD_FINAL_ANSWER and finishes turn).
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
     assert_no_turn_starts(&test.codex, SETTLE).await;
 
     let snapshot = child.config_snapshot().await;
@@ -405,7 +485,10 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     );
 
     let root_requests = received_responses_requests(&root_server).await;
-    let local_requests = received_responses_requests(&local_server).await;
+    let local_requests = captured_local_requests
+        .lock()
+        .expect("capture lock")
+        .clone();
     assert_eq!(
         (root_requests.len(), local_requests.len()),
         (5, 2),
@@ -452,12 +535,12 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     // Every child request stays on the alternate provider with isolated auth and request fields.
     for (index, request) in local_requests.iter().enumerate() {
         assert_eq!(
-            request.header("authorization").as_deref(),
+            request.header("authorization"),
             Some(format!("Bearer {LOCAL_BEARER_TOKEN}").as_str()),
             "local_server request {index} must use the alternate provider bearer token"
         );
         assert_eq!(
-            request.header(LOCAL_CUSTOM_HEADER).as_deref(),
+            request.header(LOCAL_CUSTOM_HEADER),
             Some(LOCAL_CUSTOM_HEADER_VALUE),
             "local_server request {index} must include alternate provider custom headers"
         );
@@ -478,7 +561,6 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
     assert!(local_requests[1].body_contains_text(FOLLOWUP_PROMPT));
 
     let raw_root_requests = root_server.received_requests().await.unwrap_or_default();
-    let raw_local_requests = local_server.received_requests().await.unwrap_or_default();
     assert_eq!(
         raw_root_requests
             .iter()
@@ -488,17 +570,42 @@ async fn role_model_provider_routes_child_to_that_provider() -> Result<()> {
         "the child must not call the root provider"
     );
     assert_no_header_contains(&raw_root_requests, LOCAL_BEARER_TOKEN, "root_server");
-    assert_no_header_contains(&raw_local_requests, ROOT_API_KEY, "local_server");
+    assert_no_captured_header_contains(&local_requests, ROOT_API_KEY, "local_server");
 
     child.shutdown_and_wait().await?;
     test.codex.shutdown_and_wait().await?;
+    local_server.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unauthenticated_alternate_provider_omits_root_chatgpt_credentials() -> Result<()> {
     let root_server = start_mock_server().await;
-    let local_server = start_mock_server().await;
+    let (release_child, child_gate) = oneshot::channel();
+    let captured_local_requests = Arc::new(Mutex::new(Vec::<CapturedLocalRequest>::new()));
+    let captured_for_matcher = Arc::clone(&captured_local_requests);
+    let (local_server, _completions) = start_routed_streaming_sse_server(
+        vec![vec![vec![gated_sse_chunk(
+            child_gate,
+            vec![
+                ev_response_created("child-unauth"),
+                ev_assistant_message("child-unauth-message", CHILD_FINAL_ANSWER),
+                ev_completed("child-unauth"),
+            ],
+        )]]],
+        move |raw_headers, body| {
+            let captured = CapturedLocalRequest::from_raw(raw_headers, body);
+            let is_child = captured.body_contains_text(CHILD_PROMPT)
+                && !captured.body_contains_text(ROOT_PROMPT);
+            captured_for_matcher
+                .lock()
+                .expect("capture lock")
+                .push(captured);
+            is_child.then_some(0)
+        },
+    )
+    .await;
+
     let local_base_url = format!("{}/v1", local_server.uri());
     let mut builder = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
@@ -521,17 +628,6 @@ async fn unauthenticated_alternate_provider_omits_root_chatgpt_credentials() -> 
     let mut created_threads = test.thread_manager.subscribe_thread_created();
 
     mount_root_spawn(&root_server).await;
-    mount_response_once_match(
-        &local_server,
-        is_child_request,
-        sse_response(sse(vec![
-            ev_response_created("child-unauth"),
-            ev_assistant_message("child-unauth-message", CHILD_FINAL_ANSWER),
-            ev_completed("child-unauth"),
-        ]))
-        .set_delay(CHILD_DELAY),
-    )
-    .await;
     mount_sse_once_match(
         &root_server,
         |request: &wiremock::Request| body_contains(request, CHILD_FINAL_ANSWER),
@@ -543,8 +639,12 @@ async fn unauthenticated_alternate_provider_omits_root_chatgpt_credentials() -> 
     )
     .await;
 
+    // Root finishes its delegating turn before releasing the child's report.
     test.submit_text_turn(ROOT_PROMPT).await?;
     let child_thread_id = created_threads.recv().await?;
+    local_server.wait_for_request_count(1).await;
+    let _ = release_child.send(());
+
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnStarted(_))
     })
@@ -556,7 +656,10 @@ async fn unauthenticated_alternate_provider_omits_root_chatgpt_credentials() -> 
     assert_no_turn_starts(&test.codex, SETTLE).await;
 
     let root_requests = received_responses_requests(&root_server).await;
-    let local_requests = received_responses_requests(&local_server).await;
+    let local_requests = captured_local_requests
+        .lock()
+        .expect("capture lock")
+        .clone();
     assert_eq!((root_requests.len(), local_requests.len()), (3, 1));
 
     let root_bodies: Vec<Value> = root_requests
@@ -595,11 +698,11 @@ async fn unauthenticated_alternate_provider_omits_root_chatgpt_credentials() -> 
         /*expected_reasoning_effort*/ None,
     );
 
-    let raw_local_requests = local_server.received_requests().await.unwrap_or_default();
-    assert_no_header_contains(&raw_local_requests, "Access Token", "local_server");
-    assert_no_header_contains(&raw_local_requests, "account_id", "local_server");
+    assert_no_captured_header_contains(&local_requests, "Access Token", "local_server");
+    assert_no_captured_header_contains(&local_requests, "account_id", "local_server");
 
     test.codex.shutdown_and_wait().await?;
+    local_server.shutdown().await;
     Ok(())
 }
 

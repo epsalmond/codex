@@ -3775,6 +3775,8 @@ fn alternate_provider_subagent_request_fields_and_prompt_cache_key_policies() ->
     assert_eq!(body["tool_choice"], json!("auto"));
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(body.get("stream_options"), None);
+    // Fallback model metadata has empty `service_tiers`, so unadvertised tiers like `"priority"`
+    // are filtered by model metadata rather than `!is_openai`.
     assert_eq!(body.get("service_tier"), None);
     assert_eq!(body["reasoning"], json!({}));
     assert!(
