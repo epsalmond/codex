@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub(crate) use close_agents::Handler as CloseAgentsHandler;
+pub(crate) use context_composition::Handler as ContextCompositionHandler;
 pub(crate) use followup_task::Handler as FollowupTaskHandler;
 pub(crate) use interrupt_agent::Handler::Interrupt as InterruptAgentHandler;
 pub(crate) use interrupt_agent::Handler::Stop as StopAgentHandler;
@@ -35,6 +36,7 @@ pub(crate) use wait::Handler as WaitAgentHandler;
 
 mod analytics;
 mod close_agents;
+mod context_composition;
 mod followup_task;
 mod interrupt_agent;
 mod list_agents;

@@ -1,3 +1,4 @@
+pub(crate) mod composition;
 mod history;
 mod media_availability;
 mod normalize;

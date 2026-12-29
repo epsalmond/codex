@@ -1032,6 +1032,7 @@ async fn code_mode_only_restricts_prompt_tools() -> Result<()> {
             // Multi-agent v2 is on by default in the fork and stays a direct model tool.
             "collaboration".to_string(),
             "close_agents".to_string(),
+            "get_context_composition".to_string(),
             "web_search".to_string()
         ]
     );
@@ -4425,6 +4426,7 @@ if (!tool) {
             // Multi-agent v2 is on by default in the fork and stays a direct model tool.
             "collaboration".to_string(),
             "close_agents".to_string(),
+            "get_context_composition".to_string(),
             "web_search".to_string()
         ]
     );

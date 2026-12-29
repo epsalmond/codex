@@ -201,6 +201,48 @@ impl Session {
         self.state.lock().await.last_context_snapshot.clone()
     }
 
+    /// Capture a consistent, side-effect-free context composition snapshot of this session.
+    ///
+    /// Reads a cloned copy of materialized history and existing captured context usage without
+    /// starting a turn, preparing a request, mutating history/watermarks/usage, or writing
+    /// artifacts.
+    pub(crate) async fn inspect_context_composition(
+        &self,
+        agent_name: String,
+        prospective_shake_mode: Option<codex_protocol::protocol::ShakeMode>,
+    ) -> crate::context_manager::composition::ContextCompositionSnapshot {
+        let is_active = self.active_turn.lock().await.is_some();
+        let (history, last_context_snapshot, ephemeral, codex_home) = {
+            let state = self.state.lock().await;
+            (
+                state.clone_history(),
+                state.last_context_snapshot.clone(),
+                state
+                    .session_configuration
+                    .original_config_do_not_use
+                    .ephemeral,
+                state.session_configuration.codex_home().clone(),
+            )
+        };
+        let artifact_store =
+            crate::artifacts::ArtifactStore::for_thread(codex_home.as_path(), self.thread_id);
+        let observed_at = chrono::Utc::now().timestamp();
+        crate::context_manager::composition::build_loaded_snapshot(
+            agent_name,
+            if is_active {
+                crate::context_manager::composition::TargetInspectionStatus::LoadedActive
+            } else {
+                crate::context_manager::composition::TargetInspectionStatus::LoadedIdle
+            },
+            observed_at,
+            &history,
+            last_context_snapshot.as_ref(),
+            !ephemeral,
+            &artifact_store,
+            prospective_shake_mode,
+        )
+    }
+
     pub(crate) async fn context_usage(&self) -> AgentContextUsage {
         let mut state = self.state.lock().await;
         if state.last_context_snapshot.is_none() {

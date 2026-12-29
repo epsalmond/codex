@@ -6845,6 +6845,8 @@ async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() 
         .expect("tree shutdown after partial subtree resume should succeed");
 }
 
+#[path = "control_tests/ancestry_tests.rs"]
+mod ancestry_tests;
 #[path = "control_tests/close_v2_tests.rs"]
 mod close_v2_tests;
 #[path = "control_tests/descendants_tests.rs"]

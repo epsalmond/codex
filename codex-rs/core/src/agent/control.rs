@@ -58,6 +58,8 @@ use tracing::Instrument;
 use tracing::warn;
 use uuid::Uuid;
 
+pub(crate) use self::ancestry::AuthorizedRelationship;
+pub(crate) use self::ancestry::AuthorizedTarget;
 pub(crate) use self::coordinator::AgentAssignmentId;
 pub(crate) use self::coordinator::AssignmentPhase;
 pub(crate) use self::coordinator::GenerationOperation;
@@ -76,6 +78,7 @@ pub(in crate::agent) use spawn::inherited_dynamic_tools;
 pub(in crate::agent) use spawn_guard::PendingSpawn;
 pub(in crate::agent) use spawn_guard::SpawnOwner;
 
+mod ancestry;
 mod api;
 #[cfg(test)]
 pub(crate) use api::ANCESTOR_MESSAGE_REJECTION;

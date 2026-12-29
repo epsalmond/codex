@@ -605,3 +605,41 @@ fn report_tool_answer_recipient_is_optional() {
             .contains_key("to")
     );
 }
+
+#[test]
+fn get_context_composition_tool_schema_matches_bounded_contract() {
+    let ToolSpec::Function(ResponsesApiTool {
+        name,
+        parameters,
+        output_schema,
+        ..
+    }) = create_get_context_composition_tool()
+    else {
+        panic!("get_context_composition should be a top-level function tool");
+    };
+    assert_eq!(name, GET_CONTEXT_COMPOSITION_TOOL_NAME);
+    assert_eq!(parameters.additional_properties, Some(false.into()));
+    assert_eq!(parameters.required, None);
+    let properties = parameters
+        .properties
+        .as_ref()
+        .expect("get_context_composition properties");
+    assert!(properties.contains_key("target"));
+    assert!(properties.contains_key("include_prospective_shake"));
+    assert!(properties.contains_key("shake_mode"));
+    let output_schema_value = output_schema
+        .expect("get_context_composition output schema")
+        .to_value();
+    assert_eq!(
+        output_schema_value["properties"]["composition"]["properties"]["categories"]["maxItems"],
+        json!(12)
+    );
+    assert_eq!(
+        output_schema_value["properties"]["prepared_request"]["properties"]["provider_status"]["enum"],
+        json!(["current", "stale", "unavailable"])
+    );
+    assert_eq!(
+        output_schema_value["properties"]["prospective_shake"]["properties"]["mode"]["enum"],
+        json!(["elide", "images", "thinking"])
+    );
+}

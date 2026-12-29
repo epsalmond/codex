@@ -345,6 +345,156 @@ pub fn create_close_agents_tool() -> ToolSpec {
     })
 }
 
+/// Fork-owned top-level tool; the reserved `collaboration` namespace rejects new tools.
+pub(crate) const GET_CONTEXT_COMPOSITION_TOOL_NAME: &str = "get_context_composition";
+const GET_CONTEXT_COMPOSITION_DESCRIPTION: &str = "Inspect a bounded, side-effect-free context composition snapshot for yourself or an open direct/transitive descendant. Separates current materialized history composition (local coarse estimate by stable response-item category, capped at 12 categories), the immutable sealed prefix retained by Shake, the last captured prepared-request / provider-usage observation (preserving original timestamps and staleness), and optional prospective Shake savings computed on a copied history only when explicitly requested. Never mutates history, watermarks, or artifacts, never loads unloaded runtimes, and never starts a turn or model call.";
+
+pub fn create_get_context_composition_tool() -> ToolSpec {
+    let properties = BTreeMap::from([
+        (
+            "target".to_string(),
+            JsonSchema::string(Some(
+                "Optional relative or canonical task name (or thread id) of yourself or an open direct/transitive descendant. Omit to inspect the calling session."
+                    .to_string(),
+            )),
+        ),
+        (
+            "include_prospective_shake".to_string(),
+            JsonSchema::boolean(Some(
+                "When true, also estimate hypothetical Shake savings on a copy of materialized history starting at the captured sealed watermark, without writing artifacts or mutating history. Defaults to false."
+                    .to_string(),
+            )),
+        ),
+        (
+            "shake_mode".to_string(),
+            JsonSchema::string_enum(
+                vec![json!("elide"), json!("images"), json!("thinking")],
+                Some(
+                    "Shake mode to estimate when include_prospective_shake is true (`elide`, `images`, or `thinking`). Defaults to `elide`."
+                        .to_string(),
+                ),
+            ),
+        ),
+    ]);
+    ToolSpec::Function(ResponsesApiTool {
+        name: GET_CONTEXT_COMPOSITION_TOOL_NAME.to_string(),
+        description: GET_CONTEXT_COMPOSITION_DESCRIPTION.to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::object(properties, /*required*/ None, Some(false.into())),
+        output_schema: Some(get_context_composition_output_schema().into()),
+    })
+}
+
+fn get_context_composition_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "agent_name": {
+                "type": "string",
+                "description": "Canonical task name for the inspected agent when available, otherwise its thread id."
+            },
+            "target_status": {
+                "type": "string",
+                "enum": ["loaded_active", "loaded_idle", "unloaded"],
+                "description": "Runtime state of the target at capture time. Unloaded targets are not reloaded."
+            },
+            "observed_at": {
+                "type": "integer",
+                "description": "Unix seconds when this inspection snapshot was captured."
+            },
+            "composition": {
+                "type": ["object", "null"],
+                "description": "Bounded aggregate breakdown of current materialized history items (local coarse estimate, never exact provider tokens). Omitted when unloaded.",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["materialized_history"] },
+                    "basis": { "type": "string", "enum": ["local_estimate"] },
+                    "total_items": { "type": "integer", "minimum": 0 },
+                    "total_estimated_tokens": { "type": "integer", "minimum": 0 },
+                    "categories": {
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "category": { "type": "string" },
+                                "item_count": { "type": "integer", "minimum": 0 },
+                                "estimated_tokens": { "type": "integer", "minimum": 0 }
+                            },
+                            "required": ["category", "item_count", "estimated_tokens"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["scope", "basis", "total_items", "total_estimated_tokens", "categories"],
+                "additionalProperties": false
+            },
+            "sealed_prefix": {
+                "type": ["object", "null"],
+                "description": "Immutable sealed prefix retained by Shake, reported separately from total composition. Counts are omitted when the stored seal is invalid.",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["materialized_history"] },
+                    "basis": { "type": "string", "enum": ["local_estimate"] },
+                    "valid": { "type": "boolean" },
+                    "sealed_item_count": { "type": ["integer", "null"], "minimum": 0 },
+                    "sealed_estimated_tokens": { "type": ["integer", "null"], "minimum": 0 },
+                    "unsealed_item_count": { "type": ["integer", "null"], "minimum": 0 },
+                    "unsealed_estimated_tokens": { "type": ["integer", "null"], "minimum": 0 }
+                },
+                "required": ["scope", "basis", "valid"],
+                "additionalProperties": false
+            },
+            "prepared_request": {
+                "type": ["object", "null"],
+                "description": "Last captured prepared-request / provider-usage observation without refreshing. Omitted when no prepared request has been captured.",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["prepared_request"] },
+                    "basis": { "type": "string", "enum": ["usage", "estimate"] },
+                    "provider_status": { "type": "string", "enum": ["current", "stale", "unavailable"] },
+                    "active_tokens": { "type": "integer" },
+                    "prepared_request_tokens": { "type": ["integer", "null"] },
+                    "model_window_tokens": { "type": ["integer", "null"] },
+                    "selected_model": { "type": ["string", "null"], "maxLength": 128 },
+                    "child_policy_enabled": { "type": ["boolean", "null"] },
+                    "child_active_cap_tokens": { "type": ["integer", "null"] },
+                    "captured_at": { "type": ["integer", "null"] },
+                    "provider_usage_at": { "type": ["integer", "null"] },
+                    "estimated_tokens_since_provider_usage": { "type": ["integer", "null"] },
+                    "last_reduction": { "type": ["object", "null"] }
+                },
+                "required": ["scope", "basis", "provider_status", "active_tokens"],
+                "additionalProperties": false
+            },
+            "prospective_shake": {
+                "type": ["object", "null"],
+                "description": "Optional hypothetical Shake savings computed on a copied history when include_prospective_shake is true. Omitted otherwise.",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["elide", "images", "thinking"] },
+                    "scope": { "type": "string", "enum": ["materialized_history"] },
+                    "basis": { "type": "string", "enum": ["local_estimate"] },
+                    "watermark": { "type": ["integer", "null"], "minimum": 0 },
+                    "estimated_tokens_before": { "type": ["integer", "null"], "minimum": 0 },
+                    "estimated_tokens_after": { "type": ["integer", "null"], "minimum": 0 },
+                    "estimated_removable_tokens": { "type": ["integer", "null"], "minimum": 0 },
+                    "tool_outputs_elidable": { "type": ["integer", "null"], "minimum": 0 },
+                    "text_blocks_elidable": { "type": ["integer", "null"], "minimum": 0 },
+                    "images_droppable": { "type": ["integer", "null"], "minimum": 0 },
+                    "thinking_blocks_droppable": { "type": ["integer", "null"], "minimum": 0 },
+                    "unavailable_reason": { "type": ["string", "null"] }
+                },
+                "required": ["mode", "scope", "basis"],
+                "additionalProperties": false
+            },
+            "unavailable_reason": {
+                "type": ["string", "null"],
+                "description": "Present when composition is unavailable (for example, when an authorized descendant is unloaded)."
+            }
+        },
+        "required": ["agent_name", "target_status", "observed_at"],
+        "additionalProperties": false
+    })
+}
+
 /// `send_message` description when `sibling_wake` lets any agent start a turn in another.
 pub(crate) const SIBLING_WAKE_SEND_MESSAGE_DESCRIPTION: &str = "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn.";
 /// `followup_task` description when `sibling_wake` lets any agent start a turn in another.
