@@ -340,7 +340,6 @@ fi
     bash -c "$remote_script" "$script_argv0" "${args[@]}"
 )
 
-# Record RUSTY_V8_* seen by cargo if requested.
 # Optional hook: replace the built tarball's codex binary with one reporting
 # a bad version (keeping sha256 valid) to test install-host verify-version.
 if [[ "${STUB_CORRUPT_BINARY_VERSION:-}" == "1" ]]; then
@@ -1054,6 +1053,28 @@ test_remote_symlink_hardening_and_failed_dry_run_output() {
   assert_eq "$rc" "1" "symlink rrepo exit code"
   assert_contains "$out" "is a symlink, which this script does not follow"
   [[ -f "$d/victim/keep.txt" ]] || fail "symlink target must not be deleted"
+  rm -rf "$d/remote-var-tmp/codex-shake-build/$sha12"
+
+  # 2b. Symlink $rwork/work must be rejected before rm -rf $rwork/work/src.
+  mkdir -p "$d/remote-var-tmp/codex-shake-build/$sha12" "$d/victim/src"
+  printf '%s\n' "$sha" > "$d/remote-var-tmp/codex-shake-build/$sha12/.shake-remote-build"
+  printf 'precious\n' > "$d/victim/src/keep.txt"
+  ln -s "$d/victim" "$d/remote-var-tmp/codex-shake-build/$sha12/work"
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BIN_DIR="$d/bin" \
+    CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    STUB_LOGS="$d/logs" STUB_TMP="$d/tmp" \
+    STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
+    STUB_REMOTE_STAGE="$d/remote-stage" STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" STUB_IDENTITY_HELPER="$identity_helper" \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "symlink rwork/work exit code"
+  assert_contains "$out" "is a symlink, which this script does not follow"
+  [[ -f "$d/victim/src/keep.txt" ]] || fail "symlinked work target src must not be deleted"
   rm -rf "$d/remote-var-tmp/codex-shake-build/$sha12"
 
   # 3. Failed remote --dry-run exits non-zero and prints diagnostics.

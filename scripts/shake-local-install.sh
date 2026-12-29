@@ -717,6 +717,7 @@ fi
 rhome="$rwork/shake-home"
 rcounter="$rwork/local-build-counter"
 no_link "$rhome"
+no_link "$rwork/work"
 rm -rf "$rhome"
 mkdir -p "$rhome"
 
