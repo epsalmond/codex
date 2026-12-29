@@ -76,14 +76,31 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Record whether this checkout has prebuilt_v8_source.py before rust-cache
+      # runs so historical candidate_sha dispatches that predate it cannot write
+      # ~2.8 GB of rusty_v8 git submodules into the shared 10 GB repo cache.
+      # Actual staging runs after setup-rusty-v8 because prebuilt_v8_source.py
+      # verifies RUSTY_V8_ARCHIVE and RUSTY_V8_SRC_BINDING_PATH on disk.
+      - name: Check rusty_v8 submodule staging support
+        id: v8-source
+        shell: bash
+        run: |
+          if [[ -f "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py" ]]; then
+            echo "staged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "staged=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: codex-rs -> target
           key: fork-release-validate
           cache-bin: false
-          # Runs on main (release and updater both dispatch
-          # there). Anywhere else would be a ref-scoped copy nobody can read.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Runs on main (release and updater both dispatch there). Anywhere
+          # else would be a ref-scoped copy nobody can read. Skip saving on
+          # historical candidate_sha dispatches without prebuilt_v8_source.py
+          # so they cannot pollute the cache with ~2.8 GB of rusty_v8 git data.
+          save-if: ${{ github.ref == 'refs/heads/main' && steps.v8-source.outputs.staged == 'true' }}
           cache-on-failure: true
 
       - uses: ./.github/actions/setup-rusty-v8
@@ -95,14 +112,11 @@ jobs:
 
       # Stage the verified rusty_v8 crate tarball from MODULE.bazel before any
       # Cargo build/check runs instead of letting Cargo clone ~2.8 GB of unused
-      # native V8/ICU git submodules into ~/.cargo/git. Guard on file presence
-      # so historical candidate_sha dispatches that predate the helper work.
+      # native V8/ICU git submodules into ~/.cargo/git.
       - name: Stage rusty_v8 without native submodules
+        if: steps.v8-source.outputs.staged == 'true'
         shell: bash
-        run: |
-          if [[ -f "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py" ]]; then
-            python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
-          fi
+        run: python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
 
       - name: Test merge, metadata, and release helpers
         run: |
