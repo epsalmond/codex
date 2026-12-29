@@ -199,4 +199,83 @@ mod tests {
         );
         assert!(session.ready_owned_completion().await.is_none());
     }
+
+    #[tokio::test]
+    async fn owned_completion_wake_inherits_previous_turn_start_options() {
+        let (session, turn) = make_session_and_context().await;
+        let session = Arc::new(session);
+        let runtime = &session.services.local_agent_runtime;
+        runtime.enable_wake_mode();
+        let initiating_agent_path =
+            AgentPath::try_from("/root/coordinator").expect("valid agent path");
+        session
+            .record_started_turn(
+                &turn.sub_id,
+                Some(codex_history::TurnAttribution {
+                    turn_id: turn.sub_id.clone(),
+                    client_turn_id: None,
+                    turn_trigger: Some("delegation".to_string()),
+                    parent_turn_id: Some("parent-turn-1".to_string()),
+                    initiating_agent_path: Some(initiating_agent_path.clone()),
+                    root_turn_id: Some("root-turn-1".to_string()),
+                }),
+            )
+            .await;
+        let assignment = runtime
+            .begin_wake_assignment_for_turn(
+                session.thread_id(),
+                &turn.session_source,
+                &turn.sub_id,
+                /*allow_new_generation*/ true,
+            )
+            .unwrap()
+            .unwrap();
+        turn.agent_assignment.set(assignment.clone()).unwrap();
+        let work = runtime
+            .reserve_owned_work(&session, &turn, "tty", WorkKind::Task, None)
+            .unwrap();
+        work.mark_started();
+        work.mark_yielded(false);
+        assert_eq!(
+            runtime
+                .classify_wake_turn_end(&assignment, &turn.sub_id, TurnEndDisposition::Succeeded)
+                .await,
+            Ok(AssignmentPhase::Waiting)
+        );
+        work.mark_terminal();
+        drop(work);
+
+        assert_eq!(
+            session.maybe_start_turn_for_pending_work().await,
+            PendingWorkStartResult::Started
+        );
+        let metadata = {
+            let active = session.active_turn.lock().await;
+            let task = active
+                .as_ref()
+                .and_then(|active_turn| active_turn.task.as_ref())
+                .expect("owned completion wake should install a running task");
+            (
+                task.turn_context.turn_metadata_state.parent_turn_id(),
+                task.turn_context
+                    .turn_metadata_state
+                    .initiating_agent_path()
+                    .cloned(),
+                task.turn_context.turn_metadata_state.root_turn_id(),
+                task.turn_context.turn_metadata_state.current_turn_trigger(),
+            )
+        };
+        assert_eq!(
+            metadata,
+            (
+                Some("parent-turn-1".to_string()),
+                Some(initiating_agent_path),
+                Some("root-turn-1".to_string()),
+                Some("delegation".to_string()),
+            )
+        );
+        session
+            .abort_all_tasks(codex_protocol::protocol::TurnAbortReason::Interrupted)
+            .await;
+    }
 }

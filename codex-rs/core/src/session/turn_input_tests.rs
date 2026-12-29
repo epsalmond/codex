@@ -1931,3 +1931,612 @@ async fn scored_prompt_keeps_its_submission_item_id() {
     assert_eq!(ui_ids.len(), 3);
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
+
+/// Retried standalone `send_message_to_thread` outputs must rebind `receiver_turn_id` to the
+/// turn they actually steer into, rather than keeping the abandoned turn's id.
+#[tokio::test(start_paused = true)]
+async fn retried_standalone_function_call_output_rebinds_receiver_turn_id_when_steered() {
+    let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
+    let output: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "function_call_output",
+        "name": "send_message_to_thread",
+        "namespace": "codex_app",
+        "output": "<codex_delegation><source_thread_id>0195b65f-9311-7d51-a211-a76f98141555</source_thread_id><input>please run tests</input></codex_delegation>",
+    }))
+    .expect("valid standalone send_message_to_thread output");
+
+    let mut hold = crate::tasks::hold_next_turn_start(
+        session.thread_id,
+        crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+    );
+    let (submission, ()) = tokio::join!(
+        handle(
+            &session,
+            TurnInputRequest::new(SubmittedTurnInput::ResponseItem(output)),
+            TurnInputMode::StartOrSteer,
+            "abandoned-turn".to_string(),
+        ),
+        async {
+            hold.reached().await;
+            session
+                .spawn_task(
+                    Arc::clone(&turn_context),
+                    Vec::new(),
+                    NeverEndingTask {
+                        kind: TaskKind::Regular,
+                        listen_to_cancellation_token: true,
+                    },
+                )
+                .await;
+            hold.release();
+        },
+    );
+
+    assert_eq!(
+        submission.expect("retried output should steer"),
+        TurnInputSubmission::Steered {
+            turn_id: turn_context.sub_id.clone(),
+            root_turn_id: turn_context.sub_id.clone(),
+        }
+    );
+    let pending = session
+        .input_queue
+        .get_pending_input(&session.active_turn)
+        .await
+        .0;
+    let sender_messages = pending
+        .iter()
+        .find_map(|entry| match &entry.input {
+            TurnInput::FunctionCallOutput {
+                item,
+                is_steer: true,
+                ..
+            } => item
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.sender_user_messages.as_deref()),
+            _ => None,
+        })
+        .expect("steered standalone output should carry sender_user_messages");
+    assert_eq!(sender_messages.receiver_turn_id, turn_context.sub_id);
+    assert_ne!(sender_messages.receiver_turn_id, "abandoned-turn");
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+/// Additional context stays unconsumed across lost reservations: context-only submissions keep
+/// their context on a retried start, return `EmptyInput` without mutating session state if a
+/// replacing turn wins, and prompt+context submissions preserve their context when steering.
+#[tokio::test(start_paused = true)]
+async fn additional_context_survives_lost_start_without_premature_consumption() {
+    let context = BTreeMap::from([(
+        "client_state".to_string(),
+        AdditionalContextEntry::new("active tab".to_string(), AdditionalContextKind::Untrusted),
+    )]);
+
+    // 1. Context-only submission lost to an interrupt preserves context on retried start.
+    {
+        let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
+        let mut hold = crate::tasks::hold_next_turn_start(
+            session.thread_id,
+            crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+        );
+        let (submission, ()) = tokio::join!(
+            handle(
+                &session,
+                TurnInputRequest::user_input(Vec::new()).with_additional_context(context.clone()),
+                TurnInputMode::StartOrSteer,
+                "ctx-only-retry".to_string(),
+            ),
+            async {
+                hold.reached().await;
+                session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+                hold.release();
+            },
+        );
+        assert_eq!(
+            submission.expect("context-only retry should start"),
+            TurnInputSubmission::Started {
+                turn_id: "ctx-only-retry".to_string(),
+                root_turn_id: "ctx-only-retry".to_string(),
+            }
+        );
+        let attached = session
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|turn| turn.task.as_ref())
+            .and_then(|task| {
+                task.turn_context
+                    .extension_data
+                    .get::<SubmittedAdditionalContext>()
+            });
+        assert_eq!(
+            attached.as_deref(),
+            Some(&SubmittedAdditionalContext(context.clone()))
+        );
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    }
+
+    // 2. Context-only submission lost to a replacing turn returns EmptyInput without recording
+    // context into history.
+    {
+        let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
+        let history_before = session.clone_history().await.raw_items().len();
+        let mut hold = crate::tasks::hold_next_turn_start(
+            session.thread_id,
+            crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+        );
+        let (submission, ()) = tokio::join!(
+            handle(
+                &session,
+                TurnInputRequest::user_input(Vec::new()).with_additional_context(context.clone()),
+                TurnInputMode::StartOrSteer,
+                "ctx-only-steer".to_string(),
+            ),
+            async {
+                hold.reached().await;
+                session
+                    .spawn_task(
+                        Arc::clone(&turn_context),
+                        Vec::new(),
+                        NeverEndingTask {
+                            kind: TaskKind::Regular,
+                            listen_to_cancellation_token: true,
+                        },
+                    )
+                    .await;
+                hold.release();
+            },
+        );
+        assert_eq!(
+            submission.expect("submission should return typed rejection"),
+            TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::EmptyInput,
+            }
+        );
+        assert_eq!(
+            session.clone_history().await.raw_items().len(),
+            history_before
+        );
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    }
+
+    // 3. Prompt + context lost to a replacing turn delivers the context with the steered entry.
+    {
+        let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
+        let mut hold = crate::tasks::hold_next_turn_start(
+            session.thread_id,
+            crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+        );
+        let (submission, ()) = tokio::join!(
+            handle(
+                &session,
+                explicit_turn("with context").with_additional_context(context.clone()),
+                TurnInputMode::StartOrSteer,
+                "prompt-with-ctx".to_string(),
+            ),
+            async {
+                hold.reached().await;
+                session
+                    .spawn_task(
+                        Arc::clone(&turn_context),
+                        Vec::new(),
+                        NeverEndingTask {
+                            kind: TaskKind::Regular,
+                            listen_to_cancellation_token: true,
+                        },
+                    )
+                    .await;
+                hold.release();
+            },
+        );
+        assert_eq!(
+            submission.expect("prompt+context retry should steer"),
+            TurnInputSubmission::Steered {
+                turn_id: turn_context.sub_id.clone(),
+                root_turn_id: turn_context.sub_id.clone(),
+            }
+        );
+        let pending = session
+            .input_queue
+            .get_pending_input(&session.active_turn)
+            .await
+            .0;
+        assert_eq!(
+            pending
+                .last()
+                .and_then(|entry| entry.additional_context.as_ref()),
+            Some(&SubmittedAdditionalContext(context))
+        );
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    }
+}
+
+/// A `TaskKind::Regular` task that does not read pending input, matching `UserShellCommandTask`.
+struct NonReadingRegularTask {
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl crate::tasks::SessionTask for NonReadingRegularTask {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "session_task.test_non_reading"
+    }
+
+    fn reads_pending_input(&self) -> bool {
+        false
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<Session>,
+        _ctx: Arc<TurnContext>,
+        _input: Vec<TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> crate::tasks::SessionTaskResult {
+        tokio::select! {
+            () = self.release.notified() => Ok(None),
+            () = cancellation_token.cancelled() => Err(CodexErr::TurnAborted),
+        }
+    }
+}
+
+/// A user shell command replacing a reserved explicit start must not accept steers from the
+/// retry (which would drop the held assignment and report "did no work" to a waiting parent).
+/// Instead, the retry waits for the shell command to finish and starts in the same generation.
+#[tokio::test(start_paused = true)]
+async fn delegated_followup_waits_for_non_reading_shell_task_without_false_did_no_work_report() {
+    use crate::tasks::SessionTask;
+    assert!(
+        !crate::tasks::UserShellCommandTask::new("true".to_string(), /*timeout_ms*/ None)
+            .reads_pending_input()
+    );
+
+    let (session, parent) = delegated_child_session().await;
+    let runtime = &session.services.local_agent_runtime;
+    let shell_release = Arc::new(tokio::sync::Notify::new());
+    let shell_turn = session.new_default_turn().await;
+    let mut install_hold = crate::tasks::hold_next_turn_start(
+        session.thread_id,
+        crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+    );
+
+    let (submission, generation) = tokio::join!(
+        handle(
+            &session,
+            delegated_followup(),
+            TurnInputMode::StartOrSteer,
+            "followup".to_string(),
+        ),
+        async {
+            install_hold.reached().await;
+            let generation = runtime
+                .current_wake_assignment(session.thread_id)
+                .expect("first attempt creates a child generation");
+            assert_eq!(
+                runtime
+                    .classify_wake_turn_end(
+                        &parent,
+                        "parent-turn",
+                        crate::agent::control::TurnEndDisposition::Succeeded,
+                    )
+                    .await,
+                Ok(crate::agent::control::AssignmentPhase::Waiting)
+            );
+            session
+                .spawn_task(
+                    Arc::clone(&shell_turn),
+                    Vec::new(),
+                    NonReadingRegularTask {
+                        release: Arc::clone(&shell_release),
+                    },
+                )
+                .await;
+            install_hold.release();
+            // Let the retry observe the running non-reading task and block waiting for its slot.
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                published_reports(&session, &parent),
+                Vec::new(),
+                "waiting for a non-reading shell task must not report did-no-work"
+            );
+            shell_release.notify_one();
+            generation
+        },
+    );
+
+    assert_eq!(
+        submission.expect("followup should start after shell finishes"),
+        TurnInputSubmission::Started {
+            turn_id: "followup".to_string(),
+            root_turn_id: "followup".to_string(),
+        }
+    );
+    assert_eq!(
+        runtime.current_wake_assignment(session.thread_id),
+        Some(generation),
+        "followup must continue its original generation"
+    );
+    assert_eq!(
+        published_reports(&session, &parent),
+        Vec::new(),
+        "waiting parent must not hear that a running followup did no work"
+    );
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+/// A long-running non-reading task must not be clobbered or spin-looped on when `start_or_steer`
+/// times out waiting for its slot.
+#[tokio::test(start_paused = true)]
+async fn start_or_steer_times_out_cleanly_on_long_running_non_reading_task() {
+    let (session, shell_turn, _rx) = make_session_and_context_with_rx().await;
+    let shell_release = Arc::new(tokio::sync::Notify::new());
+    session
+        .spawn_task(
+            Arc::clone(&shell_turn),
+            Vec::new(),
+            NonReadingRegularTask {
+                release: Arc::clone(&shell_release),
+            },
+        )
+        .await;
+
+    let submission = handle(
+        &session,
+        explicit_turn("arrives during slow shell command"),
+        TurnInputMode::StartOrSteer,
+        "explicit".to_string(),
+    )
+    .await
+    .expect("timeout should return typed NotIdle");
+
+    assert_eq!(
+        submission,
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::NotIdle,
+        }
+    );
+    assert!(
+        session
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|turn| turn.task.as_ref())
+            .is_some_and(|task| task.turn_context.sub_id == shell_turn.sub_id),
+        "running non-reading task must not be overwritten on timeout"
+    );
+    shell_release.notify_one();
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+/// Model warnings are emitted only once the regular task actually runs, not during a lost
+/// reservation attempt.
+#[tokio::test(start_paused = true)]
+async fn lost_start_does_not_emit_model_warnings_before_task_starts() {
+    // Steer case: lost reservation whose retry steers into a replacing turn emits zero warnings
+    // for the lost attempt.
+    {
+        let (session, turn_context, rx) = make_session_and_context_with_rx().await;
+        let request =
+            explicit_turn("synthetic steer").with_thread_settings(ThreadSettingsOverrides {
+                model: Some("synthetic-missing-model".to_string()),
+                ..Default::default()
+            });
+        let mut hold = crate::tasks::hold_next_turn_start(
+            session.thread_id,
+            crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+        );
+        let (submission, ()) = tokio::join!(
+            handle(
+                &session,
+                request,
+                TurnInputMode::StartOrSteer,
+                "lost-warning-turn".to_string(),
+            ),
+            async {
+                hold.reached().await;
+                session
+                    .spawn_task(
+                        Arc::clone(&turn_context),
+                        Vec::new(),
+                        NeverEndingTask {
+                            kind: TaskKind::Regular,
+                            listen_to_cancellation_token: true,
+                        },
+                    )
+                    .await;
+                hold.release();
+            },
+        );
+        assert_eq!(
+            submission.expect("retry should steer"),
+            TurnInputSubmission::Steered {
+                turn_id: turn_context.sub_id.clone(),
+                root_turn_id: turn_context.sub_id.clone(),
+            }
+        );
+        let warnings: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| {
+                event.id == "lost-warning-turn" && matches!(event.msg, EventMsg::Warning(_))
+            })
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            0,
+            "lost reservation must not emit model warnings: {warnings:?}"
+        );
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    }
+
+    // Retry-start case: lost reservation whose retry starts emits the synthetic model warning
+    // once, not twice.
+    {
+        let (session, _turn_context, rx) = make_session_and_context_with_rx().await;
+        let request =
+            explicit_turn("synthetic retry").with_thread_settings(ThreadSettingsOverrides {
+                model: Some("synthetic-missing-model".to_string()),
+                ..Default::default()
+            });
+        let mut hold = crate::tasks::hold_next_turn_start(
+            session.thread_id,
+            crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+        );
+        let (submission, ()) = tokio::join!(
+            handle(
+                &session,
+                request,
+                TurnInputMode::StartOrSteer,
+                "retried-warning-turn".to_string(),
+            ),
+            async {
+                hold.reached().await;
+                session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+                hold.release();
+            },
+        );
+        assert_eq!(
+            submission.expect("retry should start"),
+            TurnInputSubmission::Started {
+                turn_id: "retried-warning-turn".to_string(),
+                root_turn_id: "retried-warning-turn".to_string(),
+            }
+        );
+        let mut warning_count = 0;
+        let mut saw_warning = false;
+        for _ in 0..100 {
+            while let Ok(event) = rx.try_recv() {
+                if event.id == "retried-warning-turn"
+                    && let EventMsg::Warning(warning) = event.msg
+                    && warning
+                        .message
+                        .contains("Model metadata for `synthetic-missing-model`")
+                {
+                    warning_count += 1;
+                    saw_warning = true;
+                }
+            }
+            if saw_warning {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            warning_count, 1,
+            "synthetic model warning must fire exactly once"
+        );
+        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    }
+}
+
+/// Losing a reservation while waiting for worker execution admission (`admit_turn`) must not emit
+/// `on_turn_start` / `on_turn_abort` lifecycle callbacks for the abandoned attempt.
+#[tokio::test(start_paused = true)]
+async fn lost_start_during_execution_admission_does_not_emit_turn_lifecycle() {
+    struct LifecycleRecorder(Arc<std::sync::Mutex<Vec<(&'static str, String)>>>);
+
+    impl codex_extension_api::TurnLifecycleContributor for LifecycleRecorder {
+        fn on_turn_start<'a>(
+            &'a self,
+            input: codex_extension_api::TurnStartInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            let events = Arc::clone(&self.0);
+            let turn_id = input.turn_id.to_owned();
+            Box::pin(async move {
+                events
+                    .lock()
+                    .expect("lifecycle lock")
+                    .push(("start", turn_id));
+            })
+        }
+
+        fn on_turn_abort<'a>(
+            &'a self,
+            _input: codex_extension_api::TurnAbortInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            let events = Arc::clone(&self.0);
+            Box::pin(async move {
+                events
+                    .lock()
+                    .expect("lifecycle lock")
+                    .push(("abort", String::new()));
+            })
+        }
+    }
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut extensions =
+        codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
+    extensions.turn_lifecycle_contributor(Arc::new(LifecycleRecorder(Arc::clone(&events))));
+
+    let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: codex_protocol::ThreadId::new(),
+        depth: 1,
+        agent_path: Some(AgentPath::try_from("/root/worker").expect("agent path")),
+        agent_nickname: None,
+        agent_role: None,
+    });
+    let (mut session, _) =
+        crate::session::tests::make_session_and_context_with_session_source(source.clone()).await;
+    session.multi_agent_version =
+        std::sync::OnceLock::from(codex_protocol::protocol::MultiAgentVersion::V2);
+    session.services.extensions = Arc::new(extensions.build());
+    let session = Arc::new(session);
+
+    // Exhaust the single execution permit so the first start blocks in `admit_turn`.
+    session
+        .services
+        .local_agent_runtime
+        .initialize_execution_limit(/*max_threads*/ 1);
+    let held_permit = session
+        .services
+        .agent_control
+        .admit_turn(codex_protocol::protocol::MultiAgentVersion::V2, &source)
+        .await
+        .expect("acquire single execution permit");
+
+    let mut install_hold = crate::tasks::hold_next_turn_start(
+        session.thread_id,
+        crate::tasks::TurnStartHoldPoint::InputBeforeInstall,
+    );
+    let (submission, ()) = tokio::join!(
+        handle(
+            &session,
+            explicit_turn("admit-retry"),
+            TurnInputMode::StartOrSteer,
+            "admit-turn".to_string(),
+        ),
+        async {
+            install_hold.reached().await;
+            install_hold.release();
+            // Let `start_task` enter `admit_turn` and block on the single permit.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            // Clear the reservation while blocked in `admit_turn`, then release the permit.
+            session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+            drop(held_permit);
+        },
+    );
+
+    assert_eq!(
+        submission.expect("retry should start once permit is free"),
+        TurnInputSubmission::Started {
+            turn_id: "admit-turn".to_string(),
+            root_turn_id: "admit-turn".to_string(),
+        }
+    );
+    assert_eq!(
+        *events.lock().expect("lifecycle lock"),
+        vec![("start", "admit-turn".to_string())],
+        "lost attempt blocked in admit_turn must not emit start->abort->start"
+    );
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
