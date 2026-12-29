@@ -29,6 +29,10 @@ use output::print_report;
 use output::render_report;
 
 const SHAKE_TARGET: &str = "codex_core::shake";
+const SUBSCRIPTION_QUOTA_SOURCE_UNAVAILABLE: &str = "unavailable";
+const LEGACY_QUOTA_USAGE_TOKENS_SEMANTICS: &str = "observed_total_tokens";
+const SUBSCRIPTION_QUOTA_NOTE: &str = "No independent provider-reported subscription-quota counter is available in local logs; legacy quota_usage_tokens fields report observed total tokens, and Shake savings/net impact are token estimates rather than confirmed subscription-quota savings.";
+const ESTIMATE_NOTE: &str = "Cache reads and total tokens are observed token telemetry across turns in the window; no independent provider-reported subscription-quota counter is available, so legacy JSON quota_usage_tokens fields report observed total tokens rather than plan quota consumption. Rewrite burn is a raw proxy for the first uncached follow-up input, not necessarily a provider cache-write charge. Incremental rewrite is zero when the cache is likely expired and otherwise uses that proxy; net is saved-input proxy minus incremental rewrite, an estimate rather than confirmed quota savings. Historical timestamp evidence has lower confidence than runtime clock evidence. Unknown-derived estimates are provisional, and no cache state guarantees a provider cache hit.";
 
 #[derive(Debug, Parser)]
 #[command(name = "code-shake-stats")]
@@ -59,6 +63,25 @@ struct Args {
     no_color: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+struct SubscriptionQuotaAccounting {
+    independent_counter_available: bool,
+    source: &'static str,
+    legacy_quota_usage_tokens_semantics: &'static str,
+    note: &'static str,
+}
+
+impl Default for SubscriptionQuotaAccounting {
+    fn default() -> Self {
+        Self {
+            independent_counter_available: false,
+            source: SUBSCRIPTION_QUOTA_SOURCE_UNAVAILABLE,
+            legacy_quota_usage_tokens_semantics: LEGACY_QUOTA_USAGE_TOKENS_SEMANTICS,
+            note: SUBSCRIPTION_QUOTA_NOTE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 struct Totals {
     shakes: usize,
@@ -66,6 +89,9 @@ struct Totals {
     cache_rewrite_burn_tokens: i64,
     cache_rewrite_requests: usize,
     cache_read_tokens: i64,
+    observed_total_tokens: i64,
+    /// Legacy compatibility field equal to `observed_total_tokens`; not an
+    /// independent provider-reported subscription-quota counter.
     quota_usage_tokens: i64,
     following_prompts_observed: usize,
     likely_saved_tokens: i64,
@@ -93,6 +119,9 @@ struct ShakeReport {
     tokens_freed: i64,
     cache_rewrite_burn_tokens: Option<i64>,
     cache_read_tokens: i64,
+    observed_total_tokens: i64,
+    /// Legacy compatibility field equal to `observed_total_tokens` across the
+    /// follow-up prompts attributed to this Shake.
     quota_usage_tokens: i64,
     following_prompts_observed: usize,
     likely_saved_tokens: i64,
@@ -117,6 +146,9 @@ struct ModelStats {
     tokens_freed: i64,
     cache_read_tokens: i64,
     cache_rewrite_burn_tokens: i64,
+    observed_total_tokens: i64,
+    /// Legacy compatibility field equal to `observed_total_tokens` across
+    /// observed turns for this model in the window.
     quota_usage_tokens: i64,
     likely_saved_tokens: i64,
     following_prompts_observed: usize,
@@ -130,6 +162,7 @@ struct ModelStats {
 struct Report {
     since: String,
     following_turns: usize,
+    subscription_quota: SubscriptionQuotaAccounting,
     estimate_note: &'static str,
     totals: Totals,
     models: Vec<ModelStats>,
@@ -243,19 +276,31 @@ fn build_report_with_sampling(
     since_ts: i64,
     following_turns: usize,
 ) -> Report {
-    let mut current_models = HashMap::new();
-    let shakes = rows
+    let mut ordered_rows = rows.iter().collect::<Vec<_>>();
+    ordered_rows.sort_by_key(|row| row.id);
+
+    let mut current_models = HashMap::<String, String>::new();
+    let shakes = ordered_rows
         .iter()
         .filter_map(|row| {
             let thread_id = effective_thread_id(row);
-            if let Some(model) = parse_model(Some(row.message.as_deref()?)) {
-                current_models.insert(thread_id.clone(), model);
+            let row_model = parse_model(row.message.as_deref());
+            if let (Some(tid), Some(model)) = (thread_id.as_ref(), row_model.as_ref()) {
+                current_models.insert(tid.clone(), model.clone());
             }
-            parse_shake(
-                row,
-                thread_id.clone(),
-                current_models.get(&thread_id).cloned(),
-            )
+            let shake_model = row_model
+                .or_else(|| {
+                    thread_id
+                        .as_ref()
+                        .and_then(|tid| current_models.get(tid).cloned())
+                })
+                .or_else(|| {
+                    sampling_rows
+                        .get(&row.id)
+                        .and_then(Option::as_ref)
+                        .and_then(|sampling| parse_model(sampling.message.as_deref()))
+                });
+            parse_shake(row, thread_id, shake_model)
         })
         .collect::<Vec<_>>();
     let mut reports = Vec::with_capacity(shakes.len());
@@ -264,26 +309,32 @@ fn build_report_with_sampling(
         let mut likely_saved_tokens = 0;
         let mut cache_rewrite_burn_tokens = None;
         let mut cache_read_tokens = 0;
-        let mut quota_usage_tokens = 0;
+        let mut observed_total_tokens = 0;
         let next_shake_id = shakes
             .iter()
             .skip(shake_index + 1)
             .find(|next| next.thread_id == shake.thread_id)
             .map(|next| next.row.id);
-        for row in rows.iter().filter(|row| {
+        for row in ordered_rows.iter().copied().filter(|row| {
             row.id > shake.row.id
                 && next_shake_id.is_none_or(|next_id| row.id < next_id)
                 && shake.thread_id.is_some()
                 && effective_thread_id(row) == shake.thread_id
         }) {
             if let Some(usage) = parse_token_usage(row) {
+                if shake.model != "unknown"
+                    && parse_model(row.message.as_deref())
+                        .is_some_and(|row_model| row_model != shake.model)
+                {
+                    break;
+                }
                 if cache_rewrite_burn_tokens.is_none() {
                     cache_rewrite_burn_tokens = Some(usage.cache_rewrite_burn_tokens());
                 }
                 if following_prompts_observed < following_turns {
                     following_prompts_observed += 1;
                     cache_read_tokens += usage.cached_input_tokens;
-                    quota_usage_tokens += usage.total_tokens;
+                    observed_total_tokens += usage.total_tokens;
                     likely_saved_tokens += shake.tokens_freed.min(usage.input_tokens.max(0));
                 }
                 if following_prompts_observed == following_turns {
@@ -314,7 +365,8 @@ fn build_report_with_sampling(
             tokens_freed: shake.tokens_freed,
             cache_rewrite_burn_tokens,
             cache_read_tokens,
-            quota_usage_tokens,
+            observed_total_tokens,
+            quota_usage_tokens: observed_total_tokens,
             following_prompts_observed,
             likely_saved_tokens,
             raw_net_estimated_tokens,
@@ -346,7 +398,7 @@ fn build_report_with_sampling(
         ..Totals::default()
     };
     let mut models = BTreeMap::<String, ModelStats>::new();
-    for row in rows {
+    for row in &ordered_rows {
         if let Some(usage) = parse_token_usage(row) {
             let model_name =
                 parse_model(row.message.as_deref()).unwrap_or_else(|| "unknown".to_string());
@@ -357,8 +409,10 @@ fn build_report_with_sampling(
                     ..ModelStats::default()
                 });
             model.cache_read_tokens += usage.cached_input_tokens;
+            model.observed_total_tokens += usage.total_tokens;
             model.quota_usage_tokens += usage.total_tokens;
             totals.cache_read_tokens += usage.cached_input_tokens;
+            totals.observed_total_tokens += usage.total_tokens;
             totals.quota_usage_tokens += usage.total_tokens;
         }
     }
@@ -407,7 +461,8 @@ fn build_report_with_sampling(
     Report {
         since: format_timestamp(since_ts, 0),
         following_turns,
-        estimate_note: "Cache reads and total tokens are observed telemetry. Rewrite burn is a raw proxy for the first uncached follow-up input, not necessarily a provider cache-write charge. Incremental rewrite is zero when the cache is likely expired and otherwise uses that proxy; net is saved-input proxy minus incremental rewrite. Historical timestamp evidence has lower confidence than runtime clock evidence. Unknown-derived estimates are provisional, and no cache state guarantees a provider cache hit.",
+        subscription_quota: SubscriptionQuotaAccounting::default(),
+        estimate_note: ESTIMATE_NOTE,
         totals,
         models: models.into_values().collect(),
         shakes: reports,
@@ -464,19 +519,37 @@ fn effective_thread_id(row: &LogRow) -> Option<String> {
 }
 
 fn parse_field(message: &str, key: &str) -> Option<String> {
-    let value = message.split_once(&format!("{key}="))?.1;
-    if let Some(quoted) = value.strip_prefix('"') {
-        return Some(quoted.split('"').next()?.to_string());
+    let prefix = format!("{key}=");
+    let mut offset = 0;
+    while let Some(pos) = message[offset..].find(&prefix) {
+        let start = offset + pos;
+        let at_boundary = start == 0
+            || !message[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+        let value_start = start + prefix.len();
+        if at_boundary {
+            let value = &message[value_start..];
+            let parsed = if let Some(quoted) = value.strip_prefix('"') {
+                quoted.split('"').next()?
+            } else {
+                let end = value
+                    .char_indices()
+                    .find(|(_, character)| {
+                        matches!(character, '"' | '}' | ':' | ')' | ',' | ' ' | '\t')
+                    })
+                    .map_or(value.len(), |(index, _)| index);
+                value[..end]
+                    .trim_matches(|character| matches!(character, '"' | '}' | ':' | ')' | ','))
+            };
+            if !parsed.is_empty() {
+                return Some(parsed.to_string());
+            }
+        }
+        offset = value_start;
     }
-    let end = value
-        .char_indices()
-        .find(|(_, character)| matches!(character, '"' | '}' | ':' | ')' | ',' | ' ' | '\t'))
-        .map_or(value.len(), |(index, _)| index);
-    Some(
-        value[..end]
-            .trim_matches(|character| matches!(character, '"' | '}' | ':' | ')' | ','))
-            .to_string(),
-    )
+    None
 }
 
 impl TokenUsage {

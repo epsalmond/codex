@@ -40,9 +40,19 @@ pub(super) fn render_report(report: &Report, color: bool) -> String {
     );
     let _ = writeln!(
         output,
-        "  observed quota usage: {} total tokens",
-        paint(&report.totals.quota_usage_tokens.to_string(), "1;35", color)
+        "  observed token usage: {} total tokens",
+        paint(
+            &report.totals.observed_total_tokens.to_string(),
+            "1;35",
+            color
+        )
     );
+    let quota_status = if report.subscription_quota.independent_counter_available {
+        report.subscription_quota.source
+    } else {
+        "unavailable (no independent provider-reported quota counter)"
+    };
+    let _ = writeln!(output, "  subscription quota counter: {quota_status}");
     let _ = writeln!(
         output,
         "  likely saved in following prompts: {} tokens across {} prompts",
@@ -89,11 +99,12 @@ pub(super) fn render_report(report: &Report, color: bool) -> String {
     for model in &report.models {
         let _ = writeln!(
             output,
-            "  {:<20} shakes={:<3} freed={:<9} reads={:<9} rewrite={:<9} incremental={:<9} saved={:<9} net={} states={}/{}/{} provisional={}",
+            "  {:<20} shakes={:<3} freed={:<9} reads={:<9} observed_tokens={:<9} rewrite={:<9} incremental={:<9} saved={:<9} net={} states={}/{}/{} provisional={}",
             model.model,
             model.shakes,
             paint(&model.tokens_freed.to_string(), "32", color),
             paint(&model.cache_read_tokens.to_string(), "34", color),
+            paint(&model.observed_total_tokens.to_string(), "35", color),
             paint(&model.cache_rewrite_burn_tokens.to_string(), "31", color),
             paint(
                 &model.incremental_cache_rewrite_tokens.to_string(),
