@@ -247,12 +247,19 @@ impl LocalAgentRuntime {
         &self,
         owner: &Arc<crate::session::session::Session>,
     ) -> CodexResult<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
-        // Private delegates are not manager residents and cannot be evicted.
+        // Private delegates and internal sessions (such as Guardian reviewers) are hidden
+        // from manager lookups, are not resident candidates, and cannot be evicted.
         if owner
             .services
             .thread_extension_data
             .get::<crate::codex_delegate::StandaloneDelegate>()
             .is_some()
+            || owner
+                .services
+                .thread_extension_data
+                .get::<crate::thread_manager::InternalThreadSession>()
+                .is_some()
+            || owner.session_source().await.is_internal()
         {
             return Ok(None);
         }

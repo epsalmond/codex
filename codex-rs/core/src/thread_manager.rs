@@ -228,6 +228,10 @@ pub enum ThreadRegistration {
 /// started without a manager has no receipt in its thread extension store.
 pub struct ThreadRegistrationReceipt(Arc<AtomicBool>);
 
+/// Marks a thread whose manager registration is `SessionSource::Internal(_)`,
+/// even when the inner session retains a non-internal identity such as Guardian.
+pub(crate) struct InternalThreadSession;
+
 impl ThreadRegistrationReceipt {
     pub fn was_registered(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -3553,6 +3557,9 @@ impl ThreadManagerState {
         };
         let registered = Arc::new(AtomicBool::new(false));
         thread_extension_init.insert(ThreadRegistrationReceipt(Arc::clone(&registered)));
+        if tracked_session_source.is_internal() {
+            thread_extension_init.insert(InternalThreadSession);
+        }
         let spawn_result = Session::spawn(SessionSpawnArgs {
             child_service_tier,
             attached_thread,
