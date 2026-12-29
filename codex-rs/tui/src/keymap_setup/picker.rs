@@ -124,8 +124,8 @@ const KEYMAP_CONTEXT_TABS: &[KeymapContextTab] = &[
     KeymapContextTab {
         id: "agents-shortcuts",
         label: "Agents",
-        description: "Shared agents dashboard shortcuts.",
-        contexts: &["agents"],
+        description: "Shared agents dashboard and subagents picker shortcuts.",
+        contexts: &["agents", "subagents"],
     },
     KeymapContextTab {
         id: "approval-shortcuts",

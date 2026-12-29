@@ -10,9 +10,10 @@ use super::sidebar_subagents::PendingLink;
 use super::*;
 use crate::app_event::AgentPickerThreadRefresh;
 use crate::bottom_pane::SelectionDescriptionLayout;
+use crate::bottom_pane::SelectionRowAction;
 use crate::bottom_pane::SelectionRowDisplay;
 use crate::bottom_pane::SelectionSearchActivation;
-use crate::bottom_pane::SelectionSecondaryAction;
+use crate::bottom_pane::row_action_hint_spans;
 use crate::multi_agents::CollabHistoryCell;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
@@ -547,9 +548,10 @@ impl App {
 
         SelectionViewParams {
             view_id: Some(AGENT_PICKER_VIEW_ID),
+            keymap_context: Some(crate::keymap::KeymapContext::Subagents),
             title: Some("Subagents".to_string()),
             subtitle: Some(AgentNavigationState::picker_subtitle()),
-            footer_hint: Some(agent_picker_hint(AgentPickerHint::Select)),
+            footer_hint: Some(agent_picker_hint(&self.keymap.list, &[])),
             key_actions: vec![
                 crate::bottom_pane::SelectionViewAction {
                     keys: vec![crate::key_hint::plain(KeyCode::Char('q'))],
@@ -633,6 +635,49 @@ impl App {
                     description.push(preview.clone());
                 }
                 let uuid = thread_id.to_string();
+                let mut row_actions = Vec::new();
+                if !is_primary {
+                    if !self.keymap.subagents.stop.is_empty() {
+                        let can_stop = entry.is_running && !entry.is_closed;
+                        row_actions.push(SelectionRowAction {
+                            id: "stop",
+                            keys: self.keymap.subagents.stop.clone(),
+                            hint: can_stop
+                                .then(|| {
+                                    self.keymap
+                                        .subagents
+                                        .primary_hint("stop", &self.keymap.subagents.stop)
+                                })
+                                .flatten(),
+                            label: "stop",
+                            action: can_stop.then(|| {
+                                Box::new(move |tx: &AppEventSender| {
+                                    tx.send(AppEvent::StopAgentThread(id));
+                                })
+                                    as crate::bottom_pane::SelectionAction
+                            }),
+                            disabled_hint: None,
+                            dismiss_on_trigger: false,
+                        });
+                    }
+                    if !self.keymap.subagents.close.is_empty() {
+                        row_actions.push(SelectionRowAction {
+                            id: "close",
+                            keys: self.keymap.subagents.close.clone(),
+                            hint: self
+                                .keymap
+                                .subagents
+                                .primary_hint("close", &self.keymap.subagents.close),
+                            label: "close agent",
+                            action: Some(Box::new(move |tx| {
+                                tx.send(AppEvent::CloseAgentThread(id));
+                            })),
+                            disabled_hint: None,
+                            dismiss_on_trigger: true,
+                        });
+                    }
+                }
+                let footer_hint = Some(agent_picker_hint(&self.keymap.list, &row_actions));
                 SelectionItem {
                     selection_key: Some(uuid.clone()),
                     name: name.clone(),
@@ -646,14 +691,8 @@ impl App {
                     actions: vec![Box::new(move |tx| {
                         tx.send(AppEvent::SelectAgentThread(id));
                     })],
-                    secondary_action: (!is_primary).then(|| SelectionSecondaryAction {
-                        keys: vec![
-                            crate::key_hint::plain(KeyCode::Char('x')),
-                            crate::key_hint::shift(KeyCode::Char('x')),
-                        ],
-                        action: Box::new(move |tx| tx.send(AppEvent::CloseAgentThread(id))),
-                        footer_hint: agent_picker_hint(AgentPickerHint::Close),
-                    }),
+                    row_actions,
+                    footer_hint,
                     dismiss_on_select: true,
                     search_value: Some(format!("{name} {uuid}")),
                     ..Default::default()
@@ -810,30 +849,33 @@ pub(super) fn agent_picker_row_name(
     )
 }
 
-enum AgentPickerHint {
-    Select,
-    Close,
-}
-
-fn agent_picker_hint(hint: AgentPickerHint) -> ratatui::text::Line<'static> {
-    let mut spans = vec![
-        crate::key_hint::plain(KeyCode::Enter).into(),
+fn agent_picker_hint(
+    list_keymap: &crate::keymap::ListKeymap,
+    row_actions: &[SelectionRowAction],
+) -> ratatui::text::Line<'static> {
+    let accept = list_keymap
+        .primary_hint(crate::keymap::ListAction::Accept)
+        .unwrap_or_else(|| crate::key_hint::plain(KeyCode::Enter).into());
+    let cancel = list_keymap
+        .primary_hint(crate::keymap::ListAction::Cancel)
+        .unwrap_or_else(|| crate::key_hint::plain(KeyCode::Esc).into());
+    let mut spans: Vec<ratatui::text::Span<'static>> = vec![
+        accept.into(),
         " select · ".into(),
         crate::key_hint::plain(KeyCode::Char('/')).into(),
         " search · ".into(),
     ];
-    if matches!(hint, AgentPickerHint::Close) {
-        spans.extend([
-            crate::key_hint::plain(KeyCode::Char('x')).into(),
-            " close agent · ".into(),
-        ]);
+    let action_spans = row_action_hint_spans(row_actions);
+    if !action_spans.is_empty() {
+        spans.extend(action_spans);
+        spans.push(" · ".into());
     }
     spans.extend([
         crate::key_hint::plain(KeyCode::Char('c')).into(),
         " close idle · ".into(),
         crate::key_hint::plain(KeyCode::Char('q')).into(),
         " hide inactive locally · ".into(),
-        crate::key_hint::plain(KeyCode::Esc).into(),
+        cancel.into(),
         " back".into(),
     ]);
     spans.into()

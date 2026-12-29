@@ -314,6 +314,10 @@ define_keymap_actions! {
         hide => "Hide the selected task until explicitly resumed.",
         toggle_grouping => "Cycle task grouping by project, directory, status, or model.",
     }
+    subagents "Subagents" {
+        stop => "Hard-stop the selected active subagent turn.",
+        close => "Close and archive the selected subagent.",
+    }
     approval "Approval" {
         open_fullscreen => "Open approval details fullscreen.",
         open_thread => "Open the approval source thread when available.",

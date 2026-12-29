@@ -310,8 +310,10 @@ pub(crate) use list_selection_view::SELECTION_TOGGLE_UNAVAILABLE_PREFIX;
 pub(crate) use list_selection_view::SelectionAction;
 pub(crate) use list_selection_view::SelectionItem;
 pub(crate) use list_selection_view::SelectionKeyAction;
+pub(crate) use list_selection_view::SelectionRowAction;
 pub(crate) use list_selection_view::SelectionSecondaryAction;
 pub(crate) use list_selection_view::SelectionViewAction;
+pub(crate) use list_selection_view::row_action_hint_spans;
 
 struct DelayedApprovalRequest {
     request: ApprovalRequest,
@@ -1728,6 +1730,21 @@ impl BottomPane {
             }) {
                 item.secondary_action = None;
             }
+            for row_action in &mut item.row_actions {
+                row_action.keys.retain(|key| {
+                    let (code, modifiers) = key.parts();
+                    self.keymap
+                        .list
+                        .action_for(KeyEvent::new(code, modifiers))
+                        .is_none()
+                });
+                if row_action.keys.is_empty() {
+                    row_action.action = None;
+                }
+            }
+            item.row_actions.retain(|row_action| {
+                !row_action.keys.is_empty() || row_action.disabled_hint.is_some()
+            });
         }
         if !params.allow_cancel {
             if params.footer_hint.is_none()

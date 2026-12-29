@@ -349,6 +349,7 @@ const fn context_bit(context: KeymapContext) -> u64 {
         KeymapContext::Agents => 10,
         KeymapContext::VimSearch => 11,
         KeymapContext::Voice => 12,
+        KeymapContext::Subagents => 35,
     }
 }
 
@@ -1090,7 +1091,9 @@ Choose a different chord and retry.",
         | KeymapContext::VimSearch
         | KeymapContext::VimTextObject => MAIN_RESERVED_BINDINGS,
         KeymapContext::List => LIST_RESERVED_BINDINGS,
-        KeymapContext::Agents | KeymapContext::Approval => &LIST_RESERVED_BINDINGS[..1],
+        KeymapContext::Agents | KeymapContext::Approval | KeymapContext::Subagents => {
+            &LIST_RESERVED_BINDINGS[..1]
+        }
     };
     if let Some((reserved_action, _)) = reserved.iter().find(|(_, reserved)| {
         binding.chord.prefix.parts() == reserved.parts()

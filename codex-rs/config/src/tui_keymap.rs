@@ -574,6 +574,20 @@ pub struct TuiAgentsKeymap {
     pub toggle_grouping: Option<KeybindingsSpec>,
 }
 
+/// Shortcuts specific to the `/subagents` picker.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TuiSubagentsKeymap {
+    /// Hard-stop the selected active subagent turn.
+    pub stop: Option<KeybindingsSpec>,
+    /// Compact the selected subagent's context when supported.
+    pub compact: Option<KeybindingsSpec>,
+    /// Shake the selected subagent's context when supported.
+    pub shake: Option<KeybindingsSpec>,
+    /// Close and archive the selected subagent.
+    pub close: Option<KeybindingsSpec>,
+}
+
 /// Approval overlay keybindings.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -632,6 +646,8 @@ pub struct TuiKeymap {
     #[serde(default)]
     pub agents: TuiAgentsKeymap,
     #[serde(default)]
+    pub subagents: TuiSubagentsKeymap,
+    #[serde(default)]
     pub approval: TuiApprovalKeymap,
 }
 
@@ -651,6 +667,7 @@ impl Clone for TuiKeymap {
             pager: self.pager.clone(),
             list: self.list.clone(),
             agents: self.agents.clone(),
+            subagents: self.subagents.clone(),
             approval: self.approval.clone(),
         }
     }
@@ -960,6 +977,34 @@ mod tests {
                 Ok("super-left".to_string())
             );
         }
+    }
+
+    #[test]
+    fn subagents_keymap_actions_deserialize_and_normalize() {
+        let toml_input = r#"
+            [subagents]
+            stop = "f6"
+            compact = "ctrl-x c"
+            shake = ["alt-s", "shift-s"]
+            close = []
+        "#;
+        let keymap: TuiKeymap = toml::from_str(toml_input).expect("valid subagents keymap");
+        assert_eq!(
+            keymap.subagents,
+            TuiSubagentsKeymap {
+                stop: Some(KeybindingsSpec::One(KeybindingSpec("f6".to_string()))),
+                compact: Some(KeybindingsSpec::One(KeybindingSpec("ctrl-x c".to_string()))),
+                shake: Some(KeybindingsSpec::Many(vec![
+                    KeybindingSpec("alt-s".to_string()),
+                    KeybindingSpec("shift-s".to_string()),
+                ])),
+                close: Some(KeybindingsSpec::Many(Vec::new())),
+            }
+        );
+
+        let invalid = toml::from_str::<TuiKeymap>("[subagents]\nstop = 'not-a-key'\n")
+            .expect_err("invalid subagents keybinding must fail");
+        assert!(invalid.to_string().contains("unknown key"));
     }
 }
 

@@ -7,6 +7,104 @@ use super::app_server_event_targets::server_notification_thread_target;
 use super::*;
 
 impl App {
+    pub(super) async fn stop_agent_picker_thread(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) {
+        let Some(root) = self.root_thread_id() else {
+            return;
+        };
+        if thread_id == root {
+            return;
+        }
+        let label = self.thread_label(thread_id);
+        let Some(entry) = self.agents().get(&thread_id) else {
+            self.chat_widget.add_info_message(
+                "Selected subagent is no longer available.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        };
+        if entry.is_closed {
+            self.chat_widget
+                .add_info_message(format!("{label} is already closed."), /*hint*/ None);
+            return;
+        }
+        if !entry.is_running {
+            self.chat_widget.add_info_message(
+                format!("{label} has no active turn to stop."),
+                /*hint*/ None,
+            );
+            return;
+        }
+        let active_turn_id = if let Some(turn_id) = self.active_turn_id_for_thread(thread_id).await
+        {
+            Some(turn_id)
+        } else {
+            let thread = match app_server
+                .thread_read(thread_id, /*include_turns*/ false)
+                .await
+            {
+                Ok(thread) => thread,
+                Err(error) => {
+                    self.chat_widget
+                        .add_error_message(format!("Failed to stop {label}: {error:#}"));
+                    if !self.agents_mut().queue_picker_refresh(root) {
+                        self.refresh_agent_picker_threads(app_server, root);
+                    }
+                    return;
+                }
+            };
+            if !matches!(
+                thread.status,
+                codex_app_server_protocol::ThreadStatus::Active { .. }
+            ) {
+                None
+            } else {
+                match self
+                    .find_active_turn_id_in_thread_history(
+                        app_server,
+                        thread_id,
+                        thread.history_mode,
+                    )
+                    .await
+                {
+                    Ok(turn_id) => turn_id,
+                    Err(error) => {
+                        self.chat_widget
+                            .add_error_message(format!("Failed to stop {label}: {error:#}"));
+                        if !self.agents_mut().queue_picker_refresh(root) {
+                            self.refresh_agent_picker_threads(app_server, root);
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(turn_id) = active_turn_id else {
+            // The turn completed before the interrupt ran; reconcile stale running state
+            // without interrupting any other turn.
+            self.agents_mut().mark_stopped(thread_id);
+            self.update_agent_picker_rows_if_present();
+            self.chat_widget.add_info_message(
+                format!("{label} has no active turn to stop."),
+                /*hint*/ None,
+            );
+            if !self.agents_mut().queue_picker_refresh(root) {
+                self.refresh_agent_picker_threads(app_server, root);
+            }
+            return;
+        };
+        if let Err(error) = app_server.turn_interrupt(thread_id, turn_id).await {
+            self.chat_widget
+                .add_error_message(format!("Failed to stop {label}: {error:#}"));
+            if !self.agents_mut().queue_picker_refresh(root) {
+                self.refresh_agent_picker_threads(app_server, root);
+            }
+        }
+    }
+
     pub(super) fn dismiss_inactive_subagents(&mut self) {
         if let Some(root) = self.root_thread_id() {
             self.agents_mut().dismiss_inactive_subagents(root);
