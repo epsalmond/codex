@@ -16,6 +16,7 @@ use codex_core::SleepRequest;
 use codex_core::TimeProvider;
 use codex_core::TurnInputRequest;
 use codex_core::config::CurrentTimeReminderConfig;
+use codex_features::AgentPolling;
 use codex_features::CurrentTimeReminderDeliveryMode;
 use codex_features::CurrentTimeSource;
 use codex_features::Feature;
@@ -487,6 +488,9 @@ async fn system_time_source_adds_current_time_reminder(clock_setup: ClockSetup) 
             }
         })
         .with_config(move |config| {
+            // The fork omits `clock.sleep` in wake mode by default; opt into polling to test
+            // sleep tool registration.
+            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
             config.include_environment_context = false;
             config.model_reasoning_effort = Some(match clock_setup {
                 ClockSetup::OrdinaryEffort | ClockSetup::ModelTools => ReasoningEffort::High,
@@ -564,6 +568,9 @@ async fn client_feature_map_can_disable_sleep_tool(
                 .push("clock".to_string());
         })
         .with_config(move |config| {
+            // The fork omits `clock.sleep` in wake mode by default; opt into polling to test
+            // sleep tool registration.
+            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
             config.model_reasoning_effort = Some(reasoning_effort);
             let mut features = config.features.get().clone();
             features.apply_map(&BTreeMap::from([(
@@ -630,6 +637,9 @@ async fn sleep_tool_configuration_controls_registration(
                 .expect("sleep tool configuration should be written");
         })
         .with_config(|config| {
+            // The fork omits `clock.sleep` in wake mode by default; opt into polling to test
+            // sleep tool configuration modes.
+            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
             config.model_reasoning_effort = Some(ReasoningEffort::High);
         })
         .build_with_auto_env(&server)
@@ -1046,6 +1056,9 @@ async fn sleep_tool_uses_configured_time_provider() -> Result<()> {
     let time_provider = Arc::new(TestTimeProvider::default());
     let test = test_codex()
         .with_config(|config| {
+            // The fork omits `clock.sleep` in wake mode by default; opt into polling to script
+            // a `clock.sleep` tool call.
+            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
             enable_current_time_reminder(
                 config,
                 /*interval*/ 3_000,
