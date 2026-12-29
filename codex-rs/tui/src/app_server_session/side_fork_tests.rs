@@ -1,4 +1,4 @@
-//! Side forks disable collaboration on the wire, including compatibility retries.
+//! Side forks preserve collaboration settings on the wire, including compatibility retries.
 
 use super::*;
 use crate::legacy_core::config::ConfigBuilder;
@@ -6,13 +6,12 @@ use codex_app_server_protocol::JSONRPCMessage;
 use futures::SinkExt;
 use futures::StreamExt;
 use pretty_assertions::assert_eq;
-use serde_json::Value;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
-async fn side_fork_overrides_disable_agents_and_survive_pagination_retry() -> Result<()> {
+async fn side_fork_overrides_preserve_agents_and_survive_pagination_retry() -> Result<()> {
     for mode in [ThreadParamsMode::Embedded, ThreadParamsMode::Remote] {
         for (presentation, retry) in [
             (
@@ -103,22 +102,16 @@ async fn side_fork_overrides_disable_agents_and_survive_pagination_retry() -> Re
             assert_eq!(requests.len(), if retry { 2 } else { 1 });
             for request in &requests {
                 let overrides = &request["config"];
-                let agents_enabled = presentation == ForkPresentation::Regular;
                 assert_eq!(
                     overrides["features"],
-                    json!({"multi_agent": agents_enabled, "multi_agent_v2": agents_enabled, "shell_snapshot": false})
+                    json!({"multi_agent": true, "multi_agent_v2": true, "shell_snapshot": false})
                 );
                 let actual = [
                     overrides.get("features.multi_agent"),
                     overrides.get("features.multi_agent_v2"),
                     overrides.get("agents.enabled"),
                 ];
-                let disabled = Value::Bool(false);
-                let expected = match presentation {
-                    ForkPresentation::SideConversation(_) => [Some(&disabled); 3],
-                    ForkPresentation::Regular => [None; 3],
-                };
-                assert_eq!(actual, expected);
+                assert_eq!(actual, [None; 3]);
             }
             if retry {
                 assert_eq!(requests[0]["excludeTurns"], json!(true));

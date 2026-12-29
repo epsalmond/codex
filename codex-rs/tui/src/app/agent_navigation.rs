@@ -69,6 +69,8 @@ pub(crate) struct AgentNavigationState {
     turn_observed: HashSet<ThreadId>,
     /// Confirmed spawned descendants, including legacy children without agent paths.
     subagent_threads: HashSet<ThreadId>,
+    /// Direct spawn parent for tracked subagent threads (`child -> parent`).
+    parent_threads: HashMap<ThreadId, ThreadId>,
     /// Unloaded descendants awaiting the backend's lifecycle; unconfirmed ones close.
     pub(super) unload_checks: HashSet<ThreadId>,
     /// Inactive threads with an approval outstanding in their event store.
@@ -352,13 +354,111 @@ impl AgentNavigationState {
     }
 
     /// Returns whether the picker currently has any visible threads.
-    ///
-    /// This is the cheapest way for `App` to decide whether opening the picker should show "No
-    /// agents available yet." rather than constructing picker rows from an empty state.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
+        self.is_empty_matching(|_| true)
+    }
+
+    /// Returns whether the picker currently has any visible threads matching `predicate`.
+    pub(crate) fn is_empty_matching(&self, predicate: impl Fn(ThreadId) -> bool) -> bool {
         self.threads.keys().all(|id| {
-            self.picker_excluded_threads.contains(id) || self.dismissed_threads.contains(id)
+            !predicate(*id)
+                || self.picker_excluded_threads.contains(id)
+                || self.dismissed_threads.contains(id)
         })
+    }
+
+    /// Records the authoritative direct spawn parent for a subagent thread.
+    pub(crate) fn set_parent_thread(
+        &mut self,
+        child_thread_id: ThreadId,
+        parent_thread_id: ThreadId,
+    ) {
+        if child_thread_id == parent_thread_id
+            || self.is_descendant_of(parent_thread_id, child_thread_id)
+        {
+            return;
+        }
+        self.parent_threads
+            .insert(child_thread_id, parent_thread_id);
+        self.subagent_threads.insert(child_thread_id);
+    }
+
+    /// Records an observed spawn parent only when no parent edge is known yet.
+    pub(crate) fn set_parent_thread_if_absent(
+        &mut self,
+        child_thread_id: ThreadId,
+        parent_thread_id: ThreadId,
+    ) {
+        if !self.parent_threads.contains_key(&child_thread_id) {
+            self.set_parent_thread(child_thread_id, parent_thread_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parent_thread_id(&self, thread_id: ThreadId) -> Option<ThreadId> {
+        self.parent_threads.get(&thread_id).copied()
+    }
+
+    /// Walks recorded spawn parents upward from `thread_id` (excluding `thread_id` itself) and
+    /// returns the first ancestor matching `predicate`.
+    pub(crate) fn find_ancestor(
+        &self,
+        thread_id: ThreadId,
+        mut predicate: impl FnMut(ThreadId) -> bool,
+    ) -> Option<ThreadId> {
+        let mut cursor = thread_id;
+        let mut visited = HashSet::new();
+        while visited.insert(cursor) {
+            let parent = self.parent_threads.get(&cursor).copied()?;
+            if predicate(parent) {
+                return Some(parent);
+            }
+            cursor = parent;
+        }
+        None
+    }
+
+    /// Returns whether `thread_id` is a strict descendant of `ancestor` via recorded spawn edges.
+    pub(crate) fn is_descendant_of(&self, thread_id: ThreadId, ancestor: ThreadId) -> bool {
+        self.find_ancestor(thread_id, |parent| parent == ancestor)
+            .is_some()
+    }
+
+    /// Returns all known descendants of `ancestor` via recorded spawn edges, ordered deepest-first
+    /// so subtree teardown closes children before their parents.
+    pub(crate) fn descendants_of(&self, ancestor: ThreadId) -> Vec<ThreadId> {
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for &thread_id in self.order.iter().chain(self.parent_threads.keys()) {
+            if seen.insert(thread_id)
+                && let Some(depth) = self.depth_below(thread_id, ancestor)
+            {
+                let order_idx = self
+                    .order
+                    .iter()
+                    .position(|id| *id == thread_id)
+                    .unwrap_or(usize::MAX);
+                candidates.push((thread_id, depth, order_idx));
+            }
+        }
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        candidates.into_iter().map(|(id, _, _)| id).collect()
+    }
+
+    fn depth_below(&self, thread_id: ThreadId, ancestor: ThreadId) -> Option<usize> {
+        let mut cursor = thread_id;
+        let mut visited = HashSet::new();
+        let mut depth = 0usize;
+        while visited.insert(cursor) {
+            let parent = self.parent_threads.get(&cursor).copied()?;
+            depth += 1;
+            if parent == ancestor {
+                return Some(depth);
+            }
+            cursor = parent;
+        }
+        None
     }
 
     /// Inserts or updates a picker entry while preserving first-seen traversal order.
@@ -586,17 +686,30 @@ impl AgentNavigationState {
         self.awaiting_first_turn.remove(&thread_id);
         self.turn_observed.remove(&thread_id);
         self.subagent_threads.remove(&thread_id);
+        self.parent_threads.remove(&thread_id);
         self.unload_checks.remove(&thread_id);
     }
 
     /// Returns whether there is at least one tracked thread other than the primary one.
+    #[cfg(test)]
+    pub(crate) fn has_child_thread(&self, root_thread_id: Option<ThreadId>) -> bool {
+        self.has_child_thread_matching(root_thread_id, |_| true)
+    }
+
+    /// Returns whether there is at least one tracked thread matching `predicate` other than the
+    /// primary one.
     ///
     /// `App` uses this to decide whether the picker should be available even when the collaboration
     /// feature flag is currently disabled, because already-existing sub-agent threads should remain
     /// inspectable.
-    pub(crate) fn has_child_thread(&self, root_thread_id: Option<ThreadId>) -> bool {
+    pub(crate) fn has_child_thread_matching(
+        &self,
+        root_thread_id: Option<ThreadId>,
+        predicate: impl Fn(ThreadId) -> bool,
+    ) -> bool {
         self.threads.keys().any(|thread_id| {
             Some(*thread_id) != root_thread_id
+                && predicate(*thread_id)
                 && !self.picker_excluded_threads.contains(thread_id)
                 && !self.dismissed_threads.contains(thread_id)
         })
@@ -615,18 +728,35 @@ impl AgentNavigationState {
     }
 
     pub(crate) fn visible_threads(&self) -> Vec<(ThreadId, &AgentPickerThreadEntry)> {
+        self.visible_threads_matching(|_| true)
+    }
+
+    pub(crate) fn visible_threads_matching(
+        &self,
+        predicate: impl Fn(ThreadId) -> bool,
+    ) -> Vec<(ThreadId, &AgentPickerThreadEntry)> {
         self.ordered_threads()
             .into_iter()
             .filter(|(thread_id, _)| {
-                !self.picker_excluded_threads.contains(thread_id)
+                predicate(*thread_id)
+                    && !self.picker_excluded_threads.contains(thread_id)
                     && !self.dismissed_threads.contains(thread_id)
             })
             .collect()
     }
 
     pub(super) fn pending_approval_threads(&self) -> impl Iterator<Item = ThreadId> + '_ {
-        self.order.iter().copied().filter(|id| {
-            self.pending_approvals.contains(id) && !self.picker_excluded_threads.contains(id)
+        self.pending_approval_threads_matching(|_| true)
+    }
+
+    pub(super) fn pending_approval_threads_matching<'a>(
+        &'a self,
+        predicate: impl Fn(ThreadId) -> bool + 'a,
+    ) -> impl Iterator<Item = ThreadId> + 'a {
+        self.order.iter().copied().filter(move |id| {
+            predicate(*id)
+                && self.pending_approvals.contains(id)
+                && !self.picker_excluded_threads.contains(id)
         })
     }
 
@@ -653,11 +783,20 @@ impl AgentNavigationState {
             .retain(|thread_id| self.threads.contains_key(thread_id));
     }
 
+    #[cfg(test)]
     pub(crate) fn ordered_path_backed_subagent_threads(
         &self,
         root_thread_id: Option<ThreadId>,
     ) -> Vec<(ThreadId, &AgentPickerThreadEntry)> {
-        self.visible_threads()
+        self.ordered_path_backed_subagent_threads_matching(root_thread_id, |_| true)
+    }
+
+    pub(crate) fn ordered_path_backed_subagent_threads_matching(
+        &self,
+        root_thread_id: Option<ThreadId>,
+        predicate: impl Fn(ThreadId) -> bool,
+    ) -> Vec<(ThreadId, &AgentPickerThreadEntry)> {
+        self.visible_threads_matching(predicate)
             .into_iter()
             .filter(|(thread_id, entry)| {
                 Some(*thread_id) != root_thread_id
@@ -677,16 +816,37 @@ impl AgentNavigationState {
             .collect()
     }
 
+    /// Returns tracked thread ids matching `predicate` in first-seen order.
+    pub(crate) fn tracked_thread_ids_matching(
+        &self,
+        predicate: impl Fn(ThreadId) -> bool,
+    ) -> Vec<ThreadId> {
+        self.visible_threads_matching(predicate)
+            .into_iter()
+            .map(|(thread_id, _)| thread_id)
+            .collect()
+    }
+
     /// Returns the adjacent thread id for keyboard navigation in stable spawn order.
     ///
     /// The caller must pass the thread whose transcript is actually being shown to the user, not
     /// just whichever thread bookkeeping most recently marked active. If the wrong current thread
     /// is supplied, next/previous navigation will jump in a way that feels nondeterministic even
     /// though the cache itself is correct.
+    #[cfg(test)]
     pub(crate) fn adjacent_thread_id(
         &self,
         current_displayed_thread_id: Option<ThreadId>,
         direction: AgentNavigationDirection,
+    ) -> Option<ThreadId> {
+        self.adjacent_thread_id_matching(current_displayed_thread_id, direction, |_| true)
+    }
+
+    pub(crate) fn adjacent_thread_id_matching(
+        &self,
+        current_displayed_thread_id: Option<ThreadId>,
+        direction: AgentNavigationDirection,
+        predicate: impl Fn(ThreadId) -> bool,
     ) -> Option<ThreadId> {
         let current_thread_id = current_displayed_thread_id?;
         let current_idx = self
@@ -701,7 +861,8 @@ impl AgentNavigationState {
                 }
             };
             let thread_id = self.order[idx];
-            (self.threads.contains_key(&thread_id)
+            (predicate(thread_id)
+                && self.threads.contains_key(&thread_id)
                 && !self.picker_excluded_threads.contains(&thread_id)
                 && !self.dismissed_threads.contains(&thread_id))
             .then_some(thread_id)

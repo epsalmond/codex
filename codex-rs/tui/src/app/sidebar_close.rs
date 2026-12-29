@@ -94,6 +94,20 @@ async fn removal_losses(
     if has_unsent_input {
         losses.push("discard unsent input");
     }
+    let open_subagents = app
+        .side_subagent_thread_ids(target)
+        .into_iter()
+        .filter(|subagent_id| {
+            app.agents()
+                .get(subagent_id)
+                .is_none_or(|entry| !entry.is_closed)
+        })
+        .count();
+    if open_subagents == 1 {
+        losses.push("close its subagent");
+    } else if open_subagents > 1 {
+        losses.push("close its subagents");
+    }
     if side.storage == SideChatStorage::Temporary {
         losses.push("lose this temporary chat’s history");
     } else if action == Action::Archive {
@@ -242,7 +256,10 @@ pub(super) async fn execute(
         return Ok(());
     };
     let parent = side.parent_thread_id;
-    if app.current_displayed_thread_id() == Some(target) {
+    let displaying_side_tree = app
+        .current_displayed_thread_id()
+        .is_some_and(|id| app.owning_side_thread_id(id) == Some(target));
+    if displaying_side_tree {
         let next = match action {
             Action::CloseTab => app
                 .sidebar()
@@ -281,6 +298,17 @@ pub(super) async fn execute(
     };
     let request = uuid::Uuid::new_v4();
     side.close_request = Some(request);
+    let subagents = app.side_subagent_thread_ids(target);
+    let mut subagent_targets = Vec::with_capacity(subagents.len());
+    for subagent_id in subagents {
+        let subagent_turn = app.active_turn_id_for_thread(subagent_id).await;
+        let subagent_attachment = app
+            .threads
+            .thread_event_channels
+            .get(&subagent_id)
+            .map(ThreadEventChannel::attachment);
+        subagent_targets.push((subagent_id, subagent_turn, subagent_attachment));
+    }
     let turn = app.active_turn_id_for_thread(target).await;
     let attachment = app
         .threads
@@ -290,25 +318,43 @@ pub(super) async fn execute(
     let mut view = server.request_view();
     let tx = app.app_event_tx.clone();
     tokio::spawn(async move {
-        let result = match action {
-            Action::Archive => view
-                .thread_archive(target)
-                .await
-                .map_err(|err| format!("Failed to archive side conversation {target}: {err}")),
-            Action::CloseTab => {
-                async {
-                    super::side::interrupt_for_close(&mut view, target, turn, attachment)
-                        .await
-                        .map_err(|err| {
-                            format!("Failed to interrupt side conversation {target}: {err}")
-                        })?;
-                    view.thread_unsubscribe(target)
-                        .await
-                        .map_err(|err| format!("Failed to close side conversation {target}: {err}"))
+        let result =
+            match action {
+                Action::Archive => view
+                    .thread_archive(target)
+                    .await
+                    .map_err(|err| format!("Failed to archive side conversation {target}: {err}")),
+                Action::CloseTab => {
+                    async {
+                        for (subagent_id, subagent_turn, subagent_attachment) in subagent_targets {
+                            super::side::interrupt_subagent_for_close(
+                        &mut view,
+                        subagent_id,
+                        subagent_turn,
+                        subagent_attachment,
+                    )
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "Failed to interrupt side conversation subagent {subagent_id}: {err}"
+                        )
+                    })?;
+                            view.thread_unsubscribe(subagent_id).await.map_err(|err| {
+                        format!("Failed to close side conversation subagent {subagent_id}: {err}")
+                    })?;
+                        }
+                        super::side::interrupt_for_close(&mut view, target, turn, attachment)
+                            .await
+                            .map_err(|err| {
+                                format!("Failed to interrupt side conversation {target}: {err}")
+                            })?;
+                        view.thread_unsubscribe(target).await.map_err(|err| {
+                            format!("Failed to close side conversation {target}: {err}")
+                        })
+                    }
+                    .await
                 }
-                .await
-            }
-        };
+            };
         tx.send(AppEvent::SideChatRemovalFinished {
             backend_id: view.backend_id(),
             target,
@@ -387,7 +433,10 @@ pub(super) async fn forget_archived(
         return Ok(());
     };
     app.threads.pending_server_profiles.remove(&target);
-    if app.current_displayed_thread_id() == Some(target) {
+    let displaying_side_tree = app
+        .current_displayed_thread_id()
+        .is_some_and(|id| app.owning_side_thread_id(id) == Some(target));
+    if displaying_side_tree {
         app.select_agent_thread(tui, server, parent).await?;
         if app.current_displayed_thread_id() == Some(parent) {
             app.focus_returned_parent_composer(parent).await?;
@@ -399,6 +448,17 @@ pub(super) async fn forget_archived(
         .get(&Some(parent))
         .and_then(sidebar::SidebarPane::visible_content)
         == Some(sidebar::SidebarContent::Chat(target));
+    for subagent_id in app.side_subagent_thread_ids(target) {
+        app.threads.abandoned_side_threads.insert(subagent_id);
+        if app.current_displayed_thread_id() == Some(subagent_id) {
+            if let Some(channel) = app.threads.thread_event_channels.get_mut(&subagent_id) {
+                channel.mark_replay_only();
+            }
+            app.chat_widget.pause_unavailable_thread();
+        } else {
+            app.discard_thread_local_state(subagent_id).await;
+        }
+    }
     app.threads.abandoned_side_threads.insert(target);
     if app.current_displayed_thread_id() == Some(target) {
         // Keep the visible snapshot until a blocking prompt allows the user to leave.

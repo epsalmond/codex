@@ -213,7 +213,9 @@ impl App {
             .unload_checks
             .iter()
             .copied()
-            .filter(|thread_id| !returned.contains(thread_id))
+            .filter(|thread_id| {
+                !returned.contains(thread_id) && self.owning_side_thread_id(*thread_id).is_none()
+            })
             .collect::<Vec<_>>();
         for thread_id in unconfirmed {
             self.agents_mut().unload_checks.remove(&thread_id);
@@ -234,7 +236,10 @@ impl App {
         let mut candidate_count = 0;
         let mut requests = Vec::new();
         for thread_id in thread_ids {
-            if thread_id == root || self.agents().get(&thread_id).is_none() {
+            if thread_id == root
+                || self.threads.side_threads.contains_key(&thread_id)
+                || self.agents().get(&thread_id).is_none()
+            {
                 continue;
             }
             if candidate_count >= AGENT_PICKER_MAX_THREADS {
@@ -409,7 +414,19 @@ impl App {
             if thread.can_accept_direct_input == Some(false) {
                 self.agents_mut().mark_parent_owned(thread_id);
             }
-            self.agents_mut().mark_subagent(thread_id);
+            if !self.threads.side_threads.contains_key(&thread_id) {
+                let parent_thread_id =
+                    super::loaded_threads::thread_spawn_parent_thread_id(&thread.source)
+                        .or_else(|| {
+                            thread
+                                .parent_thread_id
+                                .as_deref()
+                                .and_then(|id| ThreadId::from_string(id).ok())
+                        })
+                        .unwrap_or(root);
+                self.agents_mut()
+                    .set_parent_thread(thread_id, parent_thread_id);
+            }
             self.upsert_agent_picker_thread(thread_id, agent_nickname, agent_role, is_closed);
             self.agents_mut().set_agent_path(thread_id, agent_path);
             if status_unchanged {
@@ -536,7 +553,13 @@ impl App {
         selected: Option<usize>,
     ) -> SelectionViewParams {
         let mut initial_selected_idx = selected;
-        let pending_thread = self.agents().pending_approval_threads().next();
+        let scope_root = self.current_conversation_root_thread_id();
+        let pending_thread = self
+            .agents()
+            .pending_approval_threads_matching(|id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            })
+            .next();
         let items = self.agent_picker_selection_items(|idx, thread_id| {
             if initial_selected_idx.is_none()
                 && pending_thread.or(self.active_thread_id()) == Some(thread_id)
@@ -575,17 +598,17 @@ impl App {
         &self,
         mut on_row: impl FnMut(usize, ThreadId),
     ) -> Vec<SelectionItem> {
-        let mut threads = self.agents().visible_threads();
-        if let Some(primary_idx) = threads
-            .iter()
-            .position(|(id, _)| self.root_thread_id() == Some(*id))
-        {
+        let scope_root = self.current_conversation_root_thread_id();
+        let mut threads = self
+            .agents()
+            .visible_threads_matching(|id| self.thread_in_conversation_scope(id, scope_root));
+        if let Some(primary_idx) = threads.iter().position(|(id, _)| scope_root == Some(*id)) {
             let primary = threads.remove(primary_idx);
             threads.insert(/*index*/ 0, primary);
         }
         threads.sort_by_key(|(id, _)| {
             (
-                self.root_thread_id() != Some(*id),
+                scope_root != Some(*id),
                 !self.agents().pending_approvals.contains(id),
             )
         });
@@ -595,8 +618,16 @@ impl App {
             .map(|(idx, (thread_id, entry))| {
                 on_row(idx, thread_id);
                 let id = thread_id;
-                let is_primary = self.root_thread_id() == Some(thread_id);
-                let name = agent_picker_row_name(thread_id, entry, is_primary);
+                let is_primary = scope_root == Some(thread_id);
+                let name = if is_primary && self.threads.side_threads.contains_key(&thread_id) {
+                    if entry.agent_nickname.is_some() || entry.agent_role.is_some() {
+                        agent_picker_row_name(thread_id, entry, /*is_primary*/ false)
+                    } else {
+                        "Side".to_string()
+                    }
+                } else {
+                    agent_picker_row_name(thread_id, entry, is_primary)
+                };
                 let name = if self.agents().pending_approvals.contains(&thread_id) {
                     format!("{name} (needs approval)")
                 } else {

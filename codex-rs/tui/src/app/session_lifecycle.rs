@@ -99,12 +99,23 @@ impl App {
         } else {
             LoadedSubagentBackfill::default()
         };
+        let scope_root = self.current_conversation_root_thread_id();
+        if let Some(side_id) = scope_root.filter(|id| self.threads.side_threads.contains_key(id))
+            && self.agents().get(&side_id).is_none()
+        {
+            self.upsert_agent_picker_thread(
+                side_id, /*agent_nickname*/ None, /*agent_role*/ None,
+                /*is_closed*/ false,
+            );
+        }
         // V2 subagents are identified by canonical paths observed from activity events or loaded
         // thread metadata. A buffered active turn is positive liveness evidence; a completed
         // snapshot is terminal evidence. An empty store does not clear a successful spawn hint.
         let path_backed_thread_ids: Vec<_> = self
             .agents()
-            .ordered_path_backed_subagent_threads(self.root_thread_id())
+            .ordered_path_backed_subagent_threads_matching(scope_root, |id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            })
             .into_iter()
             .map(|(thread_id, _)| thread_id)
             .collect();
@@ -135,7 +146,9 @@ impl App {
         }
         let path_backed_threads = self
             .agents()
-            .ordered_path_backed_subagent_threads(self.root_thread_id());
+            .ordered_path_backed_subagent_threads_matching(scope_root, |id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            });
         if !path_backed_threads.is_empty() {
             let running_threads: Vec<_> = path_backed_threads
                 .into_iter()
@@ -172,9 +185,13 @@ impl App {
                 ));
         }
 
-        let mut thread_ids = self.agents().tracked_thread_ids();
+        let mut thread_ids = self
+            .agents()
+            .tracked_thread_ids_matching(|id| self.thread_in_conversation_scope(id, scope_root));
         for thread_id in self.threads.thread_event_channels.keys().copied() {
-            if !thread_ids.contains(&thread_id) {
+            if self.thread_in_conversation_scope(thread_id, scope_root)
+                && !thread_ids.contains(&thread_id)
+            {
                 thread_ids.push(thread_id);
             }
         }
@@ -198,16 +215,24 @@ impl App {
 
         self.sync_active_subagents();
         self.sync_active_agent_label();
-        let has_non_primary_agent_thread = self.agents().has_child_thread(self.root_thread_id());
+        let has_non_primary_agent_thread =
+            self.agents().has_child_thread_matching(scope_root, |id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            });
         if !self.config.features.enabled(Feature::Collab) && !has_non_primary_agent_thread {
-            if let Some(root_thread_id) = self.root_thread_id() {
+            if scope_root == self.root_thread_id()
+                && let Some(root_thread_id) = self.root_thread_id()
+            {
                 self.refresh_agent_picker_threads(app_server, root_thread_id);
             }
             self.chat_widget.open_feature_enable_prompt(Feature::Collab);
             return;
         }
 
-        if self.agents().is_empty() {
+        if self
+            .agents()
+            .is_empty_matching(|id| self.thread_in_conversation_scope(id, scope_root))
+        {
             self.chat_widget
                 .add_info_message("No agents available yet.".to_string(), /*hint*/ None);
             return;
@@ -218,18 +243,23 @@ impl App {
             self.chat_widget.show_selection_view(params);
         }
         if let Some(primary_thread_id) = self.root_thread_id() {
+            let scoped_thread_ids = self.agents().tracked_thread_ids_matching(|id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            });
             self.agents_mut()
                 .start_picker_preview_generation(primary_thread_id);
-            self.refresh_agent_picker_threads(app_server, primary_thread_id);
+            if scope_root == Some(primary_thread_id) {
+                self.refresh_agent_picker_threads(app_server, primary_thread_id);
+            }
             self.refresh_agent_picker_previews(
                 app_server,
                 primary_thread_id,
-                self.agents().tracked_thread_ids(),
+                scoped_thread_ids.clone(),
             );
             self.refresh_agent_picker_pending_jobs(
                 app_server,
                 primary_thread_id,
-                self.agents().tracked_thread_ids(),
+                scoped_thread_ids,
             );
         }
     }
@@ -331,16 +361,17 @@ impl App {
             .await
         {
             Ok(thread) => {
-                if matches!(
-                    thread.source,
-                    codex_app_server_protocol::SessionSource::SubAgent(
-                        codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }
-                    )
-                ) {
-                    self.agents_mut().mark_subagent(thread_id);
+                if !self.threads.side_threads.contains_key(&thread_id)
+                    && let Some(parent_thread_id) =
+                        super::loaded_threads::thread_spawn_parent_thread_id(&thread.source)
+                {
+                    self.agents_mut()
+                        .set_parent_thread(thread_id, parent_thread_id);
                 }
                 let is_parent_owned = thread_blocks_direct_input(&thread);
-                let agent_path = source_agent_path(&thread.source);
+                let agent_path = (!self.threads.side_threads.contains_key(&thread_id))
+                    .then(|| source_agent_path(&thread.source))
+                    .flatten();
                 let is_running = matches!(
                     thread.status,
                     codex_app_server_protocol::ThreadStatus::Active { .. }
@@ -1989,7 +2020,7 @@ impl App {
         &mut self,
         app_server: &mut AppServerSession,
     ) -> LoadedSubagentBackfill {
-        let Some(root_thread_id) = self.root_thread_id() else {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
             return LoadedSubagentBackfill::default();
         };
 
@@ -2015,7 +2046,7 @@ impl App {
                 continue;
             };
 
-            if thread_id == root_thread_id {
+            if thread_id == scope_root {
                 continue;
             }
 
@@ -2031,14 +2062,18 @@ impl App {
             }
         }
 
+        let is_main_scope = self.root_thread_id() == Some(scope_root);
         let mut refreshed_thread_ids = HashSet::new();
-        for thread in find_loaded_subagent_threads(threads, root_thread_id) {
+        for thread in find_loaded_subagent_threads(threads, scope_root) {
             let key = app_server.backend_id().thread(thread.thread_id);
             if self.claim_thread_owner(key).is_err() {
                 continue;
             }
-            self.confirm_sidebar_agent(root_thread_id, thread.thread_id);
-            self.agents_mut().mark_subagent(thread.thread_id);
+            if is_main_scope {
+                self.confirm_sidebar_agent(scope_root, thread.thread_id);
+            }
+            self.agents_mut()
+                .set_parent_thread(thread.thread_id, thread.parent_thread_id);
             let agent_path = thread.agent_path;
             let has_live_channel = self
                 .threads
@@ -2071,11 +2106,12 @@ impl App {
         }
         self.refresh_agent_picker();
 
-        self.refresh_agent_picker_pending_jobs(
-            app_server,
-            root_thread_id,
-            self.agents().tracked_thread_ids(),
-        );
+        if let Some(root_thread_id) = self.root_thread_id() {
+            let scoped_thread_ids = self.agents().tracked_thread_ids_matching(|id| {
+                self.thread_in_conversation_scope(id, Some(scope_root))
+            });
+            self.refresh_agent_picker_pending_jobs(app_server, root_thread_id, scoped_thread_ids);
+        }
 
         LoadedSubagentBackfill {
             completed: !had_read_error,
@@ -2097,23 +2133,35 @@ impl App {
         direction: AgentNavigationDirection,
     ) -> Option<ThreadId> {
         let current_thread = self.current_displayed_thread_id();
-        if let Some(thread_id) = self.agents().adjacent_thread_id(current_thread, direction) {
+        let scope_root = self.current_conversation_root_thread_id();
+        if let Some(thread_id) =
+            self.agents()
+                .adjacent_thread_id_matching(current_thread, direction, |id| {
+                    self.thread_in_conversation_scope(id, scope_root)
+                })
+        {
             return Some(thread_id);
         }
 
-        if self.task_root.is_none() || self.agents().backfilled {
-            return None;
+        let in_side = self.current_side_conversation_id().is_some();
+        if self.task_root.is_none() || (!in_side && self.agents().backfilled) {
+            return self.active_side_parent_thread_id();
         }
 
         if self
             .backfill_loaded_subagent_threads(app_server)
             .await
             .completed
+            && !in_side
         {
             self.agents_mut().backfilled = true;
         }
+        let scope_root = self.current_conversation_root_thread_id();
         self.agents()
-            .adjacent_thread_id(self.current_displayed_thread_id(), direction)
+            .adjacent_thread_id_matching(self.current_displayed_thread_id(), direction, |id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            })
+            .or_else(|| self.active_side_parent_thread_id())
     }
 
     pub(super) async fn resume_target_session(

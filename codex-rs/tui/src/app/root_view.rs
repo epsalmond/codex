@@ -503,6 +503,7 @@ impl App {
             let role = thread.agent_role.clone();
             let closed = matches!(thread.status, ThreadStatus::NotLoaded);
             navigation.upsert(id, nickname.clone(), role.clone(), closed);
+            navigation.set_parent_thread(id, parent.thread_id);
             navigation.set_agent_path(id, source_agent_path(&thread.source));
             navigation.set_running(id, matches!(thread.status, ThreadStatus::Active { .. }));
             if crate::app_server_session::thread_blocks_direct_input(thread) {
