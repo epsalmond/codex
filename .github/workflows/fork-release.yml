@@ -443,6 +443,39 @@ jobs:
           fi
           bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/fork-release-build.sh" package-archive "${package_args[@]}"
 
+      # Install the already-built archive into an isolated temp HOME/CODEX_HOME,
+      # verify its canonical package layout, start the managed daemon, check
+      # readiness and fork identity, and cleanly stop only the owned daemon.
+      - name: Smoke test installed daemon from archive
+        id: daemon-smoke
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SOURCE_VERSION: ${{ needs.prepare.outputs.source_version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          python3 "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/fork-release-daemon-smoke.py" \
+            --archive "codex-$target.tar.gz" \
+            --target "$target" \
+            --version "$SOURCE_VERSION" \
+            --release-tag "$RELEASE_TAG" \
+            --source-sha "$RELEASE_SHA" \
+            --build-revision "$BUILD_REVISION" \
+            --failure-log-dir "$RUNNER_TEMP/daemon-smoke-diagnostics-$target"
+
+      - name: Upload daemon smoke failure diagnostics
+        if: ${{ failure() && steps.daemon-smoke.outcome == 'failure' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: daemon-smoke-diagnostics-${{ matrix.target }}
+          path: ${{ runner.temp }}/daemon-smoke-diagnostics-${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 7
+
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: release-${{ matrix.target }}

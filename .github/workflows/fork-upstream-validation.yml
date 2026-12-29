@@ -116,6 +116,7 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_artifacts.sh"
           bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_mac_recovery.sh"
+          python3 "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_daemon_smoke.py"
 
       # Everything else here builds the dev profile, which never compiles
       # `#[cfg(not(debug_assertions))]` code such as the fork update path
