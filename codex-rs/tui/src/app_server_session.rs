@@ -1971,25 +1971,6 @@ impl AppServerSession {
         }
         self.thread_tool_transport()
             .configure_mcp(&mut params.config);
-        if matches!(presentation, ForkPresentation::SideConversation(_)) {
-            let overrides = params.config.get_or_insert_with(HashMap::new);
-            // Launch features can arrive as a nested object. Keep it consistent with the
-            // dotted overrides so unordered server-side application cannot re-enable agents.
-            if let Some(features) = overrides
-                .get_mut("features")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                features.insert("multi_agent".to_string(), serde_json::Value::Bool(false));
-                features.insert("multi_agent_v2".to_string(), serde_json::Value::Bool(false));
-            }
-            for key in [
-                "features.multi_agent",
-                "features.multi_agent_v2",
-                "agents.enabled",
-            ] {
-                overrides.insert(key.to_string(), serde_json::Value::Bool(false));
-            }
-        }
         let response: ThreadForkResponse = match self
             .request_handle
             .request_typed(ClientRequest::ThreadFork {

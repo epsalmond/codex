@@ -521,16 +521,66 @@ impl App {
         }
     }
 
+    pub(super) fn owning_side_thread_id(&self, thread_id: ThreadId) -> Option<ThreadId> {
+        if self.threads.side_threads.contains_key(&thread_id) {
+            return Some(thread_id);
+        }
+        self.agents().find_ancestor(thread_id, |ancestor| {
+            self.threads.side_threads.contains_key(&ancestor)
+        })
+    }
+
+    pub(super) fn side_thread_for_subagent(&self, thread_id: ThreadId) -> Option<ThreadId> {
+        (!self.threads.side_threads.contains_key(&thread_id))
+            .then(|| self.owning_side_thread_id(thread_id))
+            .flatten()
+    }
+
+    pub(super) fn current_side_conversation_id(&self) -> Option<ThreadId> {
+        self.current_displayed_thread_id()
+            .and_then(|thread_id| self.owning_side_thread_id(thread_id))
+    }
+
+    pub(super) fn current_conversation_root_thread_id(&self) -> Option<ThreadId> {
+        self.current_side_conversation_id()
+            .or_else(|| self.root_thread_id())
+    }
+
+    pub(super) fn thread_in_conversation_scope(
+        &self,
+        thread_id: ThreadId,
+        scope_root: Option<ThreadId>,
+    ) -> bool {
+        if let Some(side_id) =
+            scope_root.filter(|root_id| self.threads.side_threads.contains_key(root_id))
+        {
+            thread_id == side_id || self.owning_side_thread_id(thread_id) == Some(side_id)
+        } else {
+            self.owning_side_thread_id(thread_id).is_none()
+        }
+    }
+
+    pub(super) fn side_subagent_thread_ids(&self, side_thread_id: ThreadId) -> Vec<ThreadId> {
+        self.agents().descendants_of(side_thread_id)
+    }
+
     pub(super) fn side_thread_to_discard_after_switch(
         &self,
         target_thread_id: ThreadId,
     ) -> Option<ThreadId> {
         let active_thread_id = self.current_displayed_thread_id()?;
-        let state = self.threads.side_threads.get(&active_thread_id)?;
-        (target_thread_id == state.parent_thread_id).then_some(active_thread_id)
+        let side_thread_id = self.owning_side_thread_id(active_thread_id)?;
+        if self.owning_side_thread_id(target_thread_id) == Some(side_thread_id) {
+            return None;
+        }
+        let state = self.threads.side_threads.get(&side_thread_id)?;
+        (target_thread_id == state.parent_thread_id).then_some(side_thread_id)
     }
 
     pub(super) fn side_conversation_target(&self, active: ThreadId) -> Option<ThreadId> {
+        if let Some(side_thread_id) = self.side_thread_for_subagent(active) {
+            return Some(side_thread_id);
+        }
         if self.scrollback_side_chats_enabled()
             && !self.reconnect.offline
             && let Some(pane) = self.sidebar()
@@ -584,10 +634,13 @@ impl App {
         let Some(target_thread_id) = self.side_conversation_target(active_thread_id) else {
             return Ok(());
         };
+        let returning_from_side_subagent =
+            self.side_thread_for_subagent(active_thread_id) == Some(target_thread_id);
         let parent = self
             .active_side_parent_thread_id()
             .unwrap_or(active_thread_id);
-        if self.scrollback_side_chats_enabled()
+        if !returning_from_side_subagent
+            && self.scrollback_side_chats_enabled()
             && !self.reconnect.offline
             && target_thread_id != parent
         {
@@ -640,11 +693,65 @@ impl App {
         Ok(())
     }
 
+    pub(super) async fn close_side_subagent_threads(
+        &mut self,
+        app_server: &mut AppServerSession,
+        side_thread_id: ThreadId,
+    ) -> bool {
+        let subagents = self.side_subagent_thread_ids(side_thread_id);
+        let mut failed_subagents = Vec::new();
+        for subagent_id in subagents {
+            // Never discard an ancestor of an unclosed descendant; removing its `parent_threads`
+            // edge would sever the descendant's link to `side_thread_id` and leak it into main.
+            if failed_subagents
+                .iter()
+                .any(|failed_id| self.agents().is_descendant_of(*failed_id, subagent_id))
+            {
+                continue;
+            }
+            let turn_id = self.active_turn_id_for_thread(subagent_id).await;
+            let attachment = self
+                .threads
+                .thread_event_channels
+                .get(&subagent_id)
+                .map(ThreadEventChannel::attachment);
+            if let Err(err) =
+                interrupt_subagent_for_close(app_server, subagent_id, turn_id, attachment).await
+            {
+                let message = format!(
+                    "Failed to close side conversation subagent {subagent_id}; it is still open: {err}"
+                );
+                tracing::warn!("{message}");
+                self.add_agents_overview_error(message);
+                failed_subagents.push(subagent_id);
+                continue;
+            }
+            if let Err(err) = app_server.thread_unsubscribe(subagent_id).await {
+                let message = format!(
+                    "Failed to close side conversation subagent {subagent_id}; it is still open: {err}"
+                );
+                tracing::warn!("{message}");
+                self.add_agents_overview_error(message);
+                failed_subagents.push(subagent_id);
+                continue;
+            }
+            self.threads.abandoned_side_threads.insert(subagent_id);
+            self.discard_thread_local_state(subagent_id).await;
+        }
+        failed_subagents.is_empty()
+    }
+
     pub(super) async fn discard_side_thread(
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) -> bool {
+        if !self
+            .close_side_subagent_threads(app_server, thread_id)
+            .await
+        {
+            return false;
+        }
         if let Err(message) = self.interrupt_side_thread(app_server, thread_id).await {
             tracing::warn!("{message}");
             self.add_agents_overview_error(message);
@@ -667,6 +774,22 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) {
+        let subagents = self.side_subagent_thread_ids(thread_id);
+        let mut subagent_targets = Vec::with_capacity(subagents.len());
+        for subagent_id in subagents {
+            self.threads.abandoned_side_threads.insert(subagent_id);
+            self.threads
+                .pending_app_server_requests
+                .cancel_thread_verification(&subagent_id.to_string());
+            let turn_id = self.active_turn_id_for_thread(subagent_id).await;
+            let attachment = self
+                .threads
+                .thread_event_channels
+                .get(&subagent_id)
+                .map(ThreadEventChannel::attachment);
+            subagent_targets.push((subagent_id, turn_id, attachment));
+            self.discard_thread_local_state(subagent_id).await;
+        }
         self.threads.abandoned_side_threads.insert(thread_id);
         self.threads
             .pending_app_server_requests
@@ -688,6 +811,21 @@ impl App {
         self.discard_thread_local_state(thread_id).await;
 
         let cleanup = tokio::spawn(async move {
+            for (subagent_id, subagent_turn_id, subagent_attachment) in subagent_targets {
+                if let Err(error) = interrupt_subagent_for_close(
+                    &mut view,
+                    subagent_id,
+                    subagent_turn_id,
+                    subagent_attachment,
+                )
+                .await
+                {
+                    tracing::warn!(%error, %subagent_id, "failed to interrupt side subagent");
+                }
+                if let Err(error) = view.thread_unsubscribe(subagent_id).await {
+                    tracing::warn!(%error, %subagent_id, "failed to unsubscribe side subagent");
+                }
+            }
             if let Err(error) = interrupt_for_close(&mut view, thread_id, turn_id, attachment).await
             {
                 tracing::warn!(%error, "failed to interrupt side conversation");
@@ -707,6 +845,10 @@ impl App {
     }
 
     pub(super) async fn discard_closed_side_thread(&mut self, thread_id: ThreadId) {
+        for subagent_id in self.side_subagent_thread_ids(thread_id) {
+            self.threads.abandoned_side_threads.insert(subagent_id);
+            self.discard_thread_local_state(subagent_id).await;
+        }
         self.discard_thread_local_state(thread_id).await;
     }
 
@@ -813,10 +955,6 @@ impl App {
         fork_config.model_reasoning_effort = self.chat_widget.current_reasoning_effort();
         fork_config.service_tier = self.chat_widget.configured_service_tier();
         fork_config.ephemeral = true;
-        let _ = fork_config.features.disable(Feature::Collab);
-        let _ = fork_config.features.disable(Feature::MultiAgentV2);
-        // This kill switch also overrides inherited or model-selected V2 and managed features.
-        fork_config.agents_enabled = false;
         fork_config.daybreak_enabled = false;
         fork_config
     }
@@ -824,7 +962,7 @@ impl App {
     pub(super) fn side_start_block_message(&self) -> Option<&'static str> {
         if self.task_root.is_none() {
             Some(SIDE_MAIN_THREAD_UNAVAILABLE_MESSAGE)
-        } else if self.active_side_parent_thread_id().is_some() {
+        } else if self.current_side_conversation_id().is_some() {
             Some(SIDE_ALREADY_OPEN_MESSAGE)
         } else {
             None
@@ -1264,6 +1402,31 @@ pub(super) async fn interrupt_for_close(
     turn: Option<String>,
     attachment: Option<ThreadEventAttachment>,
 ) -> std::result::Result<(), TypedRequestError> {
+    interrupt_for_close_inner(
+        server,
+        thread,
+        turn,
+        attachment == Some(ThreadEventAttachment::ReplayOnly),
+    )
+    .await
+}
+
+/// Like `interrupt_for_close`, tolerating subagents that already unloaded before teardown.
+pub(super) async fn interrupt_subagent_for_close(
+    server: &mut AppServerSession,
+    thread: ThreadId,
+    turn: Option<String>,
+    _attachment: Option<ThreadEventAttachment>,
+) -> std::result::Result<(), TypedRequestError> {
+    interrupt_for_close_inner(server, thread, turn, /*allow_not_found*/ true).await
+}
+
+async fn interrupt_for_close_inner(
+    server: &mut AppServerSession,
+    thread: ThreadId,
+    turn: Option<String>,
+    allow_not_found: bool,
+) -> std::result::Result<(), TypedRequestError> {
     let mut result = match turn {
         Some(turn) => server.turn_interrupt(thread, turn).await,
         None => server.startup_interrupt(thread).await,
@@ -1278,7 +1441,7 @@ pub(super) async fn interrupt_for_close(
             if method == "turn/interrupt"
                 && source.code == -32600
                 && (source.message == "no active turn to interrupt"
-                    || (attachment == Some(ThreadEventAttachment::ReplayOnly)
+                    || (allow_not_found
                         && source.message == format!("thread not found: {thread}"))) =>
         {
             Ok(())

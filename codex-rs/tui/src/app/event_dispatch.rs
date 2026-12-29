@@ -4112,6 +4112,10 @@ impl App {
                             sidebar_close::forget_archived(self, tui, app_server, target).await?;
                         }
                         (sidebar_close::Action::CloseTab, Ok(())) => {
+                            for subagent_id in self.side_subagent_thread_ids(target) {
+                                self.threads.abandoned_side_threads.insert(subagent_id);
+                                self.discard_thread_local_state(subagent_id).await;
+                            }
                             self.threads.abandoned_side_threads.insert(target);
                             self.discard_thread_local_state(target).await;
                         }

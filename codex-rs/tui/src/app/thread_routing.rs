@@ -382,7 +382,10 @@ impl App {
     }
 
     pub(super) fn sync_active_subagents(&mut self) {
-        let counts = self.agents().subagent_counts(self.root_thread_id());
+        let counts = match self.current_side_conversation_id() {
+            Some(side_id) => self.agents().side_subagent_counts(side_id),
+            None => self.agents().subagent_counts(self.root_thread_id()),
+        };
         self.chat_widget.set_subagent_counts(counts);
     }
 
@@ -1445,10 +1448,21 @@ impl App {
             if started.thread.agent_nickname.is_some() {
                 self.refresh_collab_history();
             }
-            self.agents_mut().set_agent_path(
-                thread_id,
-                crate::app_server_session::source_agent_path(&started.thread.source),
-            );
+            if !self.threads.side_threads.contains_key(&thread_id) {
+                if let Some(parent_thread_id) =
+                    super::loaded_threads::thread_spawn_parent_thread_id(&started.thread.source)
+                {
+                    self.agents_mut()
+                        .set_parent_thread(thread_id, parent_thread_id);
+                }
+                if crate::app_server_session::thread_blocks_direct_input(&started.thread) {
+                    self.agents_mut().mark_parent_owned(thread_id);
+                }
+                self.agents_mut().set_agent_path(
+                    thread_id,
+                    crate::app_server_session::source_agent_path(&started.thread.source),
+                );
+            }
             self.sync_agent_picker_thread(thread_id);
 
             // Lifecycle responses already contain authoritative session state. Their rollout may
@@ -1645,7 +1659,9 @@ impl App {
         }
         let children_working = self
             .agents()
-            .ordered_path_backed_subagent_threads(self.root_thread_id())
+            .ordered_path_backed_subagent_threads_matching(self.root_thread_id(), |id| {
+                self.owning_side_thread_id(id).is_none()
+            })
             .into_iter()
             .any(|(_, entry)| entry.is_running && !entry.is_closed);
         if children_working {
@@ -1666,14 +1682,35 @@ impl App {
         &mut self,
         notification: &ServerNotification,
     ) {
+        let notification_sender = match notification {
+            ServerNotification::ItemStarted(notification) => {
+                ThreadId::from_string(&notification.thread_id).ok()
+            }
+            ServerNotification::ItemCompleted(notification) => {
+                ThreadId::from_string(&notification.thread_id).ok()
+            }
+            _ => None,
+        };
         if let Some(item) = sub_agent_activity_item(notification) {
             if let Some(activity) = sub_agent_activity_display(item) {
                 let thread_id = activity.thread_id;
+                if let Some(sender) = notification_sender
+                    && !self.threads.side_threads.contains_key(&thread_id)
+                {
+                    self.agents_mut()
+                        .set_parent_thread_if_absent(thread_id, sender);
+                }
                 self.record_sub_agent_activity(activity);
                 self.sync_agent_picker_thread(thread_id);
             } else if let Some(thread_id) =
                 crate::multi_agents::sub_agent_interaction_thread_id(item)
             {
+                if let Some(sender) = notification_sender
+                    && !self.threads.side_threads.contains_key(&thread_id)
+                {
+                    self.agents_mut()
+                        .set_parent_thread_if_absent(thread_id, sender);
+                }
                 // The child's own turn notifications own liveness; this only restores the row.
                 self.agents_mut().restore_dismissed_thread(thread_id);
             }
@@ -1689,13 +1726,19 @@ impl App {
             ServerNotification::ItemCompleted(notification) => &notification.item,
             _ => return,
         };
-        let is_spawn = matches!(
-            &item.payload,
+        let (is_spawn, collab_sender) = match &item.payload {
             ThreadItemPayload::CollabAgentToolCall {
-                tool: codex_app_server_protocol::CollabAgentTool::SpawnAgent,
+                tool,
+                sender_thread_id,
                 ..
-            }
-        );
+            } => (
+                *tool == codex_app_server_protocol::CollabAgentTool::SpawnAgent,
+                ThreadId::from_string(sender_thread_id)
+                    .ok()
+                    .or(notification_sender),
+            ),
+            _ => (false, notification_sender),
+        };
         for receiver_thread_id in receiver_thread_ids {
             if collab_receiver_is_not_found(notification, receiver_thread_id) {
                 continue;
@@ -1711,6 +1754,12 @@ impl App {
 
             if is_spawn {
                 self.agents_mut().mark_subagent(thread_id);
+            }
+            if let Some(sender) = collab_sender
+                && !self.threads.side_threads.contains_key(&thread_id)
+            {
+                self.agents_mut()
+                    .set_parent_thread_if_absent(thread_id, sender);
             }
             if self.agents().get(&thread_id).is_none() {
                 self.upsert_agent_picker_thread(

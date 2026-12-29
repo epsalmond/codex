@@ -4,6 +4,7 @@ use crate::multi_agents::AgentPickerThreadEntry;
 use crate::multi_agents::SubagentCounts;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
+use std::collections::HashSet;
 
 impl AgentNavigationState {
     /// Records backend spawn evidence for legacy descendants that lack agent paths.
@@ -28,7 +29,16 @@ impl AgentNavigationState {
         let Some(root) = root else {
             return SubagentCounts::default();
         };
-        self.session_descendants(root)
+        self.subagent_counts_in_scope(root, /*strict_ancestry*/ false)
+    }
+
+    /// Counts open descendants spawned inside a specific side conversation.
+    pub(crate) fn side_subagent_counts(&self, side_root: ThreadId) -> SubagentCounts {
+        self.subagent_counts_in_scope(side_root, /*strict_ancestry*/ true)
+    }
+
+    fn subagent_counts_in_scope(&self, root: ThreadId, strict_ancestry: bool) -> SubagentCounts {
+        self.session_descendants_with_mode(root, strict_ancestry)
             .filter(|(_, entry)| !entry.is_closed)
             .fold(
                 SubagentCounts::default(),
@@ -51,8 +61,17 @@ impl AgentNavigationState {
     /// is not inactive even though no turn has marked it running yet.
     /// Each row is independent, so an idle parent's running grandchild remains visible.
     pub(crate) fn dismiss_inactive_subagents(&mut self, root: ThreadId) {
+        self.dismiss_inactive_subagents_in_scope(root, /*strict_ancestry*/ false);
+    }
+
+    /// Hides inactive descendants of a specific side conversation locally.
+    pub(crate) fn dismiss_inactive_side_subagents(&mut self, side_root: ThreadId) {
+        self.dismiss_inactive_subagents_in_scope(side_root, /*strict_ancestry*/ true);
+    }
+
+    fn dismiss_inactive_subagents_in_scope(&mut self, root: ThreadId, strict_ancestry: bool) {
         let inactive = self
-            .session_descendants(root)
+            .session_descendants_with_mode(root, strict_ancestry)
             .filter(|(thread_id, entry)| {
                 entry.is_closed
                     || (!entry.is_running
@@ -68,8 +87,17 @@ impl AgentNavigationState {
     /// awaiting a first turn and have no such descendant. Archiving closes a whole subtree, so
     /// descendants of another target are left out.
     pub(crate) fn idle_close_targets(&self, root: ThreadId) -> Vec<ThreadId> {
+        self.idle_close_targets_in_scope(root, /*strict_ancestry*/ false)
+    }
+
+    /// Open, idle descendants of a specific side conversation to close for "close all idle".
+    pub(crate) fn side_idle_close_targets(&self, side_root: ThreadId) -> Vec<ThreadId> {
+        self.idle_close_targets_in_scope(side_root, /*strict_ancestry*/ true)
+    }
+
+    fn idle_close_targets_in_scope(&self, root: ThreadId, strict_ancestry: bool) -> Vec<ThreadId> {
         let open = self
-            .session_descendants(root)
+            .session_descendants_with_mode(root, strict_ancestry)
             .filter(|(_, entry)| !entry.is_closed)
             .collect::<Vec<_>>();
         let is_busy = |thread_id: &ThreadId, entry: &AgentPickerThreadEntry| {
@@ -77,30 +105,45 @@ impl AgentNavigationState {
                 || self.awaiting_first_turn.contains(thread_id)
                 || !self.pending_work_is_known_empty(thread_id)
         };
+        let busy_ids = open
+            .iter()
+            .filter(|(thread_id, entry)| is_busy(thread_id, entry))
+            .map(|(thread_id, _)| *thread_id)
+            .collect::<Vec<_>>();
         let busy_paths = open
             .iter()
             .filter(|(thread_id, entry)| is_busy(thread_id, entry))
             .filter_map(|(_, entry)| entry.agent_path.as_deref())
             .collect::<Vec<_>>();
-        let idle =
-            open.iter()
-                .filter(|(thread_id, entry)| !is_busy(thread_id, entry))
-                .filter(|(_, entry)| {
-                    entry.agent_path.as_deref().is_none_or(|path| {
+        let idle = open
+            .iter()
+            .filter(|(thread_id, entry)| !is_busy(thread_id, entry))
+            .filter(|(thread_id, entry)| {
+                !busy_ids
+                    .iter()
+                    .any(|busy_id| self.is_descendant_of(*busy_id, *thread_id))
+                    && entry.agent_path.as_deref().is_none_or(|path| {
                         !busy_paths.iter().any(|busy| is_path_ancestor(path, busy))
                     })
-                })
-                .collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
+        let idle_ids = idle
+            .iter()
+            .map(|(thread_id, _)| *thread_id)
+            .collect::<Vec<_>>();
         let idle_paths = idle
             .iter()
             .filter_map(|(_, entry)| entry.agent_path.as_deref())
             .collect::<Vec<_>>();
         let mut targets = idle
             .iter()
-            .filter(|(_, entry)| {
-                entry.agent_path.as_deref().is_none_or(|path| {
-                    !idle_paths.iter().any(|other| is_path_ancestor(other, path))
-                })
+            .filter(|(thread_id, entry)| {
+                !idle_ids
+                    .iter()
+                    .any(|other| self.is_descendant_of(*thread_id, *other))
+                    && entry.agent_path.as_deref().is_none_or(|path| {
+                        !idle_paths.iter().any(|other| is_path_ancestor(other, path))
+                    })
             })
             .map(|(thread_id, _)| *thread_id)
             .collect::<Vec<_>>();
@@ -108,20 +151,42 @@ impl AgentNavigationState {
         targets
     }
 
-    /// Descendants of the root session in `subtrees`, by agent path, including the roots.
+    /// Descendants of the root session in `subtrees`, by parent edge or agent path, including the
+    /// roots.
     pub(crate) fn session_subtree_threads(
         &self,
         root: ThreadId,
         subtrees: &[ThreadId],
+    ) -> Vec<ThreadId> {
+        self.session_subtree_threads_in_scope(root, subtrees, /*strict_ancestry*/ false)
+    }
+
+    /// Descendants of a side conversation in `subtrees`, including the subtree roots.
+    pub(crate) fn side_subtree_threads(
+        &self,
+        side_root: ThreadId,
+        subtrees: &[ThreadId],
+    ) -> Vec<ThreadId> {
+        self.session_subtree_threads_in_scope(side_root, subtrees, /*strict_ancestry*/ true)
+    }
+
+    fn session_subtree_threads_in_scope(
+        &self,
+        root: ThreadId,
+        subtrees: &[ThreadId],
+        strict_ancestry: bool,
     ) -> Vec<ThreadId> {
         let subtree_paths = subtrees
             .iter()
             .filter_map(|thread_id| self.get(thread_id))
             .filter_map(|entry| entry.agent_path.as_deref())
             .collect::<Vec<_>>();
-        self.session_descendants(root)
+        self.session_descendants_with_mode(root, strict_ancestry)
             .filter(|(thread_id, entry)| {
                 subtrees.contains(thread_id)
+                    || subtrees
+                        .iter()
+                        .any(|subtree| self.is_descendant_of(*thread_id, *subtree))
                     || entry.agent_path.as_deref().is_some_and(|path| {
                         subtree_paths
                             .iter()
@@ -142,13 +207,28 @@ impl AgentNavigationState {
 
     /// Whether `thread_id` is a subagent in the root session's tree.
     pub(crate) fn is_session_descendant(&self, root: ThreadId, thread_id: ThreadId) -> bool {
-        self.session_descendants(root)
+        self.session_descendants_with_mode(root, /*strict_ancestry*/ false)
             .any(|(descendant, _)| descendant == thread_id)
     }
 
-    fn session_descendants(
+    /// Walks `parent_threads` upward and returns the highest recorded ancestor of `thread_id`,
+    /// or `None` if `thread_id` has no recorded spawn parent.
+    fn highest_recorded_ancestor(&self, thread_id: ThreadId) -> Option<ThreadId> {
+        let mut cursor = self.parent_threads.get(&thread_id).copied()?;
+        let mut visited = HashSet::from([thread_id]);
+        while visited.insert(cursor) {
+            let Some(next) = self.parent_threads.get(&cursor).copied() else {
+                break;
+            };
+            cursor = next;
+        }
+        Some(cursor)
+    }
+
+    fn session_descendants_with_mode(
         &self,
         root: ThreadId,
+        strict_ancestry: bool,
     ) -> impl Iterator<Item = (ThreadId, &AgentPickerThreadEntry)> {
         let root_path = self
             .get(&root)
@@ -159,12 +239,25 @@ impl AgentNavigationState {
             .iter()
             .map(|(id, entry)| (*id, entry))
             .filter(move |(thread_id, entry)| {
-                *thread_id != root
-                    && !self.picker_excluded_threads.contains(thread_id)
-                    && entry.agent_path.as_deref().map_or_else(
-                        || self.subagent_threads.contains(thread_id),
-                        |path| path.starts_with(&descendant_prefix),
-                    )
+                if *thread_id == root || self.picker_excluded_threads.contains(thread_id) {
+                    return false;
+                }
+                if strict_ancestry {
+                    return self.is_descendant_of(*thread_id, root);
+                }
+                let matches_unparented = |id: ThreadId, entry: Option<&AgentPickerThreadEntry>| {
+                    entry
+                        .and_then(|entry| entry.agent_path.as_deref())
+                        .map_or_else(
+                            || self.subagent_threads.contains(&id),
+                            |path| path.starts_with(&descendant_prefix),
+                        )
+                };
+                if let Some(top) = self.highest_recorded_ancestor(*thread_id) {
+                    top == root || matches_unparented(top, self.threads.get(&top))
+                } else {
+                    matches_unparented(*thread_id, Some(entry))
+                }
             })
     }
 }
