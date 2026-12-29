@@ -124,6 +124,18 @@ arm_sha=$(sha256sum dist/codex-aarch64-unknown-linux-gnu.tar.gz | cut -d ' ' -f1
 grep -Fq "sha256 \"$arm_sha\"" rendered-codex-shake.rb
 grep -Fq '/codex-aarch64-unknown-linux-gnu.tar.gz"' rendered-codex-shake.rb
 
+# The build job must smoke-test the packaged archive's installed daemon layout
+# after packaging and before uploading release artifacts, with failure diagnostics.
+build_job=$(sed -n '/^  build:$/,/^  recover_mac:$/p' "$workflow")
+package_line=$(grep -Fn 'name: Package archive' <<< "$build_job" | cut -d: -f1)
+smoke_line=$(grep -Fn 'fork-release-daemon-smoke.py' <<< "$build_job" | cut -d: -f1)
+# shellcheck disable=SC2016 # GitHub expression is literal workflow text.
+upload_line=$(grep -Fn 'name: release-${{ matrix.target }}' <<< "$build_job" | cut -d: -f1)
+[[ -n "$package_line" && -n "$smoke_line" && -n "$upload_line" ]]
+(( package_line < smoke_line && smoke_line < upload_line ))
+# shellcheck disable=SC2016 # GitHub expression is literal workflow text.
+grep -Fq 'name: daemon-smoke-diagnostics-${{ matrix.target }}' <<< "$build_job"
+
 # The publisher's updated helpers must come from the workflow-commit checkout.
 publish_job=$(sed -n '/^  publish:$/,$p' "$workflow")
 # shellcheck disable=SC2016 # GitHub expression is literal workflow text.
@@ -137,5 +149,7 @@ validation="$script_dir/../workflows/fork-upstream-validation.yml"
 grep -Fxq '          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_artifacts.sh"' "$validation"
 # shellcheck disable=SC2016 # Verify the literal path used by Actions.
 grep -Fxq '          bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_mac_recovery.sh"' "$validation"
+# shellcheck disable=SC2016 # Verify the literal path used by Actions.
+grep -Fxq '          python3 "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/test_fork_release_daemon_smoke.py"' "$validation"
 grep -Fxq '            .github/workflows' "$validation"
 echo 'fork-release artifact tests passed'
