@@ -275,19 +275,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: codex-rs -> target
-          key: fork-release-${{ matrix.target }}
-          # Only the branch run writes. A local-features-v* tag run (manual
-          # recovery) saved a 1.3-1.6 GB copy scoped to that tag, which no
-          # branch run could restore and which still counted against the 10 GB
-          # repo budget.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # Packaging steps after the build can fail; keep the compiled
-          # dependencies when they do.
-          cache-on-failure: true
-
       # Downloads and verifies the Codex-built rusty_v8 archive/binding for
       # this target, matching codex-update's --local build exactly.
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -300,6 +287,41 @@ jobs:
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
+
+      # Stage the verified rusty_v8 crate tarball from MODULE.bazel instead of
+      # letting Cargo clone ~2.8 GB of unused native V8/ICU git submodules into
+      # ~/.cargo/git. Guard on file presence so historical release_sha
+      # dispatches that predate the helper still work.
+      - name: Stage rusty_v8 without native submodules
+        shell: bash
+        run: |
+          if [[ -f "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py" ]]; then
+            python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
+          fi
+
+      # Keep steady-state repo cache usage comfortably under GitHub's 10 GB
+      # limit (~6.5 GB total across fork-ci, fork-release-validate, and
+      # fork-release x86_64):
+      # - x86_64-unknown-linux-gnu is the critical-path Linux release build
+      #   (~2.75 GB without rusty_v8 submodules; warm cache saves ~25-30 min).
+      # - aarch64-unknown-linux-gnu (ubuntu-22.04-arm) finishes cold (~45 min)
+      #   faster than warm x86_64 (~56 min), so caching its ~2.7 GB target/
+      #   saves zero wall-clock time while consuming a quarter of the budget.
+      # - aarch64-apple-darwin (macos-15) rarely acquires a hosted runner and
+      #   still finishes cold well inside the 6h limit.
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: codex-rs -> target
+          key: fork-release-${{ matrix.target }}
+          cache-bin: false
+          # Only the branch run writes. A local-features-v* tag run (manual
+          # recovery) saved a ref-scoped copy that no branch run could restore
+          # and that still counted against the 10 GB repo budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Packaging steps after the build can fail; keep the compiled
+          # dependencies when they do.
+          cache-on-failure: true
 
       # The v8 crate's build script extracts RUSTY_V8_ARCHIVE to
       # target/<profile>/gn_out/obj/librusty_v8.a, outside its OUT_DIR.

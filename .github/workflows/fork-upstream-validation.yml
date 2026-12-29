@@ -26,6 +26,10 @@ jobs:
   validate:
     name: Validate exact upstream merge
     runs-on: ubuntu-22.04
+    env:
+      # Omit debuginfo for CI validation builds to shrink target/ and keep repo
+      # caches comfortably under GitHub's 10 GB budget.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -76,6 +80,7 @@ jobs:
         with:
           workspaces: codex-rs -> target
           key: fork-release-validate
+          cache-bin: false
           # Runs on main (release and updater both dispatch
           # there). Anywhere else would be a ref-scoped copy nobody can read.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -87,6 +92,17 @@ jobs:
 
       - name: Check formatting
         run: just fmt-check
+
+      # Stage the verified rusty_v8 crate tarball from MODULE.bazel before any
+      # Cargo build/check runs instead of letting Cargo clone ~2.8 GB of unused
+      # native V8/ICU git submodules into ~/.cargo/git. Guard on file presence
+      # so historical candidate_sha dispatches that predate the helper work.
+      - name: Stage rusty_v8 without native submodules
+        shell: bash
+        run: |
+          if [[ -f "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py" ]]; then
+            python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
+          fi
 
       - name: Test merge, metadata, and release helpers
         run: |
