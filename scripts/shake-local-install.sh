@@ -36,8 +36,16 @@ Options:
                      --ci-identity, leave it if it is kept.
   --no-activate      Install under $CODEX_SHAKE_HOME/<tag> but leave `current`.
   --host SSH_HOST    Copy this script to SSH_HOST and run it there.
-  --remote-repo DIR  Repository on SSH_HOST. Default: this repository's path
-                     relative to $HOME.
+  --build-host HOST  Build on HOST (`bradpc` or `USER@bradpc`, via `bradpc-build`
+                     in WSL `BRADPC-Build` as `build`) and install on this host.
+                     Allocates the local build counter here, seeds the build
+                     host counter to N-1, runs a remote --dry-run to verify the
+                     tag, builds with --no-activate under /var/tmp, transfers
+                     the archive over WSL SSH with sha256 verification, and
+                     installs, verifies, and activates it here.
+  --remote-repo DIR  Repository on SSH_HOST (with --host; default: this
+                     repository's path relative to $HOME), or an existing git
+                     checkout on --build-host (default: clone into remote work).
   --dry-run          Resolve the commit, version, tag, Python, and bwrap
                      source, print the plan, and exit without building.
   --ci-identity RUN.ATTEMPT
@@ -62,6 +70,11 @@ Environment:
                        Use these verified rusty_v8 files instead of downloading.
   CODEX_SKIP_BWRAP_BUILD
                        Linux: skip building bwrap and reuse the installed one.
+  BRADPC_BUILD_HOST    SSH target for --build-host bradpc (default epsal@bradpc).
+  BRADPC_BUILD_DISTRO  WSL distro on bradpc (default BRADPC-Build).
+  BRADPC_BUILD_USER    WSL user inside BRADPC_BUILD_DISTRO (default build).
+  BRADPC_BUILD_SSH_COMMAND
+                       SSH binary used for WSL transfers (default ssh).
 EOF
 }
 
@@ -109,8 +122,38 @@ verify_activated_current() {
     die "activation failed: $current_path/codex did not match version $version ($tag)"
 }
 
+sha256_file() {
+  local path=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$path" | awk '{ print $1; exit }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$path" | awk '{ print $1; exit }'
+  else
+    die "missing required tool: sha256sum (or shasum)"
+  fi
+}
+
+wsl_run() {
+  local remote_script=$1
+  printf '%s\n' "$remote_script" |
+    "$ssh_cmd" -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -T -e none \
+      "$build_ssh_host" \
+      "wsl.exe -d $wsl_distro -u $wsl_user --cd ~ --exec /bin/bash -s"
+}
+
+cleanup_remote_install() {
+  local status=$?
+  if [[ -n "${local_stage:-}" && -d "$local_stage" ]]; then
+    rm -rf "$local_stage"
+  fi
+  if [[ -n "${install_dir:-}" && -e "$install_dir.partial" ]]; then
+    rm -rf "$install_dir.partial"
+  fi
+  return "$status"
+}
+
 commitish="" version="" repo="" work_dir="" keep_worktree=false activate=true
-host="" remote_repo="" dry_run=false ci_identity="" discard=false
+host="" build_host="" remote_repo="" dry_run=false ci_identity="" discard=false
 while (($# > 0)); do
   case "$1" in
     --version) version=${2:?--version requires a value}; shift 2 ;;
@@ -120,6 +163,7 @@ while (($# > 0)); do
     --discard) discard=true activate=false; shift ;;
     --no-activate) activate=false; shift ;;
     --host) host=${2:?--host requires a value}; shift 2 ;;
+    --build-host) build_host=${2:?--build-host requires a value}; shift 2 ;;
     --remote-repo) remote_repo=${2:?--remote-repo requires a value}; shift 2 ;;
     --dry-run) dry_run=true; shift ;;
     --ci-identity) ci_identity=${2:?--ci-identity requires RUN.ATTEMPT}; shift 2 ;;
@@ -134,6 +178,22 @@ while (($# > 0)); do
 done
 [[ -n "$commitish" ]] || { usage >&2; exit 2; }
 if $discard && $dry_run; then die "--discard cannot be combined with --dry-run"; fi
+if [[ -n "$build_host" && -n "$ci_identity" ]]; then
+  die "--build-host cannot be combined with --ci-identity"
+fi
+build_ssh_host="" wsl_distro="" wsl_user="" ssh_cmd="${BRADPC_BUILD_SSH_COMMAND:-ssh}"
+if [[ -n "$build_host" ]]; then
+  case "$build_host" in
+    bradpc) build_ssh_host="${BRADPC_BUILD_HOST:-epsal@bradpc}" ;;
+    *@bradpc) build_ssh_host="$build_host" ;;
+    *) die "unsupported --build-host '$build_host' (supported: bradpc or USER@bradpc)" ;;
+  esac
+  wsl_distro="${BRADPC_BUILD_DISTRO:-BRADPC-Build}"
+  wsl_user="${BRADPC_BUILD_USER:-build}"
+  wsl_ident_re='^[A-Za-z0-9._-]+$'
+  [[ "$wsl_distro" =~ $wsl_ident_re ]] || die "invalid BRADPC_BUILD_DISTRO: $wsl_distro"
+  [[ "$wsl_user" =~ $wsl_ident_re ]] || die "invalid BRADPC_BUILD_USER: $wsl_user"
+fi
 ci_run="" ci_attempt=""
 if [[ -n "$ci_identity" ]]; then
   [[ "$ci_identity" =~ ^([1-9][0-9]*)\.([1-9][0-9]*)$ ]] ||
@@ -155,6 +215,11 @@ fi
 # Quoted values expand here on purpose and are re-quoted for the remote shell.
 # shellcheck disable=SC2029
 if [[ -n "$host" ]]; then
+  case "$host" in
+    bradpc|*@bradpc)
+      die "--host $host cannot work because SSH to bradpc lands on Windows; use --build-host $host to build on bradpc and install here"
+      ;;
+  esac
   if [[ -z "$remote_repo" ]]; then
     # Default to the main checkout's path relative to $HOME, not a worktree's.
     main_checkout=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)/.." && pwd)
@@ -172,6 +237,7 @@ if [[ -n "$host" ]]; then
   $activate || forward+=(--no-activate)
   $dry_run && forward+=(--dry-run)
   $discard && forward+=(--discard)
+  [[ -n "$build_host" ]] && forward+=(--build-host "$build_host")
   [[ -n "$ci_identity" ]] && forward+=(--ci-identity "$ci_identity")
   forward+=("$sha")
   remote_args=""
@@ -209,8 +275,20 @@ for dir in /opt/homebrew/bin "$HOME/.cargo/bin"; do
   fi
 done
 export PATH
-need git; need rustc; need curl; need tar; need readlink
-$dry_run || $discard || need cargo
+need git; need tar; need readlink
+if [[ -n "$build_host" ]]; then
+  if ! $dry_run; then
+    need "$ssh_cmd"
+  fi
+  if ! $dry_run && ! $discard; then
+    need bradpc-build
+    command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+      die "missing required tool: sha256sum (or shasum)"
+  fi
+else
+  need rustc; need curl
+  $dry_run || $discard || need cargo
+fi
 
 repo=$(cd "$repo" 2>/dev/null && git rev-parse --show-toplevel) || die "$repo is not a git checkout"
 home_dir="${CODEX_SHAKE_HOME:-$HOME/.local/share/codex-shake}"
@@ -397,17 +475,54 @@ if ! sha=$(git -C "$repo" rev-parse --verify --quiet "$commitish^{commit}"); the
     die "$commitish is not a commit in $repo"
 fi
 sha12=${sha:0:12}
-work_dir=${work_dir:-$work_base/$sha12}
-if $discard; then
-  work_dirs discard "$work_dir" "$ci_identity"
+remote_work_base="/var/tmp/codex-shake-build"
+remote_work_dir="" remote_managed=false
+if [[ -n "$build_host" ]]; then
+  remote_work_dir=${work_dir:-$remote_work_base/$sha12}
+  while [[ "$remote_work_dir" != "/" && "$remote_work_dir" == */ ]]; do
+    remote_work_dir=${remote_work_dir%/}
+  done
+  [[ "$remote_work_dir" == /* && "$remote_work_dir" != "/" ]] ||
+    die "--work-dir with --build-host must be an absolute path: $remote_work_dir"
+  case "/$remote_work_dir/" in
+    */../*) die "--work-dir with --build-host must not contain '..': $remote_work_dir" ;;
+  esac
+  if [[ "$(dirname "$remote_work_dir")" == "$remote_work_base" ]]; then
+    remote_managed=true
+  fi
+  if $discard; then
+    $remote_managed ||
+      die "$remote_work_dir is not a work directory this script made in $remote_work_base; not removing it. If nothing in it is needed, remove that path on $build_host by hand"
+    # shellcheck disable=SC2016
+    discard_script='set -euo pipefail
+rwork=$1
+if [[ ! -e "$rwork" && ! -L "$rwork" ]]; then
+  printf "shake-local-install: nothing to remove at %s\n" "$rwork" >&2
   exit 0
 fi
-# Whether the work directory is in the standard folder, so this script may
-# remove all of it.
-managed=false
-work_parent=$(dirname "$work_dir")
-if [[ "$work_parent" == "$work_base" || "$work_parent" -ef "$work_base" ]]; then
-  managed=true
+if [[ -L "$rwork" || ! -d "$rwork" || ! -f "$rwork/.shake-remote-build" ]]; then
+  printf "shake-local-install: %s is not a work directory this script made; not removing it\n" "$rwork" >&2
+  exit 1
+fi
+rm -rf "$rwork"
+printf "shake-local-install: removed %s\n" "$rwork" >&2'
+    wsl_run "bash -c $(quote "$discard_script") _ $(quote "$remote_work_dir")" ||
+      die "could not remove $remote_work_dir on $build_host"
+    exit 0
+  fi
+else
+  work_dir=${work_dir:-$work_base/$sha12}
+  if $discard; then
+    work_dirs discard "$work_dir" "$ci_identity"
+    exit 0
+  fi
+  # Whether the work directory is in the standard folder, so this script may
+  # remove all of it.
+  managed=false
+  work_parent=$(dirname "$work_dir")
+  if [[ "$work_parent" == "$work_base" || "$work_parent" -ef "$work_base" ]]; then
+    managed=true
+  fi
 fi
 
 if [[ -n "$version" ]]; then
@@ -432,6 +547,299 @@ else
   fi
 fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version $version is not X.Y.Z"
+
+# ---- --build-host: build on bradpc via bradpc-build, install here ------------
+if [[ -n "$build_host" ]]; then
+  if [[ -n "${SHAKE_LOCAL_INSTALL_TARGET:-}" ]]; then
+    target=$SHAKE_LOCAL_INSTALL_TARGET
+  else
+    case "$(uname -s):$(uname -m)" in
+      Linux:x86_64) target=x86_64-unknown-linux-gnu ;;
+      *) die "--build-host $build_host builds x86_64-unknown-linux-gnu, which does not match this host ($(uname -s) $(uname -m))" ;;
+    esac
+  fi
+  [[ "$target" == x86_64-unknown-linux-gnu ]] ||
+    die "--build-host $build_host only supports x86_64-unknown-linux-gnu (got $target)"
+
+  origin_url=""
+  if [[ -z "$remote_repo" ]]; then
+    origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null ||
+      git -C "$repo" remote get-url fork 2>/dev/null || true)
+    [[ -n "$origin_url" ]] ||
+      die "cannot determine remote clone URL from $repo (no origin or fork remote); pass --remote-repo"
+  fi
+
+  # Step 1: Allocate (or preview on --dry-run) the local build counter on the
+  # install host so the build host can be seeded to N-1 and produce the same tag.
+  counter_file="${CODEX_SHAKE_BUILD_COUNTER:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-shake/local-build-counter}"
+  identity_args=(--repo-root "$repo" --sha "$sha" --version "$version" --kind local --counter-file "$counter_file")
+  $dry_run && identity_args+=(--preview)
+  identity=$("$python" "$script_root/.github/scripts/fork-build-identity.py" allocate "${identity_args[@]}")
+  tag=$(sed -n 's/^release_tag=//p' <<< "$identity")
+  build_revision=$(sed -n 's/^build_revision=//p' <<< "$identity")
+  local_rev_re='^local ([1-9][0-9]*)$'
+  [[ "$build_revision" =~ $local_rev_re ]] ||
+    die "unexpected local build revision: ${build_revision:-<empty>}"
+  build_num=${BASH_REMATCH[1]}
+
+  current_tag=$(readlink "$home_dir/current" 2>/dev/null || true)
+  install_dir="$home_dir/$tag"
+  install_note=""
+  if [[ -x "$install_dir/codex" && -x "$install_dir/codex-code-mode-host" ]]; then
+    install_note=" (already present; reused)"
+  elif [[ -e "$install_dir" ]]; then
+    install_note=" (incomplete; replaced)"
+  fi
+  current_display="${current_tag:-<none>}"
+  if [[ -e "$home_dir/current" && ! -L "$home_dir/current" ]]; then
+    current_display="<non-symlink>"
+  fi
+  remote_work_note="kept"
+  if $remote_managed && ! $keep_worktree; then
+    remote_work_note="removed on success"
+  elif ! $remote_managed && ! $keep_worktree; then
+    remote_work_note="worktree removed; work/out stays"
+  fi
+
+  cat <<EOF
+commit        $sha
+version       $version ($version_source)
+tag           $tag
+CLI build     $build_revision
+target        $target
+build host    $build_host ($build_ssh_host, WSL $wsl_distro as $wsl_user)
+python        $python
+repository    $repo
+remote repo   ${remote_repo:-$remote_work_dir/repo (clone from $origin_url)}
+remote work   $remote_work_dir ($remote_work_note)
+install       $install_dir$install_note
+current       ${current_display}$($activate && printf ' -> %s' "$tag" || printf ' (unchanged; --no-activate)')
+EOF
+  if $dry_run; then
+    exit 0
+  fi
+
+  [[ ! -e "$install_dir" ]] ||
+    die "allocated install path $install_dir already exists; preserve the persistent build counter"
+
+  local_stage=$(mktemp -d "${TMPDIR:-/tmp}/shake-local-install.XXXXXX")
+  trap cleanup_remote_install EXIT
+
+  # Extract tui/src/fork_update.rs for $sha before starting a long remote build
+  # so fork-release-build.sh verify-version checks against this exact commit.
+  verify_dir="$local_stage/verify"
+  mkdir -p "$verify_dir/tui/src" "$local_stage/python-shim"
+  git -C "$repo" show "$sha:codex-rs/tui/src/fork_update.rs" > "$verify_dir/tui/src/fork_update.rs" ||
+    die "commit $sha12 is missing codex-rs/tui/src/fork_update.rs needed for verify-version"
+  ln -sfn "$python" "$local_stage/python-shim/python3"
+
+  # Step 2: Seed build host counter to N-1 (absent when N=1), verify the tag
+  # with --dry-run, and run the build inside bradpc-build with --no-activate,
+  # a throwaway CODEX_SHAKE_HOME, and a work dir under /var/tmp.
+  # shellcheck disable=SC2016
+  remote_build_script='set -euo pipefail
+sha=$1 version=$2 expected_tag=$3 build_num=$4 target=$5
+rwork=$6 rrepo_arg=$7 origin_url=$8 keep_wt=$9 rmanaged=${10}
+
+[[ -f scripts/shake-local-install.sh ]] || {
+  printf "shake-local-install: scripts/shake-local-install.sh not found in %s\n" "$PWD" >&2
+  exit 1
+}
+
+if [[ "$rmanaged" == true ]]; then
+  if [[ ( -e "$rwork" || -L "$rwork" ) && ! -f "$rwork/.shake-remote-build" ]]; then
+    if [[ -L "$rwork" || ! -d "$rwork" ]] || [[ -n "$(ls -A "$rwork" 2>/dev/null)" ]]; then
+      printf "shake-local-install: %s was not made by this script; move it away or pass --work-dir\n" "$rwork" >&2
+      exit 1
+    fi
+  fi
+  mkdir -p "$rwork"
+  printf "%s\n" "$sha" > "$rwork/.shake-remote-build"
+else
+  [[ ! -L "$rwork" ]] || {
+    printf "shake-local-install: %s is a symlink, which this script does not follow\n" "$rwork" >&2
+    exit 1
+  }
+  mkdir -p "$rwork"
+fi
+
+rhome="$rwork/shake-home"
+rcounter="$rwork/local-build-counter"
+rm -rf "$rhome"
+mkdir -p "$rhome"
+
+rm -f "$rcounter" "$rcounter.lock"
+if ((build_num > 1)); then
+  printf "%s\n" "$((build_num - 1))" > "$rcounter"
+fi
+
+if [[ -n "$rrepo_arg" ]]; then
+  rrepo=$rrepo_arg
+  git -C "$rrepo" rev-parse --show-toplevel >/dev/null
+  if ! git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null; then
+    git -C "$rrepo" fetch --quiet --all || true
+    git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null ||
+      git -C "$rrepo" fetch --no-tags --quiet origin "$sha"
+  fi
+else
+  rrepo="$rwork/repo"
+  if [[ -d "$rrepo/.git" ]]; then
+    if ! git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null; then
+      git -C "$rrepo" fetch --quiet --all || true
+      git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null ||
+        git -C "$rrepo" fetch --no-tags --quiet origin "$sha"
+    fi
+  else
+    rm -rf "$rrepo" "$rwork/work/src"
+    git clone --no-checkout --quiet "$origin_url" "$rrepo"
+    if ! git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null; then
+      git -C "$rrepo" fetch --no-tags --quiet origin "$sha"
+    fi
+  fi
+fi
+git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null || {
+  printf "shake-local-install: commit %s is not available in %s\n" "$sha" "$rrepo" >&2
+  exit 1
+}
+
+common_args=(
+  --repo "$rrepo"
+  --version "$version"
+  --work-dir "$rwork/work"
+  --no-activate
+)
+[[ "$keep_wt" == true ]] && common_args+=(--keep-worktree)
+
+dry_out=$(CODEX_SHAKE_HOME="$rhome" CODEX_SHAKE_BUILD_COUNTER="$rcounter" \
+  bash scripts/shake-local-install.sh --dry-run "${common_args[@]}" "$sha")
+printf "%s\n" "$dry_out"
+remote_tag=$(printf "%s\n" "$dry_out" | awk '\''$1 == "tag" { print $2; exit }'\'')
+if [[ "$remote_tag" != "$expected_tag" ]]; then
+  printf "shake-local-install: build host tag mismatch: got %s, expected %s\n" \
+    "${remote_tag:-<empty>}" "$expected_tag" >&2
+  exit 1
+fi
+
+CODEX_SHAKE_HOME="$rhome" CODEX_SHAKE_BUILD_COUNTER="$rcounter" \
+  bash scripts/shake-local-install.sh "${common_args[@]}" "$sha"
+
+archive="$rwork/work/out/codex-$target.tar.gz"
+[[ -s "$archive" ]] || {
+  printf "shake-local-install: remote build did not produce %s\n" "$archive" >&2
+  exit 1
+}
+sha256sum -- "$archive" > "$archive.sha256"'
+
+  bradpc_cwd=$repo
+  if git -C "$script_root" rev-parse --show-toplevel >/dev/null 2>&1; then
+    bradpc_cwd=$script_root
+  fi
+
+  say "building $tag on $build_host via bradpc-build ($remote_work_dir)"
+  bradpc_rc=0
+  (
+    cd "$bradpc_cwd"
+    BRADPC_BUILD_HOST="$build_ssh_host" \
+    BRADPC_BUILD_DISTRO="$wsl_distro" \
+      bradpc-build --bradpc-only --wait-for-slot -- \
+        bash -c "$remote_build_script" _ \
+          "$sha" "$version" "$tag" "$build_num" "$target" \
+          "$remote_work_dir" "$remote_repo" "$origin_url" \
+          "$keep_worktree" "$remote_managed"
+  ) || bradpc_rc=$?
+  if ((bradpc_rc != 0)); then
+    say "remote build on $build_host failed (exit $bradpc_rc); remote work dir kept at $remote_work_dir"
+    if $remote_managed; then
+      say "to remove it: scripts/shake-local-install.sh${SHAKE_LOCAL_INSTALL_VIA:-} --build-host $(quote "$build_host") --discard $sha12"
+    else
+      say "to remove it on $build_host: rm -rf $(quote "$remote_work_dir")"
+    fi
+    exit "$bradpc_rc"
+  fi
+
+  # Step 3: Transfer the built archive back over WSL SSH and verify sha256.
+  remote_archive="$remote_work_dir/work/out/codex-$target.tar.gz"
+  local_archive="$local_stage/codex-$target.tar.gz"
+  say "fetching sha256 and archive from $build_host:$remote_archive"
+  remote_sha_out=$(wsl_run "set -euo pipefail; sha256sum -- $(quote "$remote_archive")") ||
+    die "could not read sha256 of $remote_archive from $build_host"
+  remote_sha_out=$(tr -d '\r' <<< "$remote_sha_out")
+  remote_sha256=$(awk '{ print $1; exit }' <<< "$remote_sha_out")
+  hex64_re='^[0-9a-fA-F]{64}$'
+  [[ "$remote_sha256" =~ $hex64_re ]] ||
+    die "invalid remote sha256 from $build_host: ${remote_sha_out:-<empty>}"
+
+  wsl_run "set -euo pipefail; exec cat -- $(quote "$remote_archive")" > "$local_archive" ||
+    die "could not transfer $remote_archive from $build_host"
+  [[ -s "$local_archive" ]] ||
+    die "transferred archive $local_archive is empty"
+
+  local_sha256=$(sha256_file "$local_archive")
+  [[ "$local_sha256" =~ $hex64_re ]] ||
+    die "could not compute local sha256 for $local_archive"
+  remote_sha256=$(tr '[:upper:]' '[:lower:]' <<< "$remote_sha256")
+  local_sha256=$(tr '[:upper:]' '[:lower:]' <<< "$local_sha256")
+  if [[ "$local_sha256" != "$remote_sha256" ]]; then
+    die "sha256 mismatch for codex-$target.tar.gz: remote=$remote_sha256 local=$local_sha256"
+  fi
+  say "verified sha256 ($local_sha256) for codex-$target.tar.gz"
+
+  # Step 4: Install, verify-version, and activate on the install host.
+  mkdir -p "$home_dir"
+  rm -rf "$install_dir" "$install_dir.partial"
+  mkdir -p "$install_dir.partial"
+  tar -xzf "$local_archive" -C "$install_dir.partial"
+  chmod 755 "$install_dir.partial/codex" "$install_dir.partial/codex-code-mode-host"
+  (
+    cd "$verify_dir"
+    PATH="$local_stage/python-shim:$PATH" \
+      CODEX_VERSION_BINARY="$install_dir.partial/codex" \
+      bash "$own_helper" verify-version "$version" "$tag" "$sha"
+  ) || die "installed binary verification failed for $version ($tag)"
+  mv "$install_dir.partial" "$install_dir"
+  "$install_dir/codex" --version
+
+  if $activate; then
+    activate_current
+    (
+      cd "$verify_dir"
+      helper="$own_helper"
+      PATH="$local_stage/python-shim:$PATH" verify_activated_current
+    )
+    printf '{\n  "oldTarget": "%s",\n  "newTarget": "%s",\n  "sourceCommit": "%s",\n  "activatedAtUtc": "%s"\n}\n' \
+      "$current_tag" "$tag" "$sha12" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$home_dir/last-local-deploy.json"
+    say "current: ${current_tag:-<none>} -> $(readlink "$home_dir/current")"
+  fi
+  [[ -x "$bin_dir/codex-shake" ]] ||
+    say "note: $bin_dir/codex-shake is missing; run install.sh once to create the codex-shake wrappers"
+
+  # Clean up remote build artifacts on bradpc unless --keep-worktree was passed.
+  if $remote_managed && ! $keep_worktree; then
+    # shellcheck disable=SC2016
+    remote_cleanup_script='set -euo pipefail
+rwork=$1
+if [[ -d "$rwork" && ! -L "$rwork" && -f "$rwork/.shake-remote-build" ]]; then
+  rm -rf "$rwork"
+fi'
+    wsl_run "bash -c $(quote "$remote_cleanup_script") _ $(quote "$remote_work_dir")" ||
+      say "warning: could not remove $remote_work_dir on $build_host; run: scripts/shake-local-install.sh --build-host $(quote "$build_host") --discard $sha12"
+    say "done: $tag"
+  elif ! $remote_managed && ! $keep_worktree; then
+    # shellcheck disable=SC2016
+    remote_trim_script='set -euo pipefail
+rwork=$1 rrepo_arg=$2
+rm -rf "$rwork/shake-home" "$rwork/local-build-counter" "$rwork/local-build-counter.lock"
+if [[ -z "$rrepo_arg" ]]; then
+  rm -rf "$rwork/repo"
+fi'
+    wsl_run "bash -c $(quote "$remote_trim_script") _ $(quote "$remote_work_dir") $(quote "$remote_repo")" ||
+      say "warning: could not clean temporary build state under $remote_work_dir on $build_host"
+    say "done: $tag (remote outputs kept in $build_host:$remote_work_dir/work/out)"
+  else
+    say "done: $tag (remote work dir kept at $build_host:$remote_work_dir)"
+  fi
+  exit 0
+fi
 
 target=$(rustc -vV | awk '$1 == "host:" { print $2 }')
 case "$target" in
