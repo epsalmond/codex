@@ -76,6 +76,23 @@ fn history_digest_is_stable_when_checkpoint_fills_default_metadata_sidecars() {
 }
 
 #[test]
+fn history_digest_ignores_sampling_checkpoint_sequence_updates() {
+    let mut before = function_call("call-1");
+    before.metadata = Some(codex_history::CodexHarnessMetadata {
+        history_sequence: Some(1),
+        sampled_through_sequence: Some(0),
+        ..Default::default()
+    });
+    let mut after = before.clone();
+    after.metadata.as_mut().unwrap().sampled_through_sequence = Some(7);
+
+    assert_eq!(
+        history_prefix_digest(&[before]).expect("serializable envelope"),
+        history_prefix_digest(&[after]).expect("serializable envelope")
+    );
+}
+
+#[test]
 fn history_state_rejects_a_watermark_outside_the_history() {
     let items = vec![function_call("call-1")];
 
