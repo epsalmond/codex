@@ -504,6 +504,38 @@ moment the trigger decides. When neither trigger fires, the `TRACE`
 path) and `cold_resume_reason`, one of `disabled`, `cold_resume_disabled`,
 `ephemeral_thread`, `cache_still_warm`, or `cold_resume_already_decided`.
 
+#### `code-shake-stats` accounting semantics
+
+`code-shake-stats` (`codex-rs/cli/src/bin/code_shake_stats.rs`) summarizes
+recent Shake events and turn token usage from the local SQLite log store:
+
+- **Observed token telemetry vs. subscription quota**: `cache reads` and
+  `observed token usage` (`observed_total_tokens` in JSON) aggregate observed
+  turn token telemetry across the reporting window. No independent
+  provider-reported subscription-quota counter is currently available in local
+  logs, so the human report explicitly marks the subscription quota counter as
+  unavailable and `--json` emits a `subscription_quota` metadata object
+  (`independent_counter_available: false`, `source: "unavailable"`,
+  `legacy_quota_usage_tokens_semantics: "observed_total_tokens"`). Existing
+  `quota_usage_tokens` JSON fields are preserved for compatibility and equal
+  `observed_total_tokens`.
+- **Observed usage vs. Shake estimates**: per-model and top-level
+  `observed_total_tokens` / `cache_read_tokens` cover all observed turn usage
+  rows in the window (including turns outside Shake follow-up windows), whereas
+  `cache_rewrite_burn_tokens`, `incremental_cache_rewrite_tokens`,
+  `likely_saved_tokens`, and `net_estimated_tokens` are inferred Shake proxies
+  and estimates rather than confirmed plan quota savings.
+- **Non-overlapping and model-aware attribution**: follow-up turns on a thread
+  are attributed to at most one Shake (bounded by the next Shake on the same
+  thread and by `--following-turns`) and stop if a following turn explicitly
+  switches to a different model. Missing or empty model fields stay `"unknown"`
+  without cross-leaking across threadless log rows.
+- **Cache-staleness classification**: each Shake uses the shared cache-staleness
+  classifier (`warm`, `likely_expired`, or `unknown`) reconstructed from the
+  preceding `codex_core::sampling_request_started` timestamp. `likely_expired`
+  Shakes charge `0` incremental cache rewrite tokens; `unknown` Shakes are
+  flagged as `provisional`.
+
 ## Configuration
 
 All keys live under `[auto_shake]` in `~/.codex/config.toml`.
