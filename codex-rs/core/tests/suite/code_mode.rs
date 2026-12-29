@@ -2598,6 +2598,8 @@ async fn websocket_custom_provider_omits_private_exec_and_late_wait_results_on_r
     let mut builder = case
         .builder(apps_server.chatgpt_base_url, AuthMode::Headers)
         .with_config(|config| {
+            // Legacy polling: the model reads this finished cell through `wait`.
+            let _ = config.features.disable(Feature::AsyncProcessCompletion);
             // This test isolates result authorization across retries with full inventory enabled.
             config
                 .features
@@ -11085,9 +11087,7 @@ await new Promise(() => {});
     assert!(serde_json::to_vec(&yielded_request)?.len() <= LIMIT);
     assert!(serde_json::to_vec(&terminal_request)?.len() <= LIMIT);
     assert_eq!(yielded_request["previous_response_id"], "resp-1");
-    // Shedding changes the wire copy, so client.rs deliberately discards its
-    // continuation baseline and resends full history on the next request.
-    assert!(terminal_request.get("previous_response_id").is_none());
+    assert_eq!(terminal_request["previous_response_id"], "resp-2");
 
     let find_output = |request: &Value, call_id: &str| -> Value {
         request["input"]
