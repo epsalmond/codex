@@ -211,6 +211,23 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --exclude codex-voice-host --tests -- -D warnings
 
+      # Ordinary dev builds never compile `#[cfg(not(debug_assertions))]` code
+      # (such as the fork update path). Re-check workspace crates with debug
+      # assertions off while keeping external dependencies and build-overrides
+      # on the debug profile so Cargo reuses all dependency artifacts from the
+      # preceding clippy step (~0 MB cache growth; workspace .rmeta only).
+      - name: cargo clippy (release-only code paths)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo clippy \
+            --config 'profile.dev.debug-assertions=false' \
+            --config 'profile.dev.package."*".debug-assertions=true' \
+            --config 'profile.dev.package."*".overflow-checks=true' \
+            --config 'profile.dev.build-override.debug-assertions=true' \
+            --config 'profile.dev.build-override.overflow-checks=true' \
+            --workspace --exclude codex-voice-host --tests -- -D warnings
+
       # The binaries fork-release ships, in the dev profile. Their
       # release-profile build happens in fork-release.yml on push to
       # main.
