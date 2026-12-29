@@ -418,7 +418,16 @@ impl ClipboardCapabilities {
 
 /// Prefer Alt+V if Windows-hosted VS Code might consume Ctrl+Alt+V as AltGr.
 pub(crate) fn image_paste_shortcut() -> crate::key_hint::KeyBinding {
-    image_paste_shortcut_for(is_wsl_session().then(keyboard_modes::detect_vscode_terminal))
+    // Keep unit/snapshot tests independent of whether the test runner is inside WSL.
+    // WSL shortcut selection is covered directly via `image_paste_shortcut_for`.
+    #[cfg(test)]
+    {
+        image_paste_shortcut_for(/*wsl_host*/ None)
+    }
+    #[cfg(not(test))]
+    {
+        image_paste_shortcut_for(is_wsl_session().then(keyboard_modes::detect_vscode_terminal))
+    }
 }
 
 fn image_paste_shortcut_for(
