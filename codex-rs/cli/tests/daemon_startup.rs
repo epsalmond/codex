@@ -239,8 +239,8 @@ async fn bedrock_onboarding_starts_runtime_thread_with_running_daemon_credential
 }
 
 async fn daemon_startup(command: &str) -> Result<()> {
-    // The terminal matcher strips whitespace from the rendered model name.
-    const MODEL_LABEL: &str = "GPT-5.6Terra";
+    // The fork's default status line shows the model's short name (`terra`).
+    const MODEL_LABEL: &str = "terra·";
 
     #[cfg(windows)]
     let elevated = codex_app_server_daemon::is_elevated()?;
@@ -518,8 +518,8 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
             "Notconnectedtothelocalbackgroundserver"
         } else if command == "agents" {
             args.push("agents".into());
-            steps.push_back(("Notasksyet", b"\x1b"));
-            steps.push_back(("terra·", b"/daemon\r"));
+            steps.push_back(("Notasksyet", b"n"));
+            steps.push_back((MODEL_LABEL, b"/daemon\r"));
             steps.push_back(("Restartbackgroundserver", b"\x1b[F\r"));
             "Restartbackgroundserver?"
         } else if trust_restart {
@@ -547,7 +547,9 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
             steps.push_back(("test-model", b"/rename daemon-restart-test\r"));
             steps.push_back(("·daemon-restart-test", b"first prompt\r"));
             steps.push_back(("Beforerestartreply", b"/daemon\r"));
-            steps.push_back(("Restartbackgroundserver", b"2"));
+            // The fork disables "Install latest public stable", leaving
+            // "Restart background server" as item 1.
+            steps.push_back(("Restartbackgroundserver", b"1"));
             steps.push_back(("Restartbackgroundserver?", b"2\r"));
             // Offline editing preserves text but suppresses Enter. Observe the command
             // popup in a complete connected frame before submitting the retained draft.
