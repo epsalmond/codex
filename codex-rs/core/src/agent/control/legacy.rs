@@ -7,6 +7,7 @@ use codex_thread_store::ThreadStoreError;
 impl LocalAgentControl {
     /// Submit a shutdown request for a live agent without marking it explicitly closed in
     /// persisted spawn-edge state.
+    #[cfg(test)]
     pub(crate) async fn shutdown_live_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
         let state = self.runtime.upgrade()?;
         let thread = state.get_thread(agent_id).await?;
@@ -128,7 +129,7 @@ impl LocalAgentControl {
                 }
             }
         }
-        let (snapshot, _thread) = match state.get_thread(agent_id).await {
+        let (snapshot, thread) = match state.get_thread(agent_id).await {
             Ok(thread) => {
                 if thread.session.session_id() != self.session_id() {
                     return Err(CodexErr::ThreadNotFound(agent_id));
@@ -176,7 +177,23 @@ impl LocalAgentControl {
         }
         // Shutdown callbacks can report to these members; do not hold their gates while waiting.
         drop(completion_inhibition);
-        match Box::pin(self.shutdown_agent_tree_with_ids(&subtree_thread_ids)).await {
+        let result = if let Some(thread) = thread {
+            Box::pin(self.shutdown_live_thread(&state, &thread))
+                .await
+                .map(drop)
+        } else {
+            let threads = state.threads.read().await;
+            if !threads.contains_key(&agent_id) {
+                self.release_agent_registration(agent_id);
+            }
+            Ok(())
+        };
+        let descendant_ids = subtree_thread_ids
+            .into_iter()
+            .filter(|id| *id != agent_id)
+            .collect();
+        Box::pin(self.shutdown_descendants(descendant_ids)).await?;
+        match result {
             Err(err)
                 if known_agent
                     && matches!(
@@ -216,6 +233,7 @@ impl LocalAgentControl {
         self.shutdown_agent_tree_with_ids(&subtree_thread_ids).await
     }
 
+    #[cfg(test)]
     async fn shutdown_agent_tree_with_ids(
         &self,
         subtree_thread_ids: &[ThreadId],
@@ -226,17 +244,17 @@ impl LocalAgentControl {
             ));
         };
         let result = self.shutdown_live_agent(agent_id).await;
-        for descendant_id in descendant_ids.iter().copied() {
-            match self.shutdown_live_agent(descendant_id).await {
-                Ok(_) => {}
-                Err(err)
-                    if matches!(
-                        err.details(),
-                        CodexErrorDetails::ThreadNotFound(_) | CodexErrorDetails::InternalAgentDied
-                    ) => {}
-                Err(err) => return Err(err),
-            }
+        if let Err(err) = &result
+            && matches!(
+                err.details(),
+                CodexErrorDetails::ThreadNotFound(_) | CodexErrorDetails::InternalAgentDied
+            )
+            && let Ok(state) = self.runtime.upgrade()
+            && !state.threads.read().await.contains_key(&agent_id)
+        {
+            self.release_agent_registration(agent_id);
         }
+        self.shutdown_descendants(descendant_ids.to_vec()).await?;
         result
     }
 
