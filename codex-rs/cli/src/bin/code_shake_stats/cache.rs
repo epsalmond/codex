@@ -62,9 +62,9 @@ pub(super) fn parse_cache_metadata(message: Option<&str>) -> CacheMetadata {
         return CacheMetadata::default();
     };
     CacheMetadata {
-        provider_id: parse_field(message, "provider_id"),
+        provider_id: super::parse_field(message, "provider_id"),
         ttl_secs: parse_metric(message, "cache_ttl_secs"),
-        ttl_source: parse_field(message, "cache_ttl_source"),
+        ttl_source: super::parse_field(message, "cache_ttl_source"),
     }
 }
 
@@ -145,22 +145,6 @@ fn elapsed_nanos(previous: &LogRow, current: &LogRow) -> Result<u64, &'static st
         return Err("negative_elapsed");
     }
     u64::try_from(delta).map_err(|_| "elapsed_overflow")
-}
-
-fn parse_field(message: &str, key: &str) -> Option<String> {
-    let value = message.split_once(&format!("{key}="))?.1;
-    if let Some(quoted) = value.strip_prefix('"') {
-        return Some(quoted.split('"').next()?.to_string());
-    }
-    let end = value
-        .char_indices()
-        .find(|(_, character)| matches!(character, '"' | '}' | ':' | ')' | ',' | ' ' | '\t'))
-        .map_or(value.len(), |(index, _)| index);
-    Some(
-        value[..end]
-            .trim_matches(|character| matches!(character, '"' | '}' | ':' | ')' | ','))
-            .to_string(),
-    )
 }
 
 fn parse_metric(message: &str, key: &str) -> Option<i64> {

@@ -1,0 +1,15 @@
+---
+source: tui/src/app/tests/agent_picker_tests.rs
+expression: "render_bottom_popup(&app.chat_widget, 96)"
+---
+  Subagents
+  Select an agent to watch. ⌥← previous, ⌥→ next.
+
+
+  1. • Main [default]             checking pending work context ?
+› 2. • Runner [worker] (current)  mid-turn context ?
+  3. • Idle [worker]              checking pending work context ?
+  4. • Closed [worker]            closed context ?
+
+  enter select · / search · s stop · x close agent · c close idle · q hide inactive locally ·
+  esc back

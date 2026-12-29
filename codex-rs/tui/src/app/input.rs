@@ -1060,6 +1060,7 @@ impl App {
         }
         if self.is_side_toggle(key_event) {
             if let Some(parent) = self.current_displayed_thread_id()
+                && self.side_thread_for_subagent(parent).is_none()
                 && self.sidebar_parent() == Some(parent)
                 && self.can_cycle_scrollback_chats()
                 && app_server.can_list_saved_side_chats(parent)

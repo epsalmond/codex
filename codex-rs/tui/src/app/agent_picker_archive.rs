@@ -7,10 +7,154 @@ use super::app_server_event_targets::server_notification_thread_target;
 use super::*;
 
 impl App {
+    pub(super) async fn stop_agent_picker_thread(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) {
+        let Some(root) = self.root_thread_id() else {
+            return;
+        };
+        if thread_id == root {
+            return;
+        }
+        let label = self.thread_label(thread_id);
+        let Some(entry) = self.agents().get(&thread_id) else {
+            self.chat_widget.add_info_message(
+                "Selected subagent is no longer available.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        };
+        if entry.is_closed {
+            self.chat_widget
+                .add_info_message(format!("{label} is already closed."), /*hint*/ None);
+            return;
+        }
+        if !entry.is_running {
+            self.chat_widget.add_info_message(
+                format!("{label} has no active turn to stop."),
+                /*hint*/ None,
+            );
+            return;
+        }
+        let active_turn_id = if let Some(turn_id) = self.active_turn_id_for_thread(thread_id).await
+        {
+            Some(turn_id)
+        } else {
+            let thread = match app_server
+                .thread_read(thread_id, /*include_turns*/ false)
+                .await
+            {
+                Ok(thread) => thread,
+                Err(error) => {
+                    self.chat_widget
+                        .add_error_message(format!("Failed to stop {label}: {error:#}"));
+                    if !self.agents_mut().queue_picker_refresh(root) {
+                        self.refresh_agent_picker_threads(app_server, root);
+                    }
+                    return;
+                }
+            };
+            if !matches!(
+                thread.status,
+                codex_app_server_protocol::ThreadStatus::Active { .. }
+            ) {
+                None
+            } else {
+                match self
+                    .find_active_turn_id_in_thread_history(
+                        app_server,
+                        thread_id,
+                        thread.history_mode,
+                    )
+                    .await
+                {
+                    Ok(turn_id) => turn_id,
+                    Err(error) => {
+                        self.chat_widget
+                            .add_error_message(format!("Failed to stop {label}: {error:#}"));
+                        if !self.agents_mut().queue_picker_refresh(root) {
+                            self.refresh_agent_picker_threads(app_server, root);
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(turn_id) = active_turn_id else {
+            // The turn completed before the interrupt ran; reconcile stale running state
+            // without interrupting any other turn.
+            self.agents_mut().mark_stopped(thread_id);
+            self.update_agent_picker_rows_if_present();
+            self.chat_widget.add_info_message(
+                format!("{label} has no active turn to stop."),
+                /*hint*/ None,
+            );
+            if !self.agents_mut().queue_picker_refresh(root) {
+                self.refresh_agent_picker_threads(app_server, root);
+            }
+            return;
+        };
+        if let Err(error) = app_server.turn_interrupt(thread_id, turn_id).await {
+            self.chat_widget
+                .add_error_message(format!("Failed to stop {label}: {error:#}"));
+            if !self.agents_mut().queue_picker_refresh(root) {
+                self.refresh_agent_picker_threads(app_server, root);
+            }
+        }
+    }
+
     pub(super) fn dismiss_inactive_subagents(&mut self) {
-        if let Some(root) = self.root_thread_id() {
+        if let Some(side_id) = self.current_side_conversation_id() {
+            self.agents_mut().dismiss_inactive_side_subagents(side_id);
+            self.update_agent_picker_rows_if_present();
+        } else if let Some(root) = self.root_thread_id() {
             self.agents_mut().dismiss_inactive_subagents(root);
             self.update_agent_picker_rows_if_present();
+        }
+    }
+
+    async fn close_subagent_on_backend(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) -> (Vec<ThreadId>, Result<()>) {
+        let is_temporary_side_subagent = self
+            .owning_side_thread_id(thread_id)
+            .and_then(|side_id| self.threads.side_threads.get(&side_id))
+            .is_some_and(|side| {
+                side.storage == crate::app_server_session::SideChatStorage::Temporary
+            });
+        if is_temporary_side_subagent {
+            let mut targets = self.agents().descendants_of(thread_id);
+            targets.push(thread_id);
+            let mut closed = Vec::with_capacity(targets.len());
+            for target_id in targets {
+                let turn_id = self.active_turn_id_for_thread(target_id).await;
+                let attachment = self
+                    .threads
+                    .thread_event_channels
+                    .get(&target_id)
+                    .map(ThreadEventChannel::attachment);
+                if let Err(err) = super::side::interrupt_subagent_for_close(
+                    app_server, target_id, turn_id, attachment,
+                )
+                .await
+                {
+                    return (closed, Err(err.into()));
+                }
+                if let Err(err) = app_server.thread_unsubscribe(target_id).await {
+                    return (closed, Err(err));
+                }
+                closed.push(target_id);
+            }
+            (closed, Ok(()))
+        } else {
+            match app_server.thread_archive(thread_id).await {
+                Ok(()) => (vec![thread_id], Ok(())),
+                Err(err) => (Vec::new(), Err(err)),
+            }
         }
     }
 
@@ -20,10 +164,13 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) -> Result<()> {
-        let Some(root) = self.root_thread_id() else {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
             return Ok(());
         };
-        if thread_id == root || self.agents().get(&thread_id).is_none() {
+        if thread_id == scope_root
+            || !self.thread_in_conversation_scope(thread_id, Some(scope_root))
+            || self.agents().get(&thread_id).is_none()
+        {
             return Ok(());
         }
         let selected_idx = self
@@ -38,25 +185,32 @@ impl App {
             });
         // Switching first respects permission/setup blockers and keeps the displayed
         // transcript outside the subtree before the backend stops it.
-        self.select_agent_thread_and_discard_side(tui, app_server, root)
+        self.select_agent_thread_and_discard_side(tui, app_server, scope_root)
             .await?;
-        if self.active_thread_id() != Some(root) || self.current_displayed_thread_id() != Some(root)
+        if self.active_thread_id() != Some(scope_root)
+            || self.current_displayed_thread_id() != Some(scope_root)
         {
             return Ok(());
         }
-        if let Err(error) = app_server.thread_archive(thread_id).await {
+        let (closed_threads, result) = self.close_subagent_on_backend(app_server, thread_id).await;
+        // The backend closed the agent subtree (or any already-unsubscribed descendants before a
+        // later failure); descendants follow their archive notifications or explicit unsubscribes.
+        for closed_id in closed_threads {
+            self.mark_agent_picker_thread_closed(closed_id);
+            self.set_agent_picker_thread_visibility(closed_id, AgentPickerThreadVisibility::Hidden);
+        }
+        if let Err(error) = result {
             self.chat_widget
                 .add_error_message(format!("Failed to close agent: {error:#}"));
             return Ok(());
         }
-        // The backend closed the agent subtree; descendants follow their archive notifications.
-        self.mark_agent_picker_thread_closed(thread_id);
-        self.set_agent_picker_thread_visibility(thread_id, AgentPickerThreadVisibility::Hidden);
-        if !self.agents_mut().queue_picker_refresh(root) {
-            self.refresh_agent_picker_threads(app_server, root);
+        if self.root_thread_id() == Some(scope_root)
+            && !self.agents_mut().queue_picker_refresh(scope_root)
+        {
+            self.refresh_agent_picker_threads(app_server, scope_root);
         }
         let mut params = self.agent_picker_selection_view_params(selected_idx);
-        // An out-of-bounds initial selection falls back to Main, so clamp explicitly
+        // An out-of-bounds initial selection falls back to row 0, so clamp explicitly
         // when archiving the final row.
         if let Some(selected_idx) = selected_idx {
             params.initial_selected_idx =
@@ -66,16 +220,21 @@ impl App {
         Ok(())
     }
 
-    /// Closes every idle subagent through the same backend archive path as the per-row close.
+    /// Closes every idle subagent through the same backend close path as the per-row close.
     pub(super) async fn close_idle_agent_picker_threads(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
     ) -> Result<()> {
-        let Some(root) = self.root_thread_id() else {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
             return Ok(());
         };
-        let targets = self.agents().idle_close_targets(root);
+        let in_side = self.threads.side_threads.contains_key(&scope_root);
+        let targets = if in_side {
+            self.agents().side_idle_close_targets(scope_root)
+        } else {
+            self.agents().idle_close_targets(scope_root)
+        };
         if targets.is_empty() {
             self.chat_widget.add_info_message(
                 "No idle subagents to close.".to_string(),
@@ -83,7 +242,11 @@ impl App {
             );
             return Ok(());
         }
-        let closing = self.agents().session_subtree_threads(root, &targets);
+        let closing = if in_side {
+            self.agents().side_subtree_threads(scope_root, &targets)
+        } else {
+            self.agents().session_subtree_threads(scope_root, &targets)
+        };
         if self
             .active_thread_id()
             .is_some_and(|thread_id| closing.contains(&thread_id))
@@ -92,10 +255,10 @@ impl App {
                 .is_some_and(|thread_id| closing.contains(&thread_id))
         {
             // As with the per-row close, leave the subtree before the backend stops it.
-            self.select_agent_thread_and_discard_side(tui, app_server, root)
+            self.select_agent_thread_and_discard_side(tui, app_server, scope_root)
                 .await?;
-            if self.active_thread_id() != Some(root)
-                || self.current_displayed_thread_id() != Some(root)
+            if self.active_thread_id() != Some(scope_root)
+                || self.current_displayed_thread_id() != Some(scope_root)
             {
                 return Ok(());
             }
@@ -103,20 +266,22 @@ impl App {
         let mut closed = 0usize;
         let mut failures = Vec::new();
         for thread_id in targets {
-            match app_server.thread_archive(thread_id).await {
-                Ok(()) => {
-                    self.mark_agent_picker_thread_closed(thread_id);
-                    self.set_agent_picker_thread_visibility(
-                        thread_id,
-                        AgentPickerThreadVisibility::Hidden,
-                    );
-                    closed += 1;
-                }
+            let (closed_threads, result) =
+                self.close_subagent_on_backend(app_server, thread_id).await;
+            for closed_id in closed_threads {
+                self.mark_agent_picker_thread_closed(closed_id);
+                self.set_agent_picker_thread_visibility(
+                    closed_id,
+                    AgentPickerThreadVisibility::Hidden,
+                );
+            }
+            match result {
+                Ok(()) => closed += 1,
                 Err(error) => failures.push(format!("{error:#}")),
             }
         }
-        if !self.agents_mut().queue_picker_refresh(root) {
-            self.refresh_agent_picker_threads(app_server, root);
+        if !in_side && !self.agents_mut().queue_picker_refresh(scope_root) {
+            self.refresh_agent_picker_threads(app_server, scope_root);
         }
         let subagents = |count: usize| if count == 1 { "subagent" } else { "subagents" };
         if closed > 0 {

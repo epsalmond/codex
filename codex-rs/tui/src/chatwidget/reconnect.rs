@@ -182,6 +182,8 @@ impl ChatWidget {
         confirmed_message_ids: &[String],
     ) {
         let running = self.turn_lifecycle.agent_turn_running;
+        let active_turn_started_at = self.turn_lifecycle.goal_status_active_turn_started_at;
+        let status_timer = running.then(|| self.bottom_pane.status_timer_snapshot());
         let reconnect_pending = input.as_ref().is_some_and(|input| input.reconnect_pending);
         if let Some(mut input) = input {
             if self.cloud_connection_pending() && self.last_turn_id().is_none() {
@@ -226,8 +228,13 @@ impl ChatWidget {
             self.set_composer_restricted_input_mode(/*mode*/ None);
         }
         self.warn_unconfirmed_input(reconnect_pending);
-        self.turn_lifecycle.restore_running(running, Instant::now());
-        self.update_task_running_state();
+        self.turn_lifecycle
+            .restore_running_with_started_at(running, active_turn_started_at);
+        self.sync_bottom_pane_task_running();
+        if let Some(status_timer) = status_timer {
+            self.bottom_pane.restore_status_timer(status_timer);
+        }
+        self.refresh_status_surfaces();
     }
 
     pub(crate) fn warn_unconfirmed_input(&mut self, reconnect_pending: bool) {

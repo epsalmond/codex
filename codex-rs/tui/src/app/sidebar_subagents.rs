@@ -125,6 +125,7 @@ impl App {
             let created_worker = spawned && state != State::Unavailable;
             if created_worker && let Ok(id) = ThreadId::from_string(raw) {
                 self.update_parked_child(parent, id, /*confirmed*/ false, |navigation, _| {
+                    navigation.set_parent_thread_if_absent(id, parent.thread_id);
                     if navigation.get(&id).is_none() {
                         navigation.upsert(
                             id, /*agent_nickname*/ None, /*agent_role*/ None,
@@ -448,6 +449,7 @@ impl App {
                         e.thread.agent_role.clone(),
                         /*is_closed*/ false,
                     );
+                    self.agents_mut().set_parent_thread(child, parent);
                     self.agents_mut().set_agent_path(
                         child,
                         crate::app_server_session::source_agent_path(&e.thread.source),
@@ -485,6 +487,8 @@ impl App {
                 if let Some(activity) = sub_agent_activity_display(item) {
                     if self.register_sidebar_agent(parent, activity.thread_id) {
                         self.discover_observed_sidebar_agent(activity.thread_id);
+                        self.agents_mut()
+                            .set_parent_thread_if_absent(activity.thread_id, parent);
                         self.record_sub_agent_activity(activity);
                         self.chat_widget.request_redraw();
                     }
@@ -507,6 +511,7 @@ impl App {
                             && self.register_sidebar_agent(parent, child)
                         {
                             self.discover_observed_sidebar_agent(child);
+                            self.agents_mut().set_parent_thread_if_absent(child, parent);
                             if self.agents().get(&child).is_none() {
                                 self.upsert_agent_picker_thread(
                                     child, /*agent_nickname*/ None, /*agent_role*/ None,

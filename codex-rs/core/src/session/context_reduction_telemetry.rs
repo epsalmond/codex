@@ -1,7 +1,7 @@
 //! Request-aware observations, carried by existing token and terminal event paths.
 
 use super::context_window::ContextWindowTokenStatus;
-use super::context_window::context_window_token_status_for_model;
+use super::context_window::context_window_token_status_for_settings;
 use super::session::Session;
 use super::step_context::StepContext;
 use crate::agent::types::AgentContextUsage;
@@ -31,13 +31,9 @@ impl Session {
     ) -> CodexResult<PreparedContext> {
         let turn = &step.turn;
         let history = self.clone_history().await;
-        let status = context_window_token_status_for_model(
-            self,
-            &turn.config,
-            Some(turn.as_ref()),
-            &step.settings.model_info,
-        )
-        .await;
+        let status =
+            context_window_token_status_for_settings(self, turn.as_ref(), step.settings.as_ref())
+                .await;
         let request = self.services.model_client.build_responses_request(
             prompt,
             &step.settings.model_info,
@@ -113,7 +109,10 @@ impl Session {
             }
         }
         let child = matches!(turn.session_source, SessionSource::SubAgent(_));
-        let enabled = child.then_some(turn.config.subagent_context_reduction.enabled);
+        let enabled = child.then(|| {
+            step.settings
+                .effective_child_reduction_enabled(&turn.config)
+        });
         let mut state = self.state.lock().await;
         state.prepared_context_tokens = Some(active);
         state.prepared_request_tokens = Some(request_tokens);
@@ -130,8 +129,8 @@ impl Session {
                 .then(|| step.settings.model_info.slug.clone()),
             child_policy_enabled: enabled,
             child_active_cap_tokens: enabled.filter(|enabled| *enabled).map(|_| {
-                i64::try_from(turn.config.subagent_context_reduction.threshold_tokens)
-                    .unwrap_or(i64::MAX)
+                step.settings
+                    .effective_child_reduction_threshold_tokens(&turn.config)
             }),
             model_window_tokens: status.full_context_window_limit,
             observed_at: Some(chrono::Utc::now().timestamp()),
@@ -199,6 +198,14 @@ impl Session {
     /// Replays captured data without resetting either observation or provider time.
     pub(crate) async fn context_usage_snapshot(&self) -> Option<AgentContextUsage> {
         self.state.lock().await.last_context_snapshot.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_context_usage_snapshot_for_test(
+        &self,
+        snapshot: Option<AgentContextUsage>,
+    ) {
+        self.state.lock().await.last_context_snapshot = snapshot;
     }
 
     pub(crate) async fn context_usage(&self) -> AgentContextUsage {

@@ -6376,6 +6376,12 @@
               "scroll_down": null,
               "scroll_up": null
             },
+            "subagents": {
+              "close": null,
+              "compact": null,
+              "shake": null,
+              "stop": null
+            },
             "vim_normal": {
               "append_after_cursor": null,
               "append_line_end": null,
@@ -7687,6 +7693,19 @@
             "scroll_up": null
           }
         },
+        "subagents": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TuiSubagentsKeymap"
+            }
+          ],
+          "default": {
+            "close": null,
+            "compact": null,
+            "shake": null,
+            "stop": null
+          }
+        },
         "vim_normal": {
           "allOf": [
             {
@@ -8029,6 +8048,45 @@
           "default": true,
           "description": "Render pipe tables, including tables inside Markdown fences.",
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "TuiSubagentsKeymap": {
+      "additionalProperties": false,
+      "description": "Shortcuts specific to the `/subagents` picker.",
+      "properties": {
+        "close": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Close and archive the selected subagent."
+        },
+        "compact": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Compact the selected subagent's context when supported."
+        },
+        "shake": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Shake the selected subagent's context when supported."
+        },
+        "stop": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Hard-stop the selected active subagent turn."
         }
       },
       "type": "object"

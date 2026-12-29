@@ -13,10 +13,11 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 
-use super::context_window::context_window_token_status;
+use super::context_window::context_window_token_status_for_settings;
 use super::session::Session;
 use super::step_context::StepContext;
-use super::turn::maybe_run_auto_shake;
+use super::step_settings::ResolvedStepSettings;
+use super::turn::maybe_run_auto_shake_with_settings;
 use super::turn::run_inline_compact;
 use super::turn_context::TurnContext;
 use crate::agent::types::ContextReductionOutcome;
@@ -73,6 +74,7 @@ pub(super) async fn reduce_mid_turn(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     step_context: &Arc<StepContext>,
+    decision_settings: &Arc<ResolvedStepSettings>,
     client_session: &mut ModelClientSession,
     trigger: RollOverTrigger,
     tokens_before: i64,
@@ -87,8 +89,15 @@ pub(super) async fn reduce_mid_turn(
         RollOverTrigger::TokenLimitReached => subagent,
     };
     if shake_first {
-        let shook = maybe_run_auto_shake(sess, turn_context).await;
-        let after_shake = context_window_token_status(sess.as_ref(), turn_context.as_ref()).await;
+        let shook =
+            maybe_run_auto_shake_with_settings(sess, turn_context, decision_settings.as_ref())
+                .await;
+        let after_shake = context_window_token_status_for_settings(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            decision_settings.as_ref(),
+        )
+        .await;
         if shook && !after_shake.token_limit_reached {
             record_reduction(
                 sess,
@@ -103,10 +112,17 @@ pub(super) async fn reduce_mid_turn(
 
     // The request's step context holds settings, tools, and MCP bindings but no history
     // snapshot, so it remains valid for compaction after a shake rewrote history.
+    let replacement_step_context = if Arc::ptr_eq(&step_context.settings, decision_settings) {
+        Arc::clone(step_context)
+    } else {
+        let mut replacement = (**step_context).clone();
+        replacement.settings = Arc::clone(decision_settings);
+        Arc::new(replacement)
+    };
     let compact = run_inline_compact(
         sess,
         Arc::clone(step_context),
-        Arc::clone(step_context),
+        replacement_step_context,
         client_session,
         CompactionInvocation::automatic(CompactionReason::ContextLimit, CompactionPhase::MidTurn),
         candidate,
@@ -130,7 +146,12 @@ pub(super) async fn reduce_mid_turn(
         return Ok(MidTurnReduction::Compacted);
     }
 
-    let after_compact = context_window_token_status(sess.as_ref(), turn_context.as_ref()).await;
+    let after_compact = context_window_token_status_for_settings(
+        sess.as_ref(),
+        turn_context.as_ref(),
+        decision_settings.as_ref(),
+    )
+    .await;
     let tokens_after = after_compact.active_context_tokens;
     let outcome = if after_compact.token_limit_reached {
         ContextReductionOutcome::Insufficient

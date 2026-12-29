@@ -31,13 +31,16 @@ fn current_items(
     )
 }
 
+/// Returns the full rendered fragment text including its type markers.
+fn rendered_text(item: &ResponseItemEnvelope) -> String {
+    let item = serde_json::to_value(&item.item).unwrap();
+    item["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
 /// Returns the fragment body without its type markers.
 fn fragment_text(item: &ResponseItemEnvelope) -> String {
-    let item = serde_json::to_value(&item.item).unwrap();
     let (start, end) = AsyncToolCompletion::type_markers();
-    item["content"][0]["text"]
-        .as_str()
-        .unwrap()
+    rendered_text(item)
         .strip_prefix(start)
         .unwrap()
         .strip_suffix(end)
@@ -467,6 +470,207 @@ async fn fragment_reports_truncated_bytes_and_uses_the_3072_byte_bound() {
     // The tail fills the bound instead of stopping near the former 768-byte cap.
     assert!(encoded > MAX_FRAGMENT_BYTES - 16);
     assert!(tail.len() > MAX_FRAGMENT_BYTES * 3 / 4);
+}
+
+#[tokio::test]
+async fn fragment_enforces_768_token_cap_for_token_dense_payloads() {
+    let (session, turn) = make_session_and_context().await;
+
+    // Deterministic LCG for varied, high-entropy ASCII bytes so BPE cannot collapse long repeats.
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u8 = || -> u8 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as u8
+    };
+
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(2408);
+    for _ in 0..2400 {
+        hex.push(HEX_DIGITS[usize::from(next_u8() & 0x0f)] as char);
+    }
+    hex.push_str("HEX_END");
+
+    const B64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut base64 = String::with_capacity(2408);
+    for _ in 0..2400 {
+        base64.push(B64_ALPHABET[usize::from(next_u8() & 0x3f)] as char);
+    }
+    base64.push_str("B64_END");
+
+    let mut digits = String::with_capacity(2508);
+    for _ in 0..2500 {
+        digits.push((b'0' + (next_u8() % 10)) as char);
+    }
+    digits.push_str("DIG_END");
+
+    let mut minified_json = String::from("[");
+    let mut index = 0usize;
+    while minified_json.len() < 2350 {
+        if index > 0 {
+            minified_json.push(',');
+        }
+        let val = next_u8();
+        minified_json.push_str(&format!("{{\"k{index}\":{val},\"f\":true}}"));
+        index += 1;
+    }
+    minified_json.push_str(",\"JSON_END\"]");
+
+    let mut cjk = String::with_capacity(2500);
+    for i in 0u32..820 {
+        let ch = char::from_u32(0x4E00 + (i * 17) % 0x4E00).unwrap();
+        cjk.push(ch);
+    }
+    cjk.push_str("CJK_END");
+
+    // Interleave U+FFFD with varied ASCII bytes so o200k_base cannot merge long identical U+FFFD
+    // runs (matching corrupted binary/mixed output where each replacement breaks merging).
+    let mut ufffd_literal = String::with_capacity(2600);
+    let mut invalid_utf8 = Vec::with_capacity(1300);
+    for _ in 0..640 {
+        let ch = B64_ALPHABET[usize::from(next_u8() & 0x3f)];
+        ufffd_literal.push(char::REPLACEMENT_CHARACTER);
+        ufffd_literal.push(ch as char);
+        invalid_utf8.push(0xFF);
+        invalid_utf8.push(ch);
+    }
+    ufffd_literal.push_str("REP_END");
+    invalid_utf8.extend_from_slice(b"RAW_END");
+
+    let cases: [(&str, Vec<u8>, &str, bool); 7] = [
+        ("hex", hex.into_bytes(), "HEX_END", true),
+        ("base64", base64.into_bytes(), "B64_END", true),
+        ("digits", digits.into_bytes(), "DIG_END", true),
+        (
+            "minified_json",
+            minified_json.into_bytes(),
+            "\"JSON_END\"]",
+            true,
+        ),
+        ("cjk", cjk.into_bytes(), "CJK_END", true),
+        ("ufffd_literal", ufffd_literal.into_bytes(), "REP_END", true),
+        ("ufffd_invalid_bytes", invalid_utf8, "RAW_END", false),
+    ];
+
+    for (name, payload, suffix, valid_utf8) in cases {
+        let lossy = String::from_utf8_lossy(&payload);
+        assert!(
+            lossy.len() < MAX_FRAGMENT_BYTES - 256,
+            "{name}: test payload ({} lossy bytes) must fit inside MAX_FRAGMENT_BYTES so it exercises the token cap",
+            lossy.len()
+        );
+        assert!(
+            count_fragment_tokens(&lossy) > MAX_FRAGMENT_TOKENS,
+            "{name}: test payload must exceed {MAX_FRAGMENT_TOKENS} tokens before trimming (got {})",
+            count_fragment_tokens(&lossy)
+        );
+
+        let store = Arc::new(AsyncCompletions::default());
+        let mut reservation = reserve(&store, &session, &turn, name).unwrap();
+        reservation.register().publish(
+            CompletionStatus::Exited(0),
+            &payload,
+            /*omitted_bytes*/ 0,
+        );
+        drop(reservation);
+
+        let (_, items) = current_items(&store, &session, &turn);
+        assert_eq!(items.len(), 1, "{name}");
+        let rendered = rendered_text(&items[0]);
+        let body = fragment_text(&items[0]);
+        let tokens = count_fragment_tokens(&rendered);
+        let encoded = serde_json::to_vec(&items[0].item).unwrap().len();
+
+        assert!(
+            tokens <= MAX_FRAGMENT_TOKENS,
+            "{name}: rendered fragment exceeded {MAX_FRAGMENT_TOKENS} tokens (got {tokens}, {encoded} encoded bytes)"
+        );
+        assert!(
+            encoded <= MAX_FRAGMENT_BYTES,
+            "{name}: encoded item exceeded {MAX_FRAGMENT_BYTES} bytes (got {encoded})"
+        );
+        assert_eq!(header_field(&body, "call"), name);
+        assert_eq!(header_field(&body, "status"), "exited(0)");
+        let omitted: usize = header_field(&body, "truncated").parse().unwrap();
+        let tail = body.split_once('\n').unwrap().1;
+        assert!(omitted > 0, "{name}: expected tail truncation");
+        assert!(
+            tail.ends_with(suffix),
+            "{name}: expected newest suffix {suffix:?} to be preserved"
+        );
+        if valid_utf8 {
+            assert_eq!(
+                omitted + tail.len(),
+                payload.len(),
+                "{name}: omitted + kept tail must equal original UTF-8 payload length"
+            );
+        } else {
+            assert!(
+                omitted <= payload.len(),
+                "{name}: omitted ({omitted}) must not exceed raw payload length ({})",
+                payload.len()
+            );
+        }
+        assert!(
+            tokens > MAX_FRAGMENT_TOKENS - 64,
+            "{name}: expected trimmed fragment to stay near the {MAX_FRAGMENT_TOKENS}-token budget (got {tokens})"
+        );
+    }
+
+    // Large multi-byte UTF-8 payload whose raw tail slice bisects a CJK character, plus non-zero
+    // pre-publication omitted bytes: omitted accounting stays exact and no spurious U+FFFD appears.
+    let mut large_cjk = String::from("a");
+    for i in 0u32..3400 {
+        let ch = char::from_u32(0x4E00 + (i * 17) % 0x4E00).unwrap();
+        large_cjk.push(ch);
+    }
+    large_cjk.push_str("LARGE_CJK_END");
+    assert_eq!(large_cjk.len() % 3, 2); // ensures len - 3072 lands inside a 3-byte CJK char
+    let store = Arc::new(AsyncCompletions::default());
+    let mut reservation = reserve(&store, &session, &turn, "large-cjk").unwrap();
+    reservation.register().publish(
+        CompletionStatus::Exited(0),
+        large_cjk.as_bytes(),
+        /*omitted_bytes*/ 42,
+    );
+    drop(reservation);
+    let (_, items) = current_items(&store, &session, &turn);
+    let rendered = rendered_text(&items[0]);
+    let body = fragment_text(&items[0]);
+    let tokens = count_fragment_tokens(&rendered);
+    let encoded = serde_json::to_vec(&items[0].item).unwrap().len();
+    assert!(tokens <= MAX_FRAGMENT_TOKENS, "got {tokens} tokens");
+    assert!(encoded <= MAX_FRAGMENT_BYTES, "got {encoded} bytes");
+    let omitted: usize = header_field(&body, "truncated").parse().unwrap();
+    let tail = body.split_once('\n').unwrap().1;
+    assert!(!tail.contains(char::REPLACEMENT_CHARACTER));
+    assert!(tail.ends_with("LARGE_CJK_END"));
+    assert_eq!(omitted + tail.len(), large_cjk.len() + 42);
+
+    // Literal special-token text is counted as ordinary tokens, not collapsed to 1 token each.
+    let special = format!("{}SPEC_END", "<|endoftext|>".repeat(200));
+    assert!(special.len() < MAX_FRAGMENT_BYTES - 256);
+    assert!(count_fragment_tokens(&special) > MAX_FRAGMENT_TOKENS);
+    let store = Arc::new(AsyncCompletions::default());
+    let mut reservation = reserve(&store, &session, &turn, "special-tokens").unwrap();
+    reservation.register().publish(
+        CompletionStatus::Exited(0),
+        special.as_bytes(),
+        /*omitted_bytes*/ 0,
+    );
+    drop(reservation);
+    let (_, items) = current_items(&store, &session, &turn);
+    let rendered = rendered_text(&items[0]);
+    let body = fragment_text(&items[0]);
+    assert!(count_fragment_tokens(&rendered) <= MAX_FRAGMENT_TOKENS);
+    assert!(serde_json::to_vec(&items[0].item).unwrap().len() <= MAX_FRAGMENT_BYTES);
+    assert!(body.ends_with("SPEC_END"));
+    let omitted: usize = header_field(&body, "truncated").parse().unwrap();
+    let tail = body.split_once('\n').unwrap().1;
+    assert!(omitted > 0);
+    assert_eq!(omitted + tail.len(), special.len());
 }
 
 #[tokio::test]

@@ -480,6 +480,7 @@ impl App {
         {
             let id = activity.thread_id;
             self.update_parked_child(key, id, /*confirmed*/ false, |navigation, _| {
+                navigation.set_parent_thread_if_absent(id, key.thread_id);
                 navigation.record_sub_agent_activity(activity.clone());
             });
         } else if affects_stream && let ServerNotification::ItemCompleted(item) = notification {

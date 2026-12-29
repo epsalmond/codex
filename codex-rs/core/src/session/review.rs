@@ -109,6 +109,7 @@ pub(super) async fn spawn_review_thread(
         &review_features,
     );
     super::context_settings::project_compaction(&mut per_turn_config, &context_view);
+    step_settings.catalog_model_info = Arc::new(catalog_model);
     step_settings.context_settings = Some(Arc::new(context_view));
     step_settings.context_baseline = parent_turn_context
         .initial_settings
@@ -118,6 +119,9 @@ pub(super) async fn spawn_review_thread(
         .initial_settings
         .context_selection
         .clone();
+    step_settings.context_settings_revision = parent_turn_context
+        .initial_settings
+        .context_settings_revision;
     let step_settings = Arc::new(step_settings);
     per_turn_config.model = Some(model);
     per_turn_config.model_reasoning_effort = reasoning_effort;

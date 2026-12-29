@@ -1417,8 +1417,8 @@ wrap_up_after_model_calls = 0
     assert!(!config.typed_reports);
     assert_eq!(config.wrap_up_after_model_calls, 0);
 
-    // The opt-out restores the earlier subagent and orchestrator guidance, as do hosts that hide
-    // the native tools, which have no `report_to_parent`.
+    // The opt-out restores the earlier subagent and orchestrator guidance; hosts that hide the
+    // native tools keep only concurrency guidance (neither typed-report nor native blocked text).
     for (typed_reports, disable_native_tools) in [(true, false), (false, false), (true, true)] {
         let mut config = defaults.clone();
         config.typed_reports = typed_reports;
@@ -1436,7 +1436,7 @@ wrap_up_after_model_calls = 0
             .map(|hint| hint.expect("bundled usage hint").body().expect_text());
         assert_eq!(
             subagent.contains("If you are blocked, end your turn with your question"),
-            !typed_reports
+            !typed_reports && !disable_native_tools
         );
         assert_eq!(
             subagent.contains("never send progress reports"),

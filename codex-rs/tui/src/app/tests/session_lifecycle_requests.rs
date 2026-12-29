@@ -4068,10 +4068,18 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
             .to_owned()
     };
     let highlighted = if prefix.is_some() {
+        // Completed turns retain unanswered async questions, so Alt+Up steps
+        // through `first`'s questions before recalling each queued message.
         for _ in 0..2 {
             app.chat_widget.apply_external_edit(String::new());
-            app.chat_widget
-                .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+            let queued_before = app.chat_widget.queued_user_message_texts().len();
+            for _ in 0..=QUESTION_TITLES.len() {
+                app.chat_widget
+                    .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+                if app.chat_widget.queued_user_message_texts().len() < queued_before {
+                    break;
+                }
+            }
         }
         assert!(app.chat_widget.queued_user_message_texts().is_empty());
         app.chat_widget.queue_user_message_with_options(

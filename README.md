@@ -171,6 +171,12 @@ push build.
 - **Subagent context reduction** keeps each subagent under a context cap: a
   child shakes, then compacts, when it reaches the cap. See
   [subagents](codex-rs/docs/shake.md#subagents).
+- **Agent self context controls** let any agent (with or without multi-agent
+  collaboration enabled) inspect and tune its own automatic Shake,
+  compaction, post-turn compaction, and child-reduction thresholds via
+  `get_context_settings` and `update_context_settings`, applying at the next
+  uncaptured request boundary without running maintenance. See
+  [thread context selections](codex-rs/docs/shake.md#thread-context-selections).
 - **Wake mode** lets an agent wait for its subagents without polling: each
   child report starts a new turn on its parent. This covers interactive roots,
   `codex-shake exec` roots, and MultiAgentV2 child agents at every depth; exec
@@ -382,7 +388,8 @@ Each result is a single bounded message: a header with the call, the
 `kind=process` or `kind=cell` producer, its status (`exited(N)`, `completed`,
 `error`, `cancelled`, `timedOut`), and `truncated=<bytes>`, followed by the
 output's tail. Service results also identify `work_kind=service`. The whole
-message, including the tail and its metadata, is at most 3072 bytes; `truncated` counts the tail bytes omitted. Write large results to a file or `store()` them for a later `exec`. A
+message, including the tail and its metadata, is at most 768 tokens and 3072
+bytes; `truncated` counts the tail bytes omitted. Write large results to a file or `store()` them for a later `exec`. A
 script's images and audio are not delivered; the message notes how many were
 omitted.
 

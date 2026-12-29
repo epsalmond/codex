@@ -130,6 +130,7 @@ pub(crate) struct RuntimeKeymapData {
     pub(crate) pager: PagerKeymap,
     pub(crate) list: ListKeymap,
     pub(crate) agents: AgentsKeymap,
+    pub(crate) subagents: SubagentsKeymap,
     pub(crate) approval: ApprovalKeymap,
 }
 
@@ -542,6 +543,27 @@ impl AgentsKeymap {
         bindings: &[KeyBinding],
     ) -> Option<ShortcutHint> {
         let action_id = keymap_action_id(KeymapContext::Agents.config_name(), action)?;
+        self.chord_hints.primary_hint(action_id, bindings)
+    }
+}
+
+/// Per-row action shortcuts specific to the `/subagents` picker.
+#[derive(Clone, Debug)]
+pub(crate) struct SubagentsKeymap {
+    pub(crate) stop: Vec<KeyBinding>,
+    pub(crate) compact: Vec<KeyBinding>,
+    pub(crate) shake: Vec<KeyBinding>,
+    pub(crate) close: Vec<KeyBinding>,
+    chord_hints: Arc<RuntimeChordKeymap>,
+}
+
+impl SubagentsKeymap {
+    pub(crate) fn primary_hint(
+        &self,
+        action: &'static str,
+        bindings: &[KeyBinding],
+    ) -> Option<ShortcutHint> {
+        let action_id = keymap_action_id(KeymapContext::Subagents.config_name(), action)?;
         self.chord_hints.primary_hint(action_id, bindings)
     }
 }
@@ -1749,6 +1771,35 @@ impl RuntimeKeymap {
             }
         }
 
+        let mut subagents = SubagentsKeymap {
+            stop: resolve_local!(keymap, defaults, subagents, stop),
+            compact: resolve_local!(keymap, defaults, subagents, compact),
+            shake: resolve_local!(keymap, defaults, subagents, shake),
+            close: resolve_local!(keymap, defaults, subagents, close),
+            chord_hints: Arc::clone(&chords),
+        };
+
+        // Built-in subagents defaults yield to existing explicit list/global shortcuts
+        // or overlapping chord prefixes, while explicit subagents overrides remain authoritative.
+        for (configured, bindings) in [
+            (keymap.subagents.stop.as_ref(), &mut subagents.stop),
+            (keymap.subagents.compact.as_ref(), &mut subagents.compact),
+            (keymap.subagents.shake.as_ref(), &mut subagents.shake),
+            (keymap.subagents.close.as_ref(), &mut subagents.close),
+        ] {
+            if configured.is_none() {
+                let contexts =
+                    KeymapContextSet::new(KeymapContext::Subagents).with(KeymapContext::List);
+                bindings.retain(|binding| {
+                    !configured_context_binding_is_used(&keymap.list, *binding)
+                        && !configured_context_binding_is_used(&keymap.global, *binding)
+                        && !chords.bindings.iter().any(|chord| {
+                            chord.chord.prefix == *binding && contexts.contains_action(chord.action)
+                        })
+                });
+            }
+        }
+
         let approval = ApprovalKeymap {
             open_fullscreen: resolve_local!(keymap, defaults, approval, open_fullscreen),
             open_thread: resolve_local!(keymap, defaults, approval, open_thread),
@@ -1940,6 +1991,7 @@ impl RuntimeKeymap {
             pager,
             list,
             agents,
+            subagents,
             approval,
         };
 
@@ -2407,6 +2459,13 @@ impl RuntimeKeymapData {
                 hide: default_bindings![plain(KeyCode::Char('h'))],
                 toggle_pin: default_bindings![plain(KeyCode::Char('p'))],
                 toggle_grouping: default_bindings![ctrl(KeyCode::Char('g'))],
+                chord_hints: Arc::default(),
+            },
+            subagents: SubagentsKeymap {
+                stop: default_bindings![plain(KeyCode::Char('s'))],
+                compact: default_bindings![],
+                shake: default_bindings![],
+                close: default_bindings![plain(KeyCode::Char('x')), shift(KeyCode::Char('x'))],
                 chord_hints: Arc::default(),
             },
             approval: ApprovalKeymap {
@@ -3139,6 +3198,86 @@ See the Codex keymap documentation for supported actions and examples."
             }
         }
 
+        validate_unique("subagents", context_bindings(KeymapContext::Subagents))?;
+        validate_no_reserved(
+            "subagents",
+            context_bindings(KeymapContext::Subagents),
+            SUBAGENTS_RESERVED_BINDINGS,
+            [],
+        )?;
+        for (action, bindings) in context_bindings(KeymapContext::Subagents) {
+            #[cfg(unix)]
+            if bindings.contains(&key_hint::ctrl(KeyCode::Char('z'))) {
+                return Err(format!(
+                    "tui.keymap.subagents.{action}: ctrl-z is reserved for suspend"
+                ));
+            }
+            if bindings.iter().any(|binding| {
+                matches!(
+                    binding.parts(),
+                    (KeyCode::Char('1'..='9'), KeyModifiers::NONE)
+                )
+            }) {
+                return Err(format!(
+                    "Invalid `tui.keymap.subagents.{action}`: plain digits 1-9 are reserved for numeric row selection. Choose a different binding."
+                ));
+            }
+            if bindings.iter().any(|binding| {
+                let (code, modifiers) = binding.normalized_parts();
+                matches!(code, KeyCode::Char(_)) && crate::key_hint::is_altgr(modifiers)
+            }) {
+                return Err(format!(
+                    "tui.keymap.subagents.{action}: AltGr characters are reserved for text input"
+                ));
+            }
+        }
+        let subagents_bindings = [
+            ("subagents.stop", self.subagents.stop.as_slice()),
+            ("subagents.compact", self.subagents.compact.as_slice()),
+            ("subagents.shake", self.subagents.shake.as_slice()),
+            ("subagents.close", self.subagents.close.as_slice()),
+        ];
+        validate_no_shadow_with_allowed_overlaps(
+            "subagents",
+            [
+                ("list.move_up", self.list.move_up.as_slice()),
+                ("list.move_down", self.list.move_down.as_slice()),
+                ("list.move_left", self.list.move_left.as_slice()),
+                ("list.move_right", self.list.move_right.as_slice()),
+                ("list.page_up", self.list.page_up.as_slice()),
+                ("list.page_down", self.list.page_down.as_slice()),
+                ("list.jump_top", self.list.jump_top.as_slice()),
+                ("list.jump_bottom", self.list.jump_bottom.as_slice()),
+                ("list.accept", self.list.accept.as_slice()),
+                ("list.cancel", self.list.cancel.as_slice()),
+            ],
+            subagents_bindings,
+            [],
+        )?;
+        validate_no_shadow_with_allowed_overlaps(
+            "app",
+            [
+                ("open_agents", self.app.open_agents.as_slice()),
+                ("open_transcript", self.app.open_transcript.as_slice()),
+                ("find_transcript", self.app.find_transcript.as_slice()),
+                ("select_transcript", self.app.select_transcript.as_slice()),
+                ("focus_activity", self.app.focus_activity.as_slice()),
+                ("open_warnings", self.app.open_warnings.as_slice()),
+                (
+                    "open_external_editor",
+                    self.app.open_external_editor.as_slice(),
+                ),
+                ("copy", self.app.copy.as_slice()),
+                ("clear_terminal", self.app.clear_terminal.as_slice()),
+                ("toggle_vim_mode", self.app.toggle_vim_mode.as_slice()),
+                ("toggle_fast_mode", self.app.toggle_fast_mode.as_slice()),
+                ("toggle_raw_output", self.app.toggle_raw_output.as_slice()),
+                ("toggle_side_conversation", side_toggle_bindings.as_slice()),
+            ],
+            subagents_bindings,
+            [],
+        )?;
+
         Ok(())
     }
 }
@@ -3278,6 +3417,19 @@ const TRANSCRIPT_BACKTRACK_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
     (
         "fixed.transcript_confirm_edit",
         key_hint::plain(KeyCode::Enter),
+    ),
+];
+
+const SUBAGENTS_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
+    ("fixed.cancel", key_hint::ctrl(KeyCode::Char('c'))),
+    ("fixed.search", key_hint::plain(KeyCode::Char('/'))),
+    (
+        "fixed.dismiss_inactive_subagents",
+        key_hint::plain(KeyCode::Char('q')),
+    ),
+    (
+        "fixed.close_idle_subagents",
+        key_hint::plain(KeyCode::Char('c')),
     ),
 ];
 
@@ -4973,5 +5125,104 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn subagents_keymap_defaults_rebind_unbind_and_reject_conflicts() {
+        let defaults = RuntimeKeymap::defaults();
+        assert_eq!(
+            defaults.subagents.stop,
+            vec![key_hint::plain(KeyCode::Char('s'))]
+        );
+        assert!(defaults.subagents.compact.is_empty());
+        assert!(defaults.subagents.shake.is_empty());
+        assert_eq!(
+            defaults.subagents.close,
+            vec![
+                key_hint::plain(KeyCode::Char('x')),
+                key_hint::shift(KeyCode::Char('x')),
+            ]
+        );
+
+        let mut keymap = TuiKeymap::default();
+        keymap.subagents.stop = Some(one("f6"));
+        keymap.subagents.close = Some(one("d"));
+        keymap.subagents.compact = Some(one("m"));
+        keymap.subagents.shake = Some(one("ctrl-x s"));
+        let runtime = RuntimeKeymap::from_config(&keymap).expect("valid custom subagents keymap");
+        assert_eq!(runtime.subagents.stop, vec![key_hint::plain(KeyCode::F(6))]);
+        assert_eq!(
+            runtime.subagents.close,
+            vec![key_hint::plain(KeyCode::Char('d'))]
+        );
+        assert_eq!(
+            runtime.subagents.compact,
+            vec![key_hint::plain(KeyCode::Char('m'))]
+        );
+        assert_eq!(
+            runtime
+                .subagents
+                .primary_hint("shake", &runtime.subagents.shake),
+            Some(ShortcutHint::Chord {
+                prefix: key_hint::ctrl(KeyCode::Char('x')),
+                completion: key_hint::plain(KeyCode::Char('s')),
+            })
+        );
+
+        // Explicit unbinding empties the action without falling back to built-in defaults.
+        keymap.subagents.stop = Some(KeybindingsSpec::Many(Vec::new()));
+        let runtime = RuntimeKeymap::from_config(&keymap).expect("explicit unbind is valid");
+        assert!(runtime.subagents.stop.is_empty());
+        assert_eq!(
+            runtime
+                .subagents
+                .primary_hint("stop", &runtime.subagents.stop),
+            None
+        );
+
+        // Duplicate binding within subagents fails with a clear diagnostic.
+        keymap.subagents.stop = Some(one("d"));
+        expect_conflict(&keymap, "stop", "close");
+
+        // Shadowing list navigation fails with a clear diagnostic.
+        keymap.subagents.stop = Some(one("j"));
+        expect_conflict(&keymap, "list.move_down", "subagents.stop");
+
+        // Shadowing shared app shortcuts fails with a clear diagnostic.
+        keymap.subagents.stop = Some(one("ctrl-t"));
+        expect_conflict(&keymap, "open_transcript", "subagents.stop");
+
+        // Reserved picker keys and digits fail with clear diagnostics.
+        for (binding, expected) in [
+            ("ctrl-c", "fixed.cancel"),
+            ("/", "fixed.search"),
+            ("q", "fixed.dismiss_inactive_subagents"),
+            ("c", "fixed.close_idle_subagents"),
+            ("1", "plain digits 1-9"),
+        ] {
+            keymap.subagents.stop = Some(one(binding));
+            let err = RuntimeKeymap::from_config(&keymap)
+                .expect_err(&format!("{binding} should be rejected"));
+            assert!(err.contains(expected), "{binding}: {err}");
+        }
+
+        #[cfg(unix)]
+        {
+            keymap.subagents.stop = Some(one("ctrl-z"));
+            let err =
+                RuntimeKeymap::from_config(&keymap).expect_err("ctrl-z should be rejected on unix");
+            assert!(err.contains("suspend"), "{err}");
+        }
+
+        // Existing custom list shortcuts keep working when subagents uses built-in defaults.
+        let mut legacy = TuiKeymap::default();
+        legacy.list.move_down = Some(one("s"));
+        let runtime =
+            RuntimeKeymap::from_config(&legacy).expect("existing list config stays valid");
+        assert!(runtime.subagents.stop.is_empty());
+        assert_eq!(
+            runtime.list.move_down,
+            vec![key_hint::plain(KeyCode::Char('s'))]
+        );
     }
 }

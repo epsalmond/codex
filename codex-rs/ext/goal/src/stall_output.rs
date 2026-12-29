@@ -31,15 +31,32 @@ pub(super) fn terminal_text(text: &str) -> Option<Value> {
         );
         lines.next();
     }
+    let work_kind = match lines
+        .peek()
+        .copied()
+        .and_then(|line| line.strip_prefix("Work kind: "))
+    {
+        Some(kind @ ("task" | "service")) => {
+            lines.next();
+            Some(kind)
+        }
+        Some(_) => return None,
+        None => None,
+    };
     if let Some(session) = lines
         .peek()
         .and_then(|line| line.strip_prefix("Process running with session ID "))
     {
+        if let Some(kind) = work_kind {
+            result.insert("work_kind".to_owned(), Value::String(kind.to_owned()));
+        }
         result.insert(
             "session_id".to_owned(),
             Value::from(session.parse::<i32>().ok()?),
         );
         lines.next();
+    } else if work_kind.is_some() {
+        return None;
     }
     if let Some(tokens) = lines
         .peek()

@@ -463,15 +463,37 @@ impl Session {
         let cancellation_token = CancellationToken::new();
         let done = Arc::new(Notify::new());
 
-        let owns_reservation = {
-            let active = self.active_turn.lock().await;
-            active.as_ref().is_some_and(|turn| {
-                turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, &reservation.turn_state)
-            })
+        // Skip blocking on execution admission if setup already lost the reservation or closed
+        // turn starts.
+        if !self
+            .retain_reservation_for_start(&reservation.turn_state)
+            .await
+        {
+            return self
+                .abort_unstarted_task(&turn_context, &reservation, input)
+                .await;
+        }
+
+        let host_admission = self.host_turn_admission();
+        let agent_execution_guard = if host_admission.is_none() {
+            self.services
+                .agent_control
+                .admit_turn(
+                    turn_context.multi_agent_version,
+                    &turn_context.session_source,
+                )
+                .await
+        } else {
+            None
         };
-        if !owns_reservation {
-            // Interrupted, or replaced by input that stopped waiting for this start. Never
-            // install into a reservation this caller does not hold.
+
+        if !self
+            .retain_reservation_for_start(&reservation.turn_state)
+            .await
+        {
+            // Interrupted, shutting down, or replaced by input that stopped waiting for this
+            // start. Never drain mail, emit start lifecycle hooks, or install into a reservation
+            // this caller does not hold.
             return self
                 .abort_unstarted_task(&turn_context, &reservation, input)
                 .await;
@@ -525,18 +547,6 @@ impl Session {
         )
         .await;
 
-        let host_admission = self.host_turn_admission();
-        let agent_execution_guard = if host_admission.is_none() {
-            self.services
-                .agent_control
-                .admit_turn(
-                    turn_context.multi_agent_version,
-                    &turn_context.session_source,
-                )
-                .await
-        } else {
-            None
-        };
         let mut active = self.active_turn.lock().await;
         // Shutdown takes the same lock before closing admission. Keep it through installation
         // so shutdown either rejects this start or sees the installed task when it aborts tasks.
@@ -696,6 +706,25 @@ impl Session {
         turn.turn_id = Some(turn_context.sub_id.clone());
         turn.task_installed.send_replace(());
         TaskStartOutcome::Started
+    }
+
+    async fn retain_reservation_for_start(
+        &self,
+        turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
+    ) -> bool {
+        let shutting_down = self.is_shutting_down().await || self.turn_starts_closed();
+        let owns_reservation = if shutting_down {
+            false
+        } else {
+            let active = self.active_turn.lock().await;
+            active.as_ref().is_some_and(|turn| {
+                turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, turn_state)
+            })
+        };
+        if !owns_reservation && shutting_down {
+            self.clear_taskless_turn(turn_state).await;
+        }
+        owns_reservation
     }
 
     async fn requeue_reserved_mail(&self, reservation: &TurnReservation) {
@@ -916,12 +945,15 @@ impl Session {
             |item| matches!(item, TurnInput::InterAgentCommunication(mail) if mail.trigger_turn),
         );
         if !triggered {
-            // Queue-only mail wakes durable sleep without selecting a new task's settings.
-            if matches!(
-                cause,
-                PendingWorkCause::Mailbox | PendingWorkCause::RecordedMail
-            ) {
-                start_options = self.previous_turn_start_options().await;
+            // Non-triggered wakes (queue-only mail, recorded mail, and owned completions)
+            // resume prior work without selecting a new task's settings, so they inherit
+            // the previous turn's start options (including parent/root lineage).
+            match cause {
+                PendingWorkCause::Mailbox
+                | PendingWorkCause::RecordedMail
+                | PendingWorkCause::OwnedCompletion(_) => {
+                    start_options = self.previous_turn_start_options().await;
+                }
             }
             start_options.cyber_access_program = self
                 .reference_context_item()
@@ -1080,8 +1112,6 @@ impl Session {
             self.maybe_start_turn_for_pending_work().await;
             return PendingWorkStartResult::Stale;
         }
-        self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-            .await;
         // Native wake input has been removed from the mailbox. Keep it available if pre-turn
         // compaction fails. Hosted wake input remains queued until registration.
         if !hosted {

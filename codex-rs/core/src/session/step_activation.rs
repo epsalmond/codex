@@ -496,15 +496,17 @@ impl Session {
         if next.selected_collaboration_mode().model()
             != current.selected_collaboration_mode().model()
         {
+            let catalog_model = Arc::clone(&next.model_info);
             let (model, view) = super::context_settings::resolve(
                 current
                     .context_baseline
                     .as_deref()
                     .unwrap_or(&turn_context.config),
                 &current.context_selection,
-                &next.model_info,
+                &catalog_model,
                 super::context_settings::ContextSettingsTarget::from(&turn_context.session_source),
             );
+            next.catalog_model_info = catalog_model;
             next.model_info = Arc::new(model);
             next.context_settings = Some(Arc::new(view));
         }

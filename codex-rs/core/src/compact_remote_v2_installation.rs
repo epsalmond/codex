@@ -55,9 +55,10 @@ pub(super) async fn run_compaction(
         .await?;
         if installed {
             installed_prefix = true;
-            let status = crate::session::context_window::context_window_token_status(
+            let status = crate::session::context_window::context_window_token_status_for_settings(
                 sess,
                 &replacement_step_context.turn,
+                replacement_step_context.settings.as_ref(),
             )
             .await;
             let input_overflow = match fallback {

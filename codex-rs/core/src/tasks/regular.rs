@@ -75,6 +75,7 @@ impl SessionTask for RegularTask {
         input: Vec<TurnInput>,
         cancellation_token: CancellationToken,
     ) -> SessionTaskResult {
+        sess.maybe_emit_model_warnings_for_turn(ctx.as_ref()).await;
         let completion_drain = CompletionDrain::for_original_input(&ctx.session_source, &input);
         let prewarmed_client_session = async {
             sess.start_deferred_mcp_reprojection();

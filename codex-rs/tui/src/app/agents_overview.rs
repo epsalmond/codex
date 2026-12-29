@@ -1728,53 +1728,66 @@ impl App {
         Some((config, local_settings, remote_cwd, choices))
     }
 
+    pub(super) async fn find_active_turn_id_in_thread_history(
+        &self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+        history_mode: ThreadHistoryMode,
+    ) -> color_eyre::Result<Option<String>> {
+        let turns = match history_mode {
+            ThreadHistoryMode::Paginated if app_server.supports_paginated_history() => {
+                app_server
+                    .thread_turns_page(
+                        thread_id,
+                        /*cursor*/ None,
+                        crate::app_server_session::INITIAL_HISTORY_TURN_LIMIT,
+                    )
+                    .await?
+                    .data
+            }
+            ThreadHistoryMode::Legacy | ThreadHistoryMode::Paginated => {
+                app_server
+                    .thread_read(thread_id, /*include_turns*/ true)
+                    .await?
+                    .turns
+            }
+        };
+        Ok(turns
+            .into_iter()
+            .find(|turn| turn.status == TurnStatus::InProgress)
+            .map(|turn| turn.id))
+    }
+
+    pub(super) async fn find_active_turn_id_for_thread(
+        &self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) -> color_eyre::Result<Option<String>> {
+        if let Some(turn_id) = self.active_turn_id_for_thread(thread_id).await {
+            return Ok(Some(turn_id));
+        }
+        let thread = app_server
+            .thread_read(thread_id, /*include_turns*/ false)
+            .await?;
+        self.find_active_turn_id_in_thread_history(app_server, thread_id, thread.history_mode)
+            .await
+    }
+
     pub(super) async fn stop_agents_overview_thread(
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) {
-        let active_turn_id = match self.active_turn_id_for_thread(thread_id).await {
-            Some(turn_id) => Some(turn_id),
-            None => match async {
-                let thread = app_server
-                    .thread_read(thread_id, /*include_turns*/ false)
-                    .await?;
-                let turns = match thread.history_mode {
-                    ThreadHistoryMode::Paginated if app_server.supports_paginated_history() => {
-                        app_server
-                            .thread_turns_page(
-                                thread_id,
-                                /*cursor*/ None,
-                                crate::app_server_session::INITIAL_HISTORY_TURN_LIMIT,
-                            )
-                            .await?
-                            .data
-                    }
-                    ThreadHistoryMode::Legacy | ThreadHistoryMode::Paginated => {
-                        app_server
-                            .thread_read(thread_id, /*include_turns*/ true)
-                            .await?
-                            .turns
-                    }
-                };
-                Ok::<_, color_eyre::Report>(
-                    turns
-                        .into_iter()
-                        .find(|turn| turn.status == TurnStatus::InProgress)
-                        .map(|turn| turn.id),
-                )
-            }
+        let active_turn_id = match self
+            .find_active_turn_id_for_thread(app_server, thread_id)
             .await
-            {
-                Ok(turn_id) => turn_id,
-                Err(error) => {
-                    self.add_agents_overview_error(format!(
-                        "Failed to stop background task: {error}"
-                    ));
-                    self.refresh_agents_overview_threads(app_server);
-                    return;
-                }
-            },
+        {
+            Ok(turn_id) => turn_id,
+            Err(error) => {
+                self.add_agents_overview_error(format!("Failed to stop background task: {error}"));
+                self.refresh_agents_overview_threads(app_server);
+                return;
+            }
         };
         let Some(turn_id) = active_turn_id else {
             return;

@@ -88,10 +88,15 @@ pub(crate) fn history_prefix_digest(items: &[ResponseItemEnvelope]) -> Result<St
         // Checkpoint metadata uses a sidecar vector. If any item has metadata,
         // serialization fills missing entries with the default DTO, so treat
         // `None` and `Some(default)` as the same persisted envelope value.
-        let metadata = item
+        // `sampled_through_sequence` is harness-only, never model-visible
+        // checkpoint bookkeeping that `SamplingProgress::checkpoint` updates in
+        // place on `items[0]` as later turns sample more history; exclude it so
+        // ordinary turns do not invalidate an earlier Shake seal.
+        let mut metadata = item
             .metadata
             .clone()
             .unwrap_or_else(codex_history::CodexHarnessMetadata::default);
+        metadata.sampled_through_sequence = None;
         let bytes =
             canonical_json_bytes(&(&item.item, metadata)).map_err(|error| error.to_string())?;
         let length = u64::try_from(bytes.len())

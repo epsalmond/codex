@@ -1558,21 +1558,80 @@ impl ModelClient {
         responses_metadata: &CodexResponsesMetadata,
         include_internal: bool,
     ) -> Result<(ResponsesApiRequest, Option<ShakeRequestCheck>)> {
-        let mut request = self.build_responses_request(
+        self.build_responses_request_with_shake_check_inner(
             prompt,
             model_info,
-            effort.clone(),
+            effort,
             summary,
-            service_tier.clone(),
+            service_tier,
             responses_metadata,
             include_internal,
-        )?;
+            /*include_client_metadata*/ true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_responses_request_base_with_shake_check(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<String>,
+        responses_metadata: &CodexResponsesMetadata,
+        include_internal: bool,
+    ) -> Result<(ResponsesApiRequest, Option<ShakeRequestCheck>)> {
+        self.build_responses_request_with_shake_check_inner(
+            prompt,
+            model_info,
+            effort,
+            summary,
+            service_tier,
+            responses_metadata,
+            include_internal,
+            /*include_client_metadata*/ false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_responses_request_with_shake_check_inner(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<String>,
+        responses_metadata: &CodexResponsesMetadata,
+        include_internal: bool,
+        include_client_metadata: bool,
+    ) -> Result<(ResponsesApiRequest, Option<ShakeRequestCheck>)> {
+        let request = if include_client_metadata {
+            self.build_responses_request(
+                prompt,
+                model_info,
+                effort.clone(),
+                summary,
+                service_tier.clone(),
+                responses_metadata,
+                include_internal,
+            )?
+        } else {
+            self.build_responses_request_base(
+                prompt,
+                model_info,
+                effort.clone(),
+                summary,
+                service_tier.clone(),
+                responses_metadata,
+                include_internal,
+            )?
+        };
         let Some(guard) = responses_metadata.shake_guard.as_deref() else {
             return Ok((request, None));
         };
         let mut prefix_metadata = responses_metadata.clone();
         prefix_metadata.shake_guard = None;
-        let mut prefix_request = self.build_responses_request(
+        let mut prefix_request = self.build_responses_request_base(
             &guard.prefix_prompt,
             model_info,
             effort,
@@ -1581,13 +1640,19 @@ impl ModelClient {
             &prefix_metadata,
             include_internal,
         )?;
-        self.prepare_response_items_for_request(&mut request.input);
-        self.prepare_response_items_for_request(&mut prefix_request.input);
         let prefix_len = prefix_request.input.len();
-        let request_prefix = request.input.get(..prefix_len).ok_or_else(|| {
-            CodexErr::Stream("Shake sealed prefix exceeds the full Responses request".to_string())
-        })?;
-        if crate::shake::watermark::canonical_json_bytes(request_prefix)?
+        let mut request_prefix = request
+            .input
+            .get(..prefix_len)
+            .ok_or_else(|| {
+                CodexErr::Stream(
+                    "Shake sealed prefix exceeds the full Responses request".to_string(),
+                )
+            })?
+            .to_vec();
+        self.prepare_response_items_for_request(&mut request_prefix);
+        self.prepare_response_items_for_request(&mut prefix_request.input);
+        if crate::shake::watermark::canonical_json_bytes(&request_prefix)?
             != crate::shake::watermark::canonical_json_bytes(&prefix_request.input)?
         {
             return Err(CodexErr::Stream(
@@ -1977,6 +2042,23 @@ impl ModelClientSession {
             validate_shake_wire_prefix(input, check)?;
         }
         Ok(())
+    }
+
+    fn websocket_bounded_input_invalidates_continuation(
+        logical_input: &[ResponseItem],
+        bounded_input: &[ResponseItem],
+        shake_guarded: bool,
+    ) -> bool {
+        if shake_guarded {
+            return bounded_input != logical_input;
+        }
+        bounded_input.len() != logical_input.len()
+            || bounded_input
+                .iter()
+                .zip(logical_input)
+                .any(|(wire, logical)| {
+                    !response_items_equal_ignoring_internal_metadata(wire, logical)
+                })
     }
 
     fn record_websocket_request_after_send(
@@ -2698,15 +2780,16 @@ impl ModelClientSession {
                 pending_retry,
             )
             .map_err(|error| self.client.state.provider.map_api_error(error))?;
-            let (mut request, shake_check) = self.client.build_responses_request_with_shake_check(
-                prompt,
-                model_info,
-                sampling.reasoning_effort.clone(),
-                sampling.reasoning_summary,
-                sampling.service_tier.clone(),
-                responses_metadata,
-                include_internal,
-            )?;
+            let (mut request, shake_check) =
+                self.client.build_responses_request_base_with_shake_check(
+                    prompt,
+                    model_info,
+                    sampling.reasoning_effort.clone(),
+                    sampling.reasoning_summary,
+                    sampling.service_tier.clone(),
+                    responses_metadata,
+                    include_internal,
+                )?;
             if self.client.uses_codex_backend(client_setup.auth.as_ref()) {
                 request.request_country = responses_metadata.request_country.clone();
             }
@@ -2714,15 +2797,18 @@ impl ModelClientSession {
                 request.service_tier = None;
             }
             request.access_programs = self.client.request_access_programs(prompt, &client_setup)?;
-            self.client
-                .prepare_response_items_for_request(&mut request.input);
             let mut next_shake_request_cache_epoch =
                 self.websocket_session.shake_request_cache_epoch.clone();
-            validate_shake_request_prefix_epoch(
-                &mut next_shake_request_cache_epoch,
-                &request,
-                shake_check.as_ref(),
-            )?;
+            if let Some(shake_check) = shake_check.as_ref() {
+                let mut prepared_request = request.clone();
+                self.client
+                    .prepare_response_items_for_request(&mut prepared_request.input);
+                validate_shake_request_prefix_epoch(
+                    &mut next_shake_request_cache_epoch,
+                    &prepared_request,
+                    Some(shake_check),
+                )?;
+            }
             let mut websocket_metadata = responses_metadata.clone();
             websocket_metadata.routing_hint = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
@@ -2930,7 +3016,11 @@ impl ModelClientSession {
             let bounded_input = tool_metadata::bounded_input(&ws_request, payload.input);
             let mut input_was_bounded = false;
             if let Some(input) = bounded_input.as_deref() {
-                input_was_bounded = input != payload.input;
+                input_was_bounded = Self::websocket_bounded_input_invalidates_continuation(
+                    payload.input,
+                    input,
+                    shake_check.is_some(),
+                );
                 if let Some(recorder) = &self.client.executed_tool_calls {
                     recorder.invalidate_wire_inventory_loss(payload.input, input);
                 }

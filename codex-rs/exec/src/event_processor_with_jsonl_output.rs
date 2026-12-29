@@ -904,13 +904,19 @@ impl EventProcessor for EventProcessorWithJsonOutput {
     }
 
     fn print_final_output(&mut self, output: Option<BoundOutput>) -> anyhow::Result<()> {
-        if self.emit_final_message_on_shutdown
+        let output_result = if self.emit_final_message_on_shutdown
             && let (Some(path), Some(file)) = (self.last_message_path.as_deref(), output)
         {
             self.output
-                .handle_last_message(self.final_message.as_deref(), path, file)?;
-        }
-        Ok(())
+                .handle_last_message(self.final_message.as_deref(), path, file)
+        } else {
+            Ok(())
+        };
+        output_result.and(
+            self.output
+                .take_error()
+                .map_or(Ok(()), |error| Err(error.into())),
+        )
     }
 }
 

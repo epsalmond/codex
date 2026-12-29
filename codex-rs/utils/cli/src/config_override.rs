@@ -305,6 +305,126 @@ mod tests {
     }
 
     #[test]
+    fn multi_agent_v2_fork_overrides_are_accepted() {
+        let overrides = CliConfigOverrides {
+            raw_overrides: [
+                r#"features.multi_agent_v2.agent_polling="enabled""#,
+                "features.multi_agent_v2.close_agents_tool=false",
+                "features.multi_agent_v2.expose_spawn_agent_environment_ids=true",
+                "features.multi_agent_v2.sibling_wake=true",
+                "features.multi_agent_v2.typed_reports=false",
+                "features.multi_agent_v2.wrap_up_after_model_calls=0",
+                r#"profiles.dev.features.multi_agent_v2={agent_polling="disabled", close_agents_tool=true, expose_spawn_agent_environment_ids=false, sibling_wake=false, typed_reports=true, wrap_up_after_model_calls=150}"#,
+            ]
+            .map(String::from)
+            .into(),
+        };
+        pretty_assertions::assert_eq!(
+            overrides.legacy_keys().expect("multi_agent_v2 keys"),
+            BTreeSet::from([
+                "features.multi_agent_v2.agent_polling".to_string(),
+                "features.multi_agent_v2.close_agents_tool".to_string(),
+                "features.multi_agent_v2.expose_spawn_agent_environment_ids".to_string(),
+                "features.multi_agent_v2.sibling_wake".to_string(),
+                "features.multi_agent_v2.typed_reports".to_string(),
+                "features.multi_agent_v2.wrap_up_after_model_calls".to_string(),
+                "profiles.*.features.multi_agent_v2.agent_polling".to_string(),
+                "profiles.*.features.multi_agent_v2.close_agents_tool".to_string(),
+                "profiles.*.features.multi_agent_v2.expose_spawn_agent_environment_ids".to_string(),
+                "profiles.*.features.multi_agent_v2.sibling_wake".to_string(),
+                "profiles.*.features.multi_agent_v2.typed_reports".to_string(),
+                "profiles.*.features.multi_agent_v2.wrap_up_after_model_calls".to_string(),
+            ])
+        );
+
+        let unknown = CliConfigOverrides {
+            raw_overrides: vec!["features.multi_agent_v2.nonexistent_field=true".into()],
+        };
+        let error = unknown
+            .legacy_keys()
+            .expect_err("unknown multi_agent_v2 key");
+        assert!(
+            error.contains(
+                "unknown configuration field `features.multi_agent_v2.nonexistent_field`"
+            )
+        );
+    }
+
+    #[test]
+    fn fork_config_overrides_are_accepted() {
+        let overrides = CliConfigOverrides {
+            raw_overrides: [
+                "features.async_process_completion=true",
+                r#"features.async_process_completion.polling_tools="keep""#,
+                r#"profiles.dev.features.async_process_completion={enabled=true, polling_tools="omit"}"#,
+                "features.control_tool_hook_observation=false",
+                "features.semantic_navigation_trial=true",
+                "profiles.dev.features.control_tool_hook_observation=true",
+                "profiles.dev.features.semantic_navigation_trial=false",
+                r#"auto_shake={threshold="40%", min_elidable_percent=30, min_savings_tokens=4000, cold_resume=false, cache_ttl="30m"}"#,
+                r#"auto_shake.models.gpt-5={threshold="160k", min_elidable_percent=25}"#,
+                r#"auto_shake.providers.openai.cache_ttl="1h""#,
+                "subagent_context_reduction={enabled=true, threshold_tokens=272000}",
+                r#"agents.worker={cwd="subdir", lifetime="persistent"}"#,
+                r#"goals={continuation_guard_mode="observe", stall_after_no_progress_turns=3, stall_unlinked_timer_recognition=false, stall_waiting_prefixes=["waiting"], stall_waiting_text_max_chars=256}"#,
+                "tui.word_completion=false",
+            ]
+            .map(String::from)
+            .into(),
+        };
+        pretty_assertions::assert_eq!(
+            overrides.legacy_keys().expect("fork config keys"),
+            BTreeSet::from([
+                "agents.*.cwd".to_string(),
+                "agents.*.lifetime".to_string(),
+                "auto_shake.cache_ttl".to_string(),
+                "auto_shake.cold_resume".to_string(),
+                "auto_shake.min_elidable_percent".to_string(),
+                "auto_shake.min_savings_tokens".to_string(),
+                "auto_shake.models.*.min_elidable_percent".to_string(),
+                "auto_shake.models.*.threshold".to_string(),
+                "auto_shake.providers.*.cache_ttl".to_string(),
+                "auto_shake.threshold".to_string(),
+                "features.async_process_completion".to_string(),
+                "features.async_process_completion.polling_tools".to_string(),
+                "features.control_tool_hook_observation".to_string(),
+                "features.semantic_navigation_trial".to_string(),
+                "goals.continuation_guard_mode".to_string(),
+                "goals.stall_after_no_progress_turns".to_string(),
+                "goals.stall_unlinked_timer_recognition".to_string(),
+                "goals.stall_waiting_prefixes".to_string(),
+                "goals.stall_waiting_text_max_chars".to_string(),
+                "profiles.*.features.async_process_completion.enabled".to_string(),
+                "profiles.*.features.async_process_completion.polling_tools".to_string(),
+                "profiles.*.features.control_tool_hook_observation".to_string(),
+                "profiles.*.features.semantic_navigation_trial".to_string(),
+                "subagent_context_reduction.enabled".to_string(),
+                "subagent_context_reduction.threshold_tokens".to_string(),
+                "tui.word_completion".to_string(),
+            ])
+        );
+
+        for (raw, expected_path) in [
+            ("auto_shake.nonexistent=true", "auto_shake.nonexistent"),
+            (
+                "features.async_process_completion.nonexistent=true",
+                "features.async_process_completion.nonexistent",
+            ),
+            (
+                "subagent_context_reduction.nonexistent=true",
+                "subagent_context_reduction.nonexistent",
+            ),
+            ("goals.nonexistent=true", "goals.nonexistent"),
+        ] {
+            let unknown = CliConfigOverrides {
+                raw_overrides: vec![raw.into()],
+            };
+            let error = unknown.legacy_keys().expect_err("unknown nested fork key");
+            assert!(error.contains(&format!("unknown configuration field `{expected_path}`")));
+        }
+    }
+
+    #[test]
     fn guardian_positions_follow_the_frozen_field_order() {
         let overrides = CliConfigOverrides {
             raw_overrides: vec!["features.guardianv3=[512,true,true,true,['route',100],{retrieval_instructions='read'},1]".into()],

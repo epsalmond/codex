@@ -458,15 +458,16 @@ async fn opted_out_exec_runs_one_turn_with_wait_agent() -> anyhow::Result<()> {
         (1, 1),
         "{events:#?}"
     );
-    // The trace names no request methods, so count them: initialize, thread/start, and turn/start
-    // precede the first turn, with no thread/subscribeWorkState between them. An unobserved root
-    // also never gets work-state notifications.
+    // The trace names no request methods, so count them: initialize, thread/start, model/list
+    // (from default-enabled `cli_daybreak` on the `openai` provider), and turn/start precede
+    // the first turn, with no thread/subscribeWorkState between them. An unobserved root also
+    // never gets work-state notifications.
     let requests_before_turn = stderr
         .lines()
         .take_while(|line| !line.contains("app-server event: turn/started"))
         .filter(|line| line.contains("app-server typed request"))
         .count();
-    assert_eq!(requests_before_turn, 3, "{stderr}");
+    assert_eq!(requests_before_turn, 4, "{stderr}");
     assert!(
         !stderr.contains("app-server event: thread/workStateChanged"),
         "{stderr}"

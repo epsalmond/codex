@@ -577,6 +577,8 @@ pub(crate) enum AppEvent {
     BackgroundTerminalStopped(Result<String, String>),
     /// Switch the active thread to the selected agent.
     SelectAgentThread(ThreadId),
+    /// Hard-stop the selected active subagent turn via `turn/interrupt`.
+    StopAgentThread(ThreadId),
     /// Close and archive a child and its descendants while retaining saved history.
     CloseAgentThread(ThreadId),
     /// Hide inactive descendant rows locally without stopping or archiving threads.

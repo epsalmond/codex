@@ -2598,6 +2598,8 @@ async fn websocket_custom_provider_omits_private_exec_and_late_wait_results_on_r
     let mut builder = case
         .builder(apps_server.chatgpt_base_url, AuthMode::Headers)
         .with_config(|config| {
+            // Legacy polling: the model reads this finished cell through `wait`.
+            let _ = config.features.disable(Feature::AsyncProcessCompletion);
             // This test isolates result authorization across retries with full inventory enabled.
             config
                 .features
@@ -6881,6 +6883,11 @@ async fn code_mode_background_keeps_running_on_later_turn(
         .with_model("test-gpt-5.1-codex")
         .with_config(|config| {
             config.features.enable(Feature::CodeMode).unwrap();
+            // Legacy polling: the model reads this finished cell through `wait`.
+            config
+                .features
+                .disable(Feature::AsyncProcessCompletion)
+                .unwrap();
             config.features.enable(Feature::CriticalPathTiming).unwrap();
         });
     let test = builder.build(&server).await?;
@@ -7118,6 +7125,8 @@ async fn code_mode_interrupt_terminates_active_cells_and_nested_tools(
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
             let _ = config.features.enable(Feature::CodeMode);
+            // Legacy polling: the model checks terminated cells through `wait`.
+            let _ = config.features.disable(Feature::AsyncProcessCompletion);
             let _ = config.features.enable(Feature::CodeModeHost);
             match termination {
                 HostTurnEnd::Interrupt => {
@@ -11085,9 +11094,7 @@ await new Promise(() => {});
     assert!(serde_json::to_vec(&yielded_request)?.len() <= LIMIT);
     assert!(serde_json::to_vec(&terminal_request)?.len() <= LIMIT);
     assert_eq!(yielded_request["previous_response_id"], "resp-1");
-    // Shedding changes the wire copy, so client.rs deliberately discards its
-    // continuation baseline and resends full history on the next request.
-    assert!(terminal_request.get("previous_response_id").is_none());
+    assert_eq!(terminal_request["previous_response_id"], "resp-2");
 
     let find_output = |request: &Value, call_id: &str| -> Value {
         request["input"]

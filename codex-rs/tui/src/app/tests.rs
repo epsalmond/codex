@@ -81,6 +81,8 @@ mod permission_selection_tests;
 mod process_tree_tests;
 #[path = "tests/projectless_tests.rs"]
 mod projectless_tests;
+#[path = "tests/side_subagents_tests.rs"]
+mod side_subagents_tests;
 #[path = "tests/status_line_subagents_tests.rs"]
 mod status_line_subagents_tests;
 
@@ -7992,7 +7994,7 @@ async fn side_fork_config_is_ephemeral_and_appends_developer_guardrails() {
             fork_config.features.enabled(Feature::MultiAgentV2),
             fork_config.agents_enabled,
         ),
-        (false, false, false)
+        (true, true, true)
     );
     assert_eq!(app.chat_widget.config_ref().features, parent_features);
     assert!(app.chat_widget.config_ref().agents_enabled);
@@ -13322,6 +13324,7 @@ async fn inactive_thread_settings_notification_updates_cached_collaboration_mode
             collaboration_mode: collaboration_mode.clone(),
             multi_agent_mode: Default::default(),
             personality: None,
+            context_settings: None,
         },
     };
     app.enqueue_thread_notification(

@@ -9,6 +9,7 @@ use anyhow::Result;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ShakeMode;
 use codex_protocol::user_input::UserInput;
@@ -17,6 +18,7 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::skip_if_no_network;
+use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use serde_json::Value;
@@ -38,6 +40,18 @@ const AUTO_SHAKE_MARKER: &str = "AUTO_SHAKE_ELIDE_ME";
 /// threshold) is 60_000; auto-compaction would not fire until 90_000, so the
 /// 70_000-token usage reported below isolates the auto-shake path.
 const TEST_CONTEXT_WINDOW: i64 = 100_000;
+
+/// Test builder for `gpt-5.6-luna` with a raised tool-output truncation limit
+/// so injected oversized tool outputs are not truncated down to the model's
+/// default 10k-token limit at record time (which would otherwise drop their
+/// share of the thread's history below `DEFAULT_MIN_ELIDABLE_PERCENT`).
+fn auto_shake_codex() -> TestCodexBuilder {
+    test_codex()
+        .with_model("gpt-5.6-luna")
+        .with_model_info_override("gpt-5.6-luna", |model| {
+            model.truncation_policy = TruncationPolicyConfig::tokens(/*limit*/ 96_000);
+        })
+}
 
 fn ev_completed_with_input_tokens(id: &str, input_tokens: i64) -> Value {
     json!({
@@ -76,7 +90,12 @@ fn oversized_history() -> Result<Vec<ResponseItem>> {
         serde_json::from_value(json!({
             "type": "function_call_output",
             "call_id": "auto-shake-exec",
-            "output": format!("{AUTO_SHAKE_MARKER}\n").repeat(/*n*/ 8_000)
+            // 20 bytes * 4_500 = 90_000 bytes (~22_500 tokens): large enough to
+            // clear `DEFAULT_MIN_ELIDABLE_PERCENT` (30%) alongside initial
+            // context + the 19_500-token protected tail, while keeping the
+            // unmeasured pre-turn-1 total (~53k tokens) below the 60_000-token
+            // 60% threshold so turn 1 still sends the full output.
+            "output": format!("{AUTO_SHAKE_MARKER}\n").repeat(/*n*/ 4_500)
         }))?,
         serde_json::from_value(json!({
             "type": "message",
@@ -123,26 +142,24 @@ async fn auto_shake_elides_before_the_next_sampling_request(enabled: bool) -> Re
     )
     .await;
 
-    let mut builder = test_codex()
-        .with_model("gpt-5.6-luna")
-        .with_config(move |config| {
-            config.model_context_window = Some(TEST_CONTEXT_WINDOW);
-            // gpt-5.6's built-in default is now an explicit absolute
-            // threshold, which wins over any global override, so disabling
-            // (or re-enabling at 60%) requires an explicit per-family entry.
-            let threshold = if enabled {
-                codex_config::config_toml::AutoShakeThresholdToml::Percent(60)
-            } else {
-                codex_config::config_toml::AutoShakeThresholdToml::Off
-            };
-            config.auto_shake.models.insert(
-                "gpt-5.6".to_string(),
-                codex_core::config::AutoShakeModelConfig {
-                    threshold: Some(threshold),
-                    min_elidable_percent: None,
-                },
-            );
-        });
+    let mut builder = auto_shake_codex().with_config(move |config| {
+        config.model_context_window = Some(TEST_CONTEXT_WINDOW);
+        // gpt-5.6's built-in default is now an explicit absolute
+        // threshold, which wins over any global override, so disabling
+        // (or re-enabling at 60%) requires an explicit per-family entry.
+        let threshold = if enabled {
+            codex_config::config_toml::AutoShakeThresholdToml::Percent(60)
+        } else {
+            codex_config::config_toml::AutoShakeThresholdToml::Off
+        };
+        config.auto_shake.models.insert(
+            "gpt-5.6".to_string(),
+            codex_core::config::AutoShakeModelConfig {
+                threshold: Some(threshold),
+                min_elidable_percent: None,
+            },
+        );
+    });
     let fixture = Box::pin(builder.build_with_auto_env(&server)).await?;
     Box::pin(fixture.codex.inject_response_items(oversized_history()?)).await?;
 
@@ -242,8 +259,7 @@ async fn auto_shake_never_elides_a_protected_tool_output(
     )
     .await;
 
-    let mut builder = test_codex()
-        .with_model("gpt-5.6-luna")
+    let mut builder = auto_shake_codex()
         .with_config(move |config| config.model_context_window = Some(TEST_CONTEXT_WINDOW));
     let fixture = Box::pin(builder.build_with_auto_env(&server)).await?;
     Box::pin(
@@ -368,11 +384,13 @@ const ESCALATION_OLD_MARKER: &str = "OLD_SHAKE_MARKER";
 /// should elide.
 const ESCALATION_MID_MARKER: &str = "MID_ESCALATION_MARKER";
 
-/// Resolved context window for the escalation test. Deliberately much smaller
+/// Resolved context window for the escalation test. Deliberately smaller
 /// than `TEST_CONTEXT_WINDOW`: `AUTO_PROTECT_TOKENS` (16_000) is an absolute
 /// token count, not a share of the window, so a small window is what makes the
-/// protected tail alone able to clear the 60% threshold after just one pass.
-const ESCALATION_CONTEXT_WINDOW: i64 = 24_000;
+/// protected tail (plus `gpt-5.6-luna`'s recorded initial context) still clear
+/// the 60% threshold (`25_200`) after the first pass while landing safely under
+/// the 90% auto-compaction limit (`37_800`) after the escalated pass.
+const ESCALATION_CONTEXT_WINDOW: i64 = 42_000;
 
 /// A history shaped so that:
 /// - The plain automatic pass (protect 16_000) elides `ESCALATION_OLD_MARKER`'s
@@ -442,70 +460,58 @@ async fn auto_shake_escalates_when_the_first_pass_is_not_enough() -> Result<()> 
     let server = Box::pin(core_test_support::responses::start_mock_server()).await;
     let request_log = mount_sse_sequence(
         &server,
-        vec![
-            sse(vec![
-                ev_assistant_message("m1", "first"),
-                ev_completed_with_input_tokens("r1", /*input_tokens*/ 20_000),
-            ]),
-            sse(vec![
-                ev_assistant_message("m2", "second"),
-                ev_completed_with_input_tokens("r2", /*input_tokens*/ 20_000),
-            ]),
-        ],
+        vec![sse(vec![
+            ev_assistant_message("m1", "after escalation"),
+            ev_completed_with_input_tokens("r1", /*input_tokens*/ 20_000),
+        ])],
     )
     .await;
 
-    let mut builder = test_codex()
-        .with_model("gpt-5.6-luna")
-        .with_config(move |config| {
-            config.model_context_window = Some(ESCALATION_CONTEXT_WINDOW);
-            // gpt-5.6's built-in default is now an absolute 160,000-token
-            // threshold, which would never fire against this test's small
-            // (24,000-token) window. Explicitly opt back into a percent
-            // threshold so the math in `escalation_history`'s doc comment
-            // (tuned against a 60% threshold) still holds.
-            config.auto_shake.models.insert(
-                "gpt-5.6".to_string(),
-                codex_core::config::AutoShakeModelConfig {
-                    threshold: Some(codex_config::config_toml::AutoShakeThresholdToml::Percent(
-                        60,
-                    )),
-                    min_elidable_percent: None,
-                },
-            );
-        });
+    let mut builder = auto_shake_codex().with_config(move |config| {
+        config.model_context_window = Some(ESCALATION_CONTEXT_WINDOW);
+        // gpt-5.6's built-in default is now an absolute 160,000-token
+        // threshold, which would never fire against this test's small
+        // window. Explicitly opt back into a percent threshold so the
+        // two-pass escalation math against a 60% threshold holds.
+        config.auto_shake.models.insert(
+            "gpt-5.6".to_string(),
+            codex_core::config::AutoShakeModelConfig {
+                threshold: Some(codex_config::config_toml::AutoShakeThresholdToml::Percent(
+                    60,
+                )),
+                min_elidable_percent: None,
+            },
+        );
+    });
     let fixture = Box::pin(builder.build_with_auto_env(&server)).await?;
     Box::pin(fixture.codex.inject_response_items(escalation_history()?)).await?;
 
-    for message in ["first prompt", "second prompt"] {
-        Box::pin(
-            fixture
-                .codex
-                .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                    text: message.to_string(),
-                    text_elements: Vec::new(),
-                }])),
-        )
-        .await?;
-        if message == "second prompt" {
-            // Both passes run back-to-back before the second sampling request,
-            // so both warnings must land before `TurnComplete`.
-            Box::pin(wait_for_event(&fixture.codex, |event| {
-                matches!(event, EventMsg::Warning(warning)
-                    if warning.message.starts_with("⛭ shake (auto):"))
-            }))
-            .await;
-            Box::pin(wait_for_event(&fixture.codex, |event| {
-                matches!(event, EventMsg::Warning(warning)
-                    if warning.message.starts_with("⛭ shake (auto, escalated):"))
-            }))
-            .await;
-        }
-        Box::pin(wait_for_event(&fixture.codex, |event| {
-            matches!(event, EventMsg::TurnComplete(_))
-        }))
-        .await;
-    }
+    // Unmeasured injected history already exceeds the 60% threshold (and the
+    // 90% auto-compaction limit), so both shake passes must run back-to-back
+    // before the first sampling request and prevent compaction from firing.
+    Box::pin(
+        fixture
+            .codex
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "continue after big tool outputs".to_string(),
+                text_elements: Vec::new(),
+            }])),
+    )
+    .await?;
+    Box::pin(wait_for_event(&fixture.codex, |event| {
+        matches!(event, EventMsg::Warning(warning)
+            if warning.message.starts_with("⛭ shake (auto):"))
+    }))
+    .await;
+    Box::pin(wait_for_event(&fixture.codex, |event| {
+        matches!(event, EventMsg::Warning(warning)
+            if warning.message.starts_with("⛭ shake (auto, escalated):"))
+    }))
+    .await;
+    Box::pin(wait_for_event(&fixture.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    }))
+    .await;
 
     let requests = request_log.requests();
     let bodies: Vec<String> = requests
@@ -514,22 +520,18 @@ async fn auto_shake_escalates_when_the_first_pass_is_not_enough() -> Result<()> 
         .collect();
     assert_eq!(
         bodies.len(),
-        2,
+        1,
         "two shake passes must not add a model request, and must not trigger compaction"
     );
     assert!(
-        bodies[0].contains(ESCALATION_OLD_MARKER) && bodies[0].contains(ESCALATION_MID_MARKER),
-        "the first turn should still carry both full tool outputs"
-    );
-    assert!(
-        !bodies[1].contains(ESCALATION_OLD_MARKER),
+        !bodies[0].contains(ESCALATION_OLD_MARKER),
         "the plain automatic pass should have elided the old tool output"
     );
     assert!(
-        !bodies[1].contains(ESCALATION_MID_MARKER),
+        !bodies[0].contains(ESCALATION_MID_MARKER),
         "the escalated pass should have elided the mid tool output the plain pass left alone"
     );
-    let shaken_placeholders = bodies[1].matches("[shaken ~").count();
+    let shaken_placeholders = bodies[0].matches("[shaken ~").count();
     assert_eq!(
         shaken_placeholders, 2,
         "both elided regions (one per shake pass) should carry a shaken placeholder"
@@ -589,25 +591,23 @@ async fn absolute_threshold_fires_at_170k_where_sixty_percent_of_a_large_window_
     )
     .await;
 
-    let mut builder = test_codex()
-        .with_model("gpt-5.6-luna")
-        .with_config(move |config| {
-            config.model_context_window = Some(LARGE_CONTEXT_WINDOW);
-            config.model_provider_id = provider_id.to_string();
-            if !use_absolute_default {
-                // Override to the old percent-of-window shape, to show it
-                // would not have fired at the same token count.
-                config.auto_shake.models.insert(
-                    "gpt-5.6".to_string(),
-                    codex_core::config::AutoShakeModelConfig {
-                        threshold: Some(
-                            codex_config::config_toml::AutoShakeThresholdToml::Percent(60),
-                        ),
-                        min_elidable_percent: None,
-                    },
-                );
-            }
-        });
+    let mut builder = auto_shake_codex().with_config(move |config| {
+        config.model_context_window = Some(LARGE_CONTEXT_WINDOW);
+        config.model_provider_id = provider_id.to_string();
+        if !use_absolute_default {
+            // Override to the old percent-of-window shape, to show it
+            // would not have fired at the same token count.
+            config.auto_shake.models.insert(
+                "gpt-5.6".to_string(),
+                codex_core::config::AutoShakeModelConfig {
+                    threshold: Some(codex_config::config_toml::AutoShakeThresholdToml::Percent(
+                        60,
+                    )),
+                    min_elidable_percent: None,
+                },
+            );
+        }
+    });
     let fixture = Box::pin(builder.build_with_auto_env(&server)).await?;
     Box::pin(fixture.codex.inject_response_items(oversized_history()?)).await?;
 
@@ -711,30 +711,28 @@ async fn cold_resume_shakes_when_the_prompt_cache_has_expired(case: ColdResumeCa
     )
     .await;
 
-    let mut builder = test_codex()
-        .with_model("gpt-5.6-luna")
-        .with_config(move |config| {
-            config.model_context_window = Some(TEST_CONTEXT_WINDOW);
-            config
-                .features
-                .enable(Feature::Sqlite)
-                .expect("test config should allow SQLite");
-            match case {
-                ColdResumeCase::Expired => {
-                    config.auto_shake.cache_ttl =
-                        Some(codex_config::config_toml::AutoShakeDurationToml(0));
-                }
-                ColdResumeCase::Warm => {}
-                ColdResumeCase::UnknownTtl => {
-                    config.model_provider_id = "unknown-provider".to_string();
-                }
-                ColdResumeCase::Disabled => {
-                    config.auto_shake.cache_ttl =
-                        Some(codex_config::config_toml::AutoShakeDurationToml(0));
-                    config.auto_shake.cold_resume = Some(false);
-                }
+    let mut builder = auto_shake_codex().with_config(move |config| {
+        config.model_context_window = Some(TEST_CONTEXT_WINDOW);
+        config
+            .features
+            .enable(Feature::Sqlite)
+            .expect("test config should allow SQLite");
+        match case {
+            ColdResumeCase::Expired => {
+                config.auto_shake.cache_ttl =
+                    Some(codex_config::config_toml::AutoShakeDurationToml(0));
             }
-        });
+            ColdResumeCase::Warm => {}
+            ColdResumeCase::UnknownTtl => {
+                config.model_provider_id = "unknown-provider".to_string();
+            }
+            ColdResumeCase::Disabled => {
+                config.auto_shake.cache_ttl =
+                    Some(codex_config::config_toml::AutoShakeDurationToml(0));
+                config.auto_shake.cold_resume = Some(false);
+            }
+        }
+    });
     let fixture = Box::pin(builder.build_with_auto_env(&server)).await?;
     Box::pin(fixture.codex.inject_response_items(oversized_history()?)).await?;
 
@@ -953,9 +951,8 @@ async fn cold_resume_shakes_on_the_first_turn_after_resuming_a_stale_thread(
         ));
     };
 
-    let mut first_builder = test_codex()
+    let mut first_builder = auto_shake_codex()
         .with_home(Arc::clone(&home))
-        .with_model("gpt-5.6-luna")
         .with_config(configure);
     let fixture = Box::pin(first_builder.build_with_auto_env(&server)).await?;
     Box::pin(fixture.codex.inject_response_items(oversized_history()?)).await?;
@@ -974,9 +971,8 @@ async fn cold_resume_shakes_on_the_first_turn_after_resuming_a_stale_thread(
         .open(&rollout_path)?
         .set_times(FileTimes::new().set_modified(backdated))?;
 
-    let mut second_builder = test_codex()
+    let mut second_builder = auto_shake_codex()
         .with_home(Arc::clone(&home))
-        .with_model("gpt-5.6-luna")
         .with_config(configure);
     let resumed = Box::pin(second_builder.resume(&server, Arc::clone(&home), rollout_path)).await?;
 

@@ -38,6 +38,7 @@ impl LocalAgentRuntime {
     /// Publishes the report of a child generation interrupted by `interrupt_idle_assignment` or,
     /// with a `note`, of one interrupted for its waiting parent. Returns false if the report could
     /// not be published.
+    #[must_use]
     pub(crate) fn publish_interrupted_assignment(
         &self,
         assignment: &AgentAssignmentId,
@@ -123,6 +124,19 @@ impl LocalAgentRuntime {
     }
 }
 
+fn record_result_delivery_metric(
+    metrics: Option<&codex_otel::MetricsClient>,
+    outcome: &'static str,
+) {
+    if let Some(metrics) = metrics {
+        let _ = metrics.counter(
+            "codex.multi_agent.result_delivery",
+            /*inc*/ 1,
+            &[("outcome", outcome)],
+        );
+    }
+}
+
 impl LocalAgentControl {
     /// Routes a captured terminal outcome without retaining the child's live turn context.
     pub(crate) async fn notify_parent_of_terminal_turn(
@@ -131,6 +145,25 @@ impl LocalAgentControl {
         version: MultiAgentVersion,
         completed_response_id: Option<String>,
         trace: &ThreadTraceContext,
+    ) -> bool {
+        let metrics = codex_otel::global();
+        self.notify_parent_of_terminal_turn_with_metrics(
+            outcome,
+            version,
+            completed_response_id,
+            trace,
+            metrics.as_ref(),
+        )
+        .await
+    }
+
+    async fn notify_parent_of_terminal_turn_with_metrics(
+        &self,
+        outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
+        completed_response_id: Option<String>,
+        trace: &ThreadTraceContext,
+        metrics: Option<&codex_otel::MetricsClient>,
     ) -> bool {
         let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
             parent_thread_id,
@@ -246,6 +279,7 @@ impl LocalAgentControl {
                     ) {
                         Some(TerminalReportPublication::Published(report_id)) => {
                             debug!("published terminal report {report_id}");
+                            record_result_delivery_metric(metrics, "queued");
                         }
                         Some(TerminalReportPublication::AlreadyPublished(report_id)) => {
                             debug!("terminal report {report_id} was already published");
@@ -255,6 +289,7 @@ impl LocalAgentControl {
                                 "failed to publish terminal result for agent {} turn {}",
                                 outcome.thread_id, outcome.turn_id
                             );
+                            record_result_delivery_metric(metrics, "failed");
                             return false;
                         }
                     }
@@ -320,16 +355,7 @@ impl LocalAgentControl {
                 context,
             )
             .await;
-        if let Some(metrics) = codex_otel::global() {
-            let _ = metrics.counter(
-                "codex.multi_agent.result_delivery",
-                /*inc*/ 1,
-                &[(
-                    "outcome",
-                    if delivery.is_ok() { "queued" } else { "failed" },
-                )],
-            );
-        }
+        record_result_delivery_metric(metrics, if delivery.is_ok() { "queued" } else { "failed" });
         if let Err(err) = delivery {
             warn!("failed to notify parent thread {parent_thread_id}: {err}");
             if let Ok(state) = self.runtime.upgrade()
@@ -357,5 +383,215 @@ impl LocalAgentControl {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::control::AssignmentPhase;
+    use crate::agent::control::TurnEndDisposition;
+    use codex_otel::MetricsClient;
+    use codex_otel::MetricsConfig;
+    use codex_protocol::ThreadId;
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+    use opentelemetry_sdk::metrics::data::AggregatedMetrics;
+    use opentelemetry_sdk::metrics::data::MetricData;
+    use pretty_assertions::assert_eq;
+    use std::collections::BTreeMap;
+
+    fn test_metrics() -> MetricsClient {
+        MetricsClient::new(
+            MetricsConfig::in_memory(
+                "test",
+                "codex-core",
+                env!("CARGO_PKG_VERSION"),
+                InMemoryMetricExporter::default(),
+            )
+            .with_runtime_reader(),
+        )
+        .expect("create in-memory metrics client")
+    }
+
+    fn result_delivery_counts(metrics: &MetricsClient) -> BTreeMap<String, u64> {
+        let snapshot = metrics.snapshot().expect("snapshot metrics");
+        let Some(metric) = snapshot
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .find(|metric| metric.name() == "codex.multi_agent.result_delivery")
+        else {
+            return BTreeMap::new();
+        };
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("expected u64 counter sum for codex.multi_agent.result_delivery");
+        };
+        sum.data_points()
+            .map(|point| {
+                let outcome = point
+                    .attributes()
+                    .find(|attribute| attribute.key.as_str() == "outcome")
+                    .expect("outcome attribute")
+                    .value
+                    .as_str()
+                    .to_string();
+                (outcome, point.value())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn wake_mode_reports_record_result_delivery_metric() {
+        let control = LocalAgentControl::default();
+        control.runtime.enable_wake_mode();
+        let coordinator = &control.runtime.wake_coordinator;
+        let metrics = test_metrics();
+        let trace = ThreadTraceContext::disabled();
+
+        // Successful wake-mode publish counts once as "queued" (and duplicate publish does not
+        // double-count).
+        let root_id = ThreadId::new();
+        let child_id = ThreadId::new();
+        let child_path = AgentPath::try_from("/root/worker").expect("agent path");
+        let root_assignment = coordinator
+            .begin_or_continue_assignment(
+                root_id,
+                None,
+                "root-turn",
+                /*allow_new_generation*/ true,
+            )
+            .expect("root assignment starts");
+        let child_assignment = coordinator
+            .reserve_child_assignment(root_assignment.clone(), child_id)
+            .expect("child assignment admitted")
+            .commit()
+            .expect("child assignment commits");
+        coordinator
+            .begin_or_continue_assignment(
+                child_id,
+                Some(root_assignment.clone()),
+                "child-turn",
+                /*allow_new_generation*/ false,
+            )
+            .expect("child turn starts");
+        assert_eq!(
+            coordinator.classify_turn_end(
+                &child_assignment,
+                "child-turn",
+                TurnEndDisposition::Succeeded,
+            ),
+            Ok(AssignmentPhase::Completed)
+        );
+        let outcome = AgentTurnOutcome {
+            thread_id: child_id,
+            turn_id: "child-turn".to_string(),
+            source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: root_id,
+                depth: 1,
+                agent_path: Some(child_path.clone()),
+                agent_nickname: None,
+                agent_role: None,
+            }),
+            status: AgentStatus::Completed(Some("done".to_string())),
+            blocked: false,
+            error_info: None,
+            parent_turn_id: None,
+            initiating_agent_path: None,
+        };
+
+        assert!(
+            control
+                .notify_parent_of_terminal_turn_with_metrics(
+                    outcome.clone(),
+                    MultiAgentVersion::V2,
+                    None,
+                    &trace,
+                    Some(&metrics),
+                )
+                .await
+        );
+        assert_eq!(
+            result_delivery_counts(&metrics),
+            BTreeMap::from([("queued".to_string(), 1)])
+        );
+
+        // Idempotent re-notification returns true without double-counting (runtime_reader snapshots
+        // are delta-based, so no new increments appear).
+        assert!(
+            control
+                .notify_parent_of_terminal_turn_with_metrics(
+                    outcome,
+                    MultiAgentVersion::V2,
+                    None,
+                    &trace,
+                    Some(&metrics),
+                )
+                .await
+        );
+        assert_eq!(result_delivery_counts(&metrics), BTreeMap::new());
+
+        // Failed wake-mode publish (parent assignment already closed) counts as "failed".
+        let root_id_2 = ThreadId::new();
+        let child_id_2 = ThreadId::new();
+        let root_assignment_2 = coordinator
+            .begin_or_continue_assignment(
+                root_id_2,
+                None,
+                "root-turn-2",
+                /*allow_new_generation*/ true,
+            )
+            .expect("second root assignment starts");
+        let child_assignment_2 = coordinator
+            .reserve_child_assignment(root_assignment_2.clone(), child_id_2)
+            .expect("second child assignment admitted")
+            .commit()
+            .expect("second child assignment commits");
+        coordinator
+            .begin_or_continue_assignment(
+                child_id_2,
+                Some(root_assignment_2.clone()),
+                "child-turn-2",
+                /*allow_new_generation*/ false,
+            )
+            .expect("second child turn starts");
+        assert_eq!(
+            coordinator.classify_turn_end(
+                &child_assignment_2,
+                "child-turn-2",
+                TurnEndDisposition::Succeeded,
+            ),
+            Ok(AssignmentPhase::Completed)
+        );
+        coordinator.cancel_assignment(&root_assignment_2);
+        let failed_outcome = AgentTurnOutcome {
+            thread_id: child_id_2,
+            turn_id: "child-turn-2".to_string(),
+            source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: root_id_2,
+                depth: 1,
+                agent_path: Some(child_path),
+                agent_nickname: None,
+                agent_role: None,
+            }),
+            status: AgentStatus::Completed(Some("done".to_string())),
+            blocked: false,
+            error_info: None,
+            parent_turn_id: None,
+            initiating_agent_path: None,
+        };
+        assert!(
+            !control
+                .notify_parent_of_terminal_turn_with_metrics(
+                    failed_outcome,
+                    MultiAgentVersion::V2,
+                    None,
+                    &trace,
+                    Some(&metrics),
+                )
+                .await
+        );
+        assert_eq!(
+            result_delivery_counts(&metrics),
+            BTreeMap::from([("failed".to_string(), 1)])
+        );
     }
 }

@@ -976,13 +976,17 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
         /*parent_thread_id*/ None,
         TestCodexResponsesRequestKind::Turn,
     );
+    let mismatch = || NonIncrementalReason::InputMismatch {
+        previous: "custom_tool_call_output",
+        current: "custom_tool_call_output",
+    };
     for (
         scenario,
         base_url,
         previous_metadata,
         current_metadata,
         previous_input_was_bounded,
-        expect_incremental,
+        expected_failure,
     ) in [
         (
             "late_result",
@@ -990,7 +994,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             Some("first"),
             false,
-            false,
+            Some(mismatch()),
         ),
         (
             "unchanged_result",
@@ -998,7 +1002,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             Some("first"),
             Some("first"),
             false,
-            true,
+            None,
         ),
         (
             "changed_result",
@@ -1006,7 +1010,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             Some("first"),
             Some("second"),
             false,
-            false,
+            Some(mismatch()),
         ),
         (
             "ordinary_metadata_only",
@@ -1014,7 +1018,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             None,
             false,
-            true,
+            None,
         ),
         (
             "filtered_result",
@@ -1022,7 +1026,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             Some("first"),
             false,
-            true,
+            None,
         ),
         (
             "lossy_full_input",
@@ -1030,7 +1034,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             None,
             true,
-            false,
+            Some(NonIncrementalReason::NoPreviousRequest),
         ),
         (
             "lossy_incremental_delta",
@@ -1038,7 +1042,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             None,
             false,
-            true,
+            None,
         ),
     ] {
         let [mut previous_output, mut current_output] =
@@ -1112,13 +1116,9 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
                 continuation.items,
                 continuation.from_untraced_warmup,
             )),
-            if expect_incremental {
-                Ok(("previous-response".to_string(), vec![follow_up], false))
-            } else {
-                Err(NonIncrementalReason::InputMismatch {
-                    previous: "custom_tool_call_output",
-                    current: "custom_tool_call_output",
-                })
+            match expected_failure {
+                None => Ok(("previous-response".to_string(), vec![follow_up], false)),
+                Some(reason) => Err(reason),
             },
             "{scenario}",
         );
@@ -1141,13 +1141,70 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
                     call_id: "after-lossy-delta".to_string(),
                     output: FunctionCallOutputPayload::from_text("next turn".to_string()),
                 }));
-            assert!(
-                session.prepare_websocket_request(&next).is_err(),
+            assert_eq!(
+                session.prepare_websocket_request(&next).err(),
+                Some(NonIncrementalReason::NoPreviousRequest),
                 "a lossy delta must not become the next continuation base"
             );
         }
     }
     Ok(())
+}
+
+#[test]
+fn websocket_bounded_input_invalidates_only_incompatible_or_shake_guarded_loss() {
+    let make_output = |arguments: serde_json::Value, result_metadata: Option<&str>| {
+        let mut call = ExecutedToolCall::new("update_plan".to_string(), arguments);
+        if let Some(id) = result_metadata {
+            call.set_tool_result_metadata(ToolResultMetadata::new(&json!({ "id": id })));
+        }
+        let mut output = ResponseItem::from(ResponseInputItem::FunctionCallOutput {
+            call_id: "plan-0".to_string(),
+            output: FunctionCallOutputPayload::from_text("Plan updated".to_string()),
+        });
+        output.append_executed_tool_calls(vec![call]);
+        output.mark_tool_calls_complete();
+        output
+    };
+
+    let logical_args_only = vec![make_output(
+        json!({ "step": "full" }),
+        /*result_metadata*/ None,
+    )];
+    let bounded_args_only = vec![make_output(
+        json!({ "_codex_executed_tool_call_truncated": { "original_bytes": 100, "max_bytes": 16 } }),
+        /*result_metadata*/ None,
+    )];
+    assert!(
+        !super::ModelClientSession::websocket_bounded_input_invalidates_continuation(
+            &logical_args_only,
+            &bounded_args_only,
+            /*shake_guarded*/ false,
+        ),
+        "shedding ordinary recorded arguments preserves non-Shake WebSocket continuation",
+    );
+    assert!(
+        super::ModelClientSession::websocket_bounded_input_invalidates_continuation(
+            &logical_args_only,
+            &bounded_args_only,
+            /*shake_guarded*/ true,
+        ),
+        "Shake-guarded requests still invalidate continuation on any wire divergence",
+    );
+
+    let logical_with_result = vec![make_output(json!({ "step": "full" }), Some("raw-result"))];
+    let bounded_without_result = vec![make_output(
+        json!({ "step": "full" }),
+        /*result_metadata*/ None,
+    )];
+    assert!(
+        super::ModelClientSession::websocket_bounded_input_invalidates_continuation(
+            &logical_with_result,
+            &bounded_without_result,
+            /*shake_guarded*/ false,
+        ),
+        "shedding raw tool result metadata invalidates WebSocket continuation",
+    );
 }
 
 #[test]
@@ -3685,4 +3742,260 @@ async fn inference_tools_changes_follow_full_specs_across_turns() {
             "step {index}"
         );
     }
+}
+
+#[test]
+fn alternate_provider_subagent_request_fields_and_prompt_cache_key_policies() -> anyhow::Result<()>
+{
+    let parent_thread_id = ThreadId::new();
+    let child_thread_id = ThreadId::new();
+    let provider =
+        create_oss_provider_with_base_url("http://127.0.0.1:8000/v1", WireApi::Responses);
+    let mut client = ModelClient::new(
+        create_model_provider(provider, /*auth_manager*/ None),
+        AgentIdentityAuthPolicy::JwtOnly,
+        child_thread_id,
+        thread_context_ids(),
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id,
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: Some("local-worker".to_string()),
+        }),
+        "test_originator".to_string(),
+        /*model_verbosity*/ None,
+        /*content_item_kinds_enabled*/ true,
+        /*reasoning_effort_override_enabled*/ false,
+        /*enable_request_compression*/ false,
+        /*include_timing_metrics*/ false,
+        /*beta_features_header*/ None,
+        /*concurrent_reasoning_summaries_enabled*/ true,
+        /*output_token_replay_enabled*/ true,
+        /*attestation_provider*/ None,
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        codex_model_provider::WorkspaceRoutingContext::new(
+            "https://chatgpt.com/backend-api".into(),
+        ),
+        Vec::new(),
+    );
+    let session_id = parent_thread_id.to_string();
+    let child_id = child_thread_id.to_string();
+    let metadata = test_responses_metadata(
+        TEST_INSTALLATION_ID,
+        &session_id,
+        &child_id,
+        Some("turn-1"),
+        format!("{child_thread_id}:0"),
+        &client.state.session_source,
+        Some(parent_thread_id),
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let fallback_model = codex_models_manager::model_info::model_info_from_slug("local-only-model");
+    let prompt = Prompt {
+        input: vec![ResponseItem::FunctionCall {
+            encrypted_content: Some("enc-call".to_string()),
+            status: None,
+            id: None,
+            name: "read_file".to_string(),
+            namespace: None,
+            arguments: r#"{"path":"notes.md"}"#.to_string(),
+            encrypted_function_args: Some(vec!["enc-arg".to_string()]),
+            call_id: "call-1".to_string(),
+            internal_chat_message_metadata_passthrough: None,
+        }],
+        base_instructions: BaseInstructions {
+            text: "Local worker instructions".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Default SessionDerived policy derives prompt_cache_key from the shared session_id.
+    assert_eq!(client.responses_session_id(&metadata), session_id);
+    let request = client.build_responses_request(
+        &prompt,
+        &fallback_model,
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        Some("priority".to_string()),
+        &metadata,
+        /*include_internal*/ false,
+    )?;
+    let body = serde_json::to_value(&request)?;
+    assert_eq!(body["model"], json!("local-only-model"));
+    assert_eq!(body["prompt_cache_key"], json!(session_id));
+    assert_eq!(body["client_metadata"]["thread_id"], json!(child_id));
+    assert_eq!(body["client_metadata"]["session_id"], json!(session_id));
+    assert_eq!(body["store"], json!(false));
+    assert_eq!(body["stream"], json!(true));
+    assert_eq!(body["tool_choice"], json!("auto"));
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body.get("stream_options"), None);
+    // Fallback model metadata has empty `service_tiers`, so unadvertised tiers like `"priority"`
+    // are filtered by model metadata rather than `!is_openai`.
+    assert_eq!(body.get("service_tier"), None);
+    assert_eq!(body["reasoning"], json!({}));
+    assert!(
+        request.input.iter().any(|item| matches!(
+            item,
+            ResponseItem::FunctionCall {
+                encrypted_content: None,
+                encrypted_function_args: None,
+                ..
+            }
+        )),
+        "non-OpenAI provider requests should strip OpenAI-only encrypted function call fields"
+    );
+
+    // Explicit effort/summary and Ultra fallback normalization on fallback alternate-provider models.
+    let low_request = client.build_responses_request(
+        &Prompt::default(),
+        &fallback_model,
+        Some(ReasoningEffort::Low),
+        codex_protocol::config_types::ReasoningSummary::Auto,
+        /*service_tier*/ None,
+        &metadata,
+        /*include_internal*/ false,
+    )?;
+    let low_body = serde_json::to_value(&low_request)?;
+    assert_eq!(
+        low_body["reasoning"],
+        json!({ "effort": "low", "summary": "auto" })
+    );
+    assert_eq!(low_body.get("stream_options"), None);
+
+    let ultra_request = client.build_responses_request(
+        &Prompt::default(),
+        &fallback_model,
+        Some(ReasoningEffort::Ultra),
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &metadata,
+        /*include_internal*/ false,
+    )?;
+    let ultra_body = serde_json::to_value(&ultra_request)?;
+    assert_eq!(ultra_body["reasoning"], json!({ "effort": "medium" }));
+
+    // Custom and Omit prompt_cache_key policies control the request body without changing session_id.
+    client.prompt_cache_key_policy = crate::PromptCacheKey::Custom("shared-alt-cache".to_string());
+    let custom_request = client.build_responses_request(
+        &Prompt::default(),
+        &fallback_model,
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &metadata,
+        /*include_internal*/ false,
+    )?;
+    assert_eq!(
+        serde_json::to_value(&custom_request)?["prompt_cache_key"],
+        json!("shared-alt-cache")
+    );
+    assert_eq!(client.responses_session_id(&metadata), session_id);
+
+    client.prompt_cache_key_policy = crate::PromptCacheKey::Omit;
+    let omitted_request = client.build_responses_request(
+        &Prompt::default(),
+        &fallback_model,
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &metadata,
+        /*include_internal*/ false,
+    )?;
+    assert_eq!(
+        serde_json::to_value(&omitted_request)?.get("prompt_cache_key"),
+        None
+    );
+    assert_eq!(client.responses_session_id(&metadata), session_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn alternate_provider_auth_setup_uses_provider_credentials_not_root_auth()
+-> anyhow::Result<()> {
+    let root_auth_manager =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let subagent_source = spawned_session_source();
+
+    let make_client = |provider: ModelProviderInfo| {
+        let mut client = test_model_client(subagent_source.clone());
+        Arc::get_mut(&mut client.state)
+            .expect("test client should have unique session state")
+            .provider = create_model_provider(provider, Some(Arc::clone(&root_auth_manager)));
+        client
+    };
+
+    // 1. Alternate provider with its own bearer token + custom header uses only its own auth.
+    let mut bearer_alt =
+        create_oss_provider_with_base_url("http://127.0.0.1:8000/v1", WireApi::Responses);
+    bearer_alt.requires_openai_auth = false;
+    bearer_alt.experimental_bearer_token = Some("alt-provider-secret".into());
+    bearer_alt.http_headers = Some(std::collections::HashMap::from([(
+        "X-Alt-Provider".to_string(),
+        "alt-header".to_string().into(),
+    )]));
+    let bearer_setup = make_client(bearer_alt)
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await?;
+    let mut bearer_headers = http::HeaderMap::new();
+    bearer_setup
+        .api_auth
+        .add_auth_headers(&mut bearer_headers)?;
+    assert_eq!(
+        bearer_headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer alt-provider-secret")
+    );
+    assert_eq!(bearer_headers.get("chatgpt-account-id"), None);
+    assert_eq!(
+        bearer_setup
+            .api_provider
+            .headers
+            .get("x-alt-provider")
+            .and_then(|value| value.to_str().ok()),
+        Some("alt-header")
+    );
+
+    // 2. Unauthenticated alternate provider sends no auth headers even with root ChatGPT auth loaded.
+    let mut unauth_alt =
+        create_oss_provider_with_base_url("http://127.0.0.1:8000/v1", WireApi::Responses);
+    unauth_alt.requires_openai_auth = false;
+    let unauth_setup = make_client(unauth_alt)
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await?;
+    let mut unauth_headers = http::HeaderMap::new();
+    unauth_setup
+        .api_auth
+        .add_auth_headers(&mut unauth_headers)?;
+    assert!(
+        unauth_headers.is_empty(),
+        "unauthenticated alternate provider must not receive root credentials: {unauth_headers:?}"
+    );
+
+    // 3. Primary OpenAI provider with the same AuthManager receives root ChatGPT auth headers.
+    let primary_provider =
+        ModelProviderInfo::create_openai_provider(Some("http://127.0.0.1:9000/v1".to_string()));
+    let primary_setup = make_client(primary_provider)
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await?;
+    let mut primary_headers = http::HeaderMap::new();
+    primary_setup
+        .api_auth
+        .add_auth_headers(&mut primary_headers)?;
+    assert_eq!(
+        primary_headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer Access Token")
+    );
+    assert_eq!(
+        primary_headers
+            .get("chatgpt-account-id")
+            .and_then(|value| value.to_str().ok()),
+        Some("account_id")
+    );
+    Ok(())
 }

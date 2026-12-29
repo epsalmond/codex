@@ -977,3 +977,108 @@ async fn collab_history_resolves_replayed_and_live_names_in_background() -> Resu
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn revisiting_active_child_preserves_working_timer_across_switches() -> Result<()> {
+    let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
+    let (main, child) = start_agent_thread_pair(&mut app, &mut server).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+
+    let started_at = chrono::Utc::now().timestamp() - 185;
+    {
+        let store = Arc::clone(&app.ensure_thread_channel(child).store);
+        let mut store = store.lock().await;
+        let mut turn = test_turn("child-turn-1", TurnStatus::InProgress, Vec::new());
+        turn.started_at = Some(started_at);
+        store.set_turns(vec![turn]);
+    }
+
+    // Visit the active child twice, evicting its view in between so each selection
+    // rebuilds ChatWidget and replays the thread snapshot.
+    for visit in 0..2 {
+        app.select_agent_thread(&mut tui, &mut server, child)
+            .await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(child));
+        assert!(app.chat_widget.is_task_running_for_test());
+
+        let before = chrono::Utc::now().timestamp() - started_at;
+        let elapsed = app
+            .chat_widget
+            .status_elapsed_for_test()
+            .expect("active child with started_at should expose elapsed timer")
+            .as_secs() as i64;
+        let after = chrono::Utc::now().timestamp() - started_at;
+        assert!(
+            (before - 1..=after).contains(&elapsed),
+            "visit {visit}: {elapsed} not in {before}..={after}"
+        );
+        let lifecycle_start = app
+            .chat_widget
+            .active_turn_started_at_for_test()
+            .expect("active child should anchor lifecycle start");
+        assert!(
+            lifecycle_start.elapsed() >= std::time::Duration::from_secs(/*secs*/ 180),
+            "visit {visit}: lifecycle start reset instead of remaining anchored to started_at"
+        );
+
+        app.select_agent_thread(&mut tui, &mut server, main).await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(main));
+        // Evict the child view to force a fresh ChatWidget + snapshot replay on revisit.
+        app.thread_views.remove(app.thread_view_key(child));
+    }
+
+    // Revisit once more, then complete the turn and start a new live turn.
+    app.select_agent_thread(&mut tui, &mut server, child)
+        .await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(child, "child-turn-1", TurnStatus::Completed),
+        /*replay_kind*/ None,
+    );
+    assert!(!app.chat_widget.is_task_running_for_test());
+    assert_eq!(app.chat_widget.status_elapsed_for_test(), None);
+
+    app.chat_widget.handle_server_notification(
+        turn_started_notification(child, "child-turn-2"),
+        /*replay_kind*/ None,
+    );
+    assert!(app.chat_widget.is_task_running_for_test());
+    assert!(
+        app.chat_widget
+            .status_elapsed_for_test()
+            .expect("new live turn should start a fresh elapsed timer")
+            < std::time::Duration::from_secs(/*secs*/ 10)
+    );
+
+    // An active child whose snapshot lacks started_at keeps unknown elapsed state across revisits.
+    let unknown_child = server.start_thread(&app.config).await?;
+    let unknown_child_id = unknown_child.session.thread_id;
+    {
+        let store = Arc::clone(&app.ensure_thread_channel(unknown_child_id).store);
+        let mut store = store.lock().await;
+        store.set_session(
+            unknown_child.session,
+            vec![test_turn(
+                "unknown-turn",
+                TurnStatus::InProgress,
+                Vec::new(),
+            )],
+        );
+    }
+    app.select_agent_thread(&mut tui, &mut server, unknown_child_id)
+        .await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert!(app.chat_widget.is_task_running_for_test());
+    assert_eq!(app.chat_widget.status_elapsed_for_test(), None);
+    assert_eq!(app.chat_widget.active_turn_started_at_for_test(), None);
+    let bottom = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    assert!(
+        bottom.contains("Working (esc to interrupt)"),
+        "expected unknown elapsed row without 0s, got:\n{bottom}"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}

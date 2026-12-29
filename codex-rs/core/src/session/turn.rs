@@ -588,9 +588,10 @@ pub(crate) async fn run_turn(
     }
 
     if super::async_compaction::enabled(&sess, &turn_context) {
-        let token_status = super::context_window::context_window_token_status(
+        let token_status = super::context_window::context_window_token_status_for_settings(
             sess.as_ref(),
             turn_context.as_ref(),
+            first_step_context.settings.as_ref(),
         )
         .await;
         super::async_compaction::maybe_start(
@@ -917,17 +918,20 @@ pub(crate) async fn run_turn(
                         &cancellation_token,
                     )
                     .await?;
+                let post_sampling_settings = turn_context.next_step_settings.load_full();
                 let (has_pending_input, token_status) = async {
                     // Tool output can add audio without a queued user input. Resolve its
                     // duration before checking the continuation's compaction threshold.
                     super::file_audio::resolve_pending(&sess).await;
                     let has_pending_input =
                         sess.input_queue.has_pending_input(&sess.active_turn).await;
-                    let token_status = super::context_window::context_window_token_status(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                    )
-                    .await;
+                    let token_status =
+                        super::context_window::context_window_token_status_for_settings(
+                            sess.as_ref(),
+                            turn_context.as_ref(),
+                            post_sampling_settings.as_ref(),
+                        )
+                        .await;
                     (has_pending_input, token_status)
                 }
                 .instrument(trace_span!("run_turn.collect_post_sampling_state"))
@@ -957,7 +961,7 @@ pub(crate) async fn run_turn(
                     total_usage_tokens = token_status.active_context_tokens,
                     auto_compact_scope_tokens = token_status.auto_compact_scope_tokens,
                     auto_compact_scope_limit = ?token_status.auto_compact_scope_limit,
-                    auto_compact_limit_scope = ?turn_context.config.model_auto_compact_token_limit_scope,
+                    auto_compact_limit_scope = ?post_sampling_settings.effective_compaction_scope(&turn_context.config),
                     auto_compact_window_prefill_tokens = ?token_status.auto_compact_window_prefill_tokens,
                     full_context_window_limit = ?token_status.full_context_window_limit,
                     full_context_window_limit_reached = token_status.full_context_window_limit_reached,
@@ -1027,6 +1031,7 @@ pub(crate) async fn run_turn(
                         &sess,
                         &turn_context,
                         &step_context,
+                        &post_sampling_settings,
                         &mut client_session,
                         trigger,
                         token_status.active_context_tokens,
@@ -1147,25 +1152,37 @@ pub(crate) async fn run_turn(
                     }
                     // Token-budget resets do not summarize, so preserve their existing rollover
                     // policy. Keep summarizing compaction in this task to serialize history updates.
-                    let config = &turn_context.config;
+                    let post_turn_settings = turn_context.next_step_settings.load_full();
                     if auto_summarization_enabled
-                        && config.model_post_turn_compact_threshold_percent > 0
+                        && post_turn_settings
+                            .effective_post_turn_compaction_percent(&turn_context.config)
+                            > 0
                         && !sess.input_queue.has_pending_input(&sess.active_turn).await
                         && !cancellation_token.is_cancelled()
                     {
-                        let token_status = super::context_window::context_window_token_status(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                        )
-                        .await;
+                        let token_status =
+                            super::context_window::context_window_token_status_for_settings(
+                                sess.as_ref(),
+                                turn_context.as_ref(),
+                                post_turn_settings.as_ref(),
+                            )
+                            .await;
                         let foreground_due = token_status.turn_end_compaction_threshold_reached;
                         let candidate =
                             super::async_compaction::take_ready(&sess, &turn_context).await;
+                        let replacement_step_context =
+                            if Arc::ptr_eq(&step_context.settings, &post_turn_settings) {
+                                Arc::clone(&step_context)
+                            } else {
+                                let mut replacement = (*step_context).clone();
+                                replacement.settings = Arc::clone(&post_turn_settings);
+                                Arc::new(replacement)
+                            };
                         if (foreground_due || candidate.is_some())
                             && let Err(err) = run_inline_compact(
                                 &sess,
                                 Arc::clone(&step_context),
-                                Arc::clone(&step_context),
+                                replacement_step_context,
                                 &mut client_session,
                                 CompactionInvocation::automatic(
                                     CompactionReason::ContextLimit,
@@ -1905,17 +1922,30 @@ async fn track_turn_resolved_config_analytics(
 /// window. Escalation is a no-op after it: the escalation re-check is the same
 /// `decide` call that just declined, so it declines again. See
 /// management-plane#989.
+#[cfg(test)]
 pub(super) async fn maybe_run_auto_shake(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
 ) -> bool {
-    let config = &turn_context.config.auto_shake;
-    let model_info = turn_context.model_info();
+    let settings = turn_context.next_step_settings.load_full();
+    maybe_run_auto_shake_with_settings(sess, turn_context, settings.as_ref()).await
+}
+
+pub(super) async fn maybe_run_auto_shake_with_settings(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    settings: &super::step_settings::ResolvedStepSettings,
+) -> bool {
+    let config = super::context_settings::auto_shake_config(turn_context, settings);
+    let model_info = &settings.model_info;
     let persistent_thread = !turn_context.config.ephemeral;
     let context_window = model_info.resolved_context_window();
-    let token_status =
-        super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
-            .await;
+    let token_status = super::context_window::context_window_token_status_for_settings(
+        sess.as_ref(),
+        turn_context.as_ref(),
+        settings,
+    )
+    .await;
     let decision = config.decide(
         model_info.slug.as_str(),
         token_status.active_context_tokens,
@@ -2003,9 +2033,13 @@ pub(super) async fn maybe_run_auto_shake(
     // pass used, so "still above the auto-shake threshold" means the same
     // thing both times.
     let active_context_tokens = if shook {
-        super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
-            .await
-            .active_context_tokens
+        super::context_window::context_window_token_status_for_settings(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            settings,
+        )
+        .await
+        .active_context_tokens
     } else {
         token_status.active_context_tokens
     };
@@ -2153,14 +2187,22 @@ async fn run_pre_sampling_compact(
     if matches!(turn_context.session_source, SessionSource::SubAgent(_)) {
         return Ok(());
     }
-    let tokens_before =
-        super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
-            .await
-            .active_context_tokens;
-    let shook = maybe_run_auto_shake(sess, turn_context).await;
-    let token_status =
-        super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
-            .await;
+    let pre_turn_settings = turn_context.next_step_settings.load_full();
+    let tokens_before = super::context_window::context_window_token_status_for_settings(
+        sess.as_ref(),
+        turn_context.as_ref(),
+        pre_turn_settings.as_ref(),
+    )
+    .await
+    .active_context_tokens;
+    let shook =
+        maybe_run_auto_shake_with_settings(sess, turn_context, pre_turn_settings.as_ref()).await;
+    let token_status = super::context_window::context_window_token_status_for_settings(
+        sess.as_ref(),
+        turn_context.as_ref(),
+        pre_turn_settings.as_ref(),
+    )
+    .await;
     let candidate = super::async_compaction::take_ready(sess, turn_context).await;
     // A synchronous submit hook can still reject the input. Keep the recorded
     // usage decision in that case, including after a background summary.
@@ -2209,9 +2251,10 @@ async fn run_pre_sampling_compact(
         false
     };
     if compacted {
-        let after = super::context_window::context_window_token_status(
+        let after = super::context_window::context_window_token_status_for_settings(
             sess.as_ref(),
             turn_context.as_ref(),
+            pre_turn_settings.as_ref(),
         )
         .await;
         let outcome = if after.token_limit_reached {
@@ -2284,11 +2327,12 @@ async fn maybe_run_previous_model_inline_compact(
             return Ok(false);
         };
         let active_context_tokens = sess.get_total_token_usage().await;
+        let current_settings = turn_context.next_step_settings.load_full();
         let previous_model_limit_reached =
-            match turn_context.config.model_auto_compact_token_limit_scope {
+            match current_settings.effective_compaction_scope(&turn_context.config) {
                 AutoCompactTokenLimitScope::Total => {
-                    let new_auto_compact_limit = turn_context
-                        .model_info()
+                    let new_auto_compact_limit = current_settings
+                        .model_info
                         .auto_compact_token_limit()
                         .unwrap_or(i64::MAX);
                     active_context_tokens > new_auto_compact_limit

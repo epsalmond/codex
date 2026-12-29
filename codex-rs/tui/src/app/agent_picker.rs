@@ -10,9 +10,10 @@ use super::sidebar_subagents::PendingLink;
 use super::*;
 use crate::app_event::AgentPickerThreadRefresh;
 use crate::bottom_pane::SelectionDescriptionLayout;
+use crate::bottom_pane::SelectionRowAction;
 use crate::bottom_pane::SelectionRowDisplay;
 use crate::bottom_pane::SelectionSearchActivation;
-use crate::bottom_pane::SelectionSecondaryAction;
+use crate::bottom_pane::row_action_hint_spans;
 use crate::multi_agents::CollabHistoryCell;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
@@ -213,7 +214,9 @@ impl App {
             .unload_checks
             .iter()
             .copied()
-            .filter(|thread_id| !returned.contains(thread_id))
+            .filter(|thread_id| {
+                !returned.contains(thread_id) && self.owning_side_thread_id(*thread_id).is_none()
+            })
             .collect::<Vec<_>>();
         for thread_id in unconfirmed {
             self.agents_mut().unload_checks.remove(&thread_id);
@@ -234,7 +237,10 @@ impl App {
         let mut candidate_count = 0;
         let mut requests = Vec::new();
         for thread_id in thread_ids {
-            if thread_id == root || self.agents().get(&thread_id).is_none() {
+            if thread_id == root
+                || self.threads.side_threads.contains_key(&thread_id)
+                || self.agents().get(&thread_id).is_none()
+            {
                 continue;
             }
             if candidate_count >= AGENT_PICKER_MAX_THREADS {
@@ -409,7 +415,19 @@ impl App {
             if thread.can_accept_direct_input == Some(false) {
                 self.agents_mut().mark_parent_owned(thread_id);
             }
-            self.agents_mut().mark_subagent(thread_id);
+            if !self.threads.side_threads.contains_key(&thread_id) {
+                let parent_thread_id =
+                    super::loaded_threads::thread_spawn_parent_thread_id(&thread.source)
+                        .or_else(|| {
+                            thread
+                                .parent_thread_id
+                                .as_deref()
+                                .and_then(|id| ThreadId::from_string(id).ok())
+                        })
+                        .unwrap_or(root);
+                self.agents_mut()
+                    .set_parent_thread(thread_id, parent_thread_id);
+            }
             self.upsert_agent_picker_thread(thread_id, agent_nickname, agent_role, is_closed);
             self.agents_mut().set_agent_path(thread_id, agent_path);
             if status_unchanged {
@@ -476,12 +494,12 @@ impl App {
             }
             self.refresh_agent_picker_threads(app_server, root);
         }
+        let scope_root = self.current_conversation_root_thread_id();
+        let scoped_thread_ids = self
+            .agents()
+            .tracked_thread_ids_matching(|id| self.thread_in_conversation_scope(id, scope_root));
         if refresh_ok {
-            self.refresh_agent_picker_pending_jobs(
-                app_server,
-                root,
-                self.agents().tracked_thread_ids(),
-            );
+            self.refresh_agent_picker_pending_jobs(app_server, root, scoped_thread_ids.clone());
         }
 
         // Also syncs the active agent label and pending approvals before updating rows.
@@ -489,11 +507,7 @@ impl App {
             && refresh_ok
             && self.chat_widget.active_view_id() == Some(AGENT_PICKER_VIEW_ID)
         {
-            self.refresh_agent_picker_previews(
-                app_server,
-                root,
-                self.agents().tracked_thread_ids(),
-            );
+            self.refresh_agent_picker_previews(app_server, root, scoped_thread_ids);
         }
         self.chat_widget.request_redraw();
         pending_link.filter(|link| self.is_confirmed_sidebar_agent(root, link.agent))
@@ -536,7 +550,13 @@ impl App {
         selected: Option<usize>,
     ) -> SelectionViewParams {
         let mut initial_selected_idx = selected;
-        let pending_thread = self.agents().pending_approval_threads().next();
+        let scope_root = self.current_conversation_root_thread_id();
+        let pending_thread = self
+            .agents()
+            .pending_approval_threads_matching(|id| {
+                self.thread_in_conversation_scope(id, scope_root)
+            })
+            .next();
         let items = self.agent_picker_selection_items(|idx, thread_id| {
             if initial_selected_idx.is_none()
                 && pending_thread.or(self.active_thread_id()) == Some(thread_id)
@@ -547,9 +567,10 @@ impl App {
 
         SelectionViewParams {
             view_id: Some(AGENT_PICKER_VIEW_ID),
+            keymap_context: Some(crate::keymap::KeymapContext::Subagents),
             title: Some("Subagents".to_string()),
             subtitle: Some(AgentNavigationState::picker_subtitle()),
-            footer_hint: Some(agent_picker_hint(AgentPickerHint::Select)),
+            footer_hint: Some(agent_picker_hint(&self.keymap.list, &[])),
             key_actions: vec![
                 crate::bottom_pane::SelectionViewAction {
                     keys: vec![crate::key_hint::plain(KeyCode::Char('q'))],
@@ -575,17 +596,17 @@ impl App {
         &self,
         mut on_row: impl FnMut(usize, ThreadId),
     ) -> Vec<SelectionItem> {
-        let mut threads = self.agents().visible_threads();
-        if let Some(primary_idx) = threads
-            .iter()
-            .position(|(id, _)| self.root_thread_id() == Some(*id))
-        {
+        let scope_root = self.current_conversation_root_thread_id();
+        let mut threads = self
+            .agents()
+            .visible_threads_matching(|id| self.thread_in_conversation_scope(id, scope_root));
+        if let Some(primary_idx) = threads.iter().position(|(id, _)| scope_root == Some(*id)) {
             let primary = threads.remove(primary_idx);
             threads.insert(/*index*/ 0, primary);
         }
         threads.sort_by_key(|(id, _)| {
             (
-                self.root_thread_id() != Some(*id),
+                scope_root != Some(*id),
                 !self.agents().pending_approvals.contains(id),
             )
         });
@@ -595,8 +616,16 @@ impl App {
             .map(|(idx, (thread_id, entry))| {
                 on_row(idx, thread_id);
                 let id = thread_id;
-                let is_primary = self.root_thread_id() == Some(thread_id);
-                let name = agent_picker_row_name(thread_id, entry, is_primary);
+                let is_primary = scope_root == Some(thread_id);
+                let name = if is_primary && self.threads.side_threads.contains_key(&thread_id) {
+                    if entry.agent_nickname.is_some() || entry.agent_role.is_some() {
+                        agent_picker_row_name(thread_id, entry, /*is_primary*/ false)
+                    } else {
+                        "Side".to_string()
+                    }
+                } else {
+                    agent_picker_row_name(thread_id, entry, is_primary)
+                };
                 let name = if self.agents().pending_approvals.contains(&thread_id) {
                     format!("{name} (needs approval)")
                 } else {
@@ -633,6 +662,49 @@ impl App {
                     description.push(preview.clone());
                 }
                 let uuid = thread_id.to_string();
+                let mut row_actions = Vec::new();
+                if !is_primary {
+                    if !self.keymap.subagents.stop.is_empty() {
+                        let can_stop = entry.is_running && !entry.is_closed;
+                        row_actions.push(SelectionRowAction {
+                            id: "stop",
+                            keys: self.keymap.subagents.stop.clone(),
+                            hint: can_stop
+                                .then(|| {
+                                    self.keymap
+                                        .subagents
+                                        .primary_hint("stop", &self.keymap.subagents.stop)
+                                })
+                                .flatten(),
+                            label: "stop",
+                            action: can_stop.then(|| {
+                                Box::new(move |tx: &AppEventSender| {
+                                    tx.send(AppEvent::StopAgentThread(id));
+                                })
+                                    as crate::bottom_pane::SelectionAction
+                            }),
+                            disabled_hint: None,
+                            dismiss_on_trigger: false,
+                        });
+                    }
+                    if !self.keymap.subagents.close.is_empty() {
+                        row_actions.push(SelectionRowAction {
+                            id: "close",
+                            keys: self.keymap.subagents.close.clone(),
+                            hint: self
+                                .keymap
+                                .subagents
+                                .primary_hint("close", &self.keymap.subagents.close),
+                            label: "close agent",
+                            action: Some(Box::new(move |tx| {
+                                tx.send(AppEvent::CloseAgentThread(id));
+                            })),
+                            disabled_hint: None,
+                            dismiss_on_trigger: true,
+                        });
+                    }
+                }
+                let footer_hint = Some(agent_picker_hint(&self.keymap.list, &row_actions));
                 SelectionItem {
                     selection_key: Some(uuid.clone()),
                     name: name.clone(),
@@ -646,14 +718,8 @@ impl App {
                     actions: vec![Box::new(move |tx| {
                         tx.send(AppEvent::SelectAgentThread(id));
                     })],
-                    secondary_action: (!is_primary).then(|| SelectionSecondaryAction {
-                        keys: vec![
-                            crate::key_hint::plain(KeyCode::Char('x')),
-                            crate::key_hint::shift(KeyCode::Char('x')),
-                        ],
-                        action: Box::new(move |tx| tx.send(AppEvent::CloseAgentThread(id))),
-                        footer_hint: agent_picker_hint(AgentPickerHint::Close),
-                    }),
+                    row_actions,
+                    footer_hint,
                     dismiss_on_select: true,
                     search_value: Some(format!("{name} {uuid}")),
                     ..Default::default()
@@ -810,30 +876,33 @@ pub(super) fn agent_picker_row_name(
     )
 }
 
-enum AgentPickerHint {
-    Select,
-    Close,
-}
-
-fn agent_picker_hint(hint: AgentPickerHint) -> ratatui::text::Line<'static> {
-    let mut spans = vec![
-        crate::key_hint::plain(KeyCode::Enter).into(),
+fn agent_picker_hint(
+    list_keymap: &crate::keymap::ListKeymap,
+    row_actions: &[SelectionRowAction],
+) -> ratatui::text::Line<'static> {
+    let accept = list_keymap
+        .primary_hint(crate::keymap::ListAction::Accept)
+        .unwrap_or_else(|| crate::key_hint::plain(KeyCode::Enter).into());
+    let cancel = list_keymap
+        .primary_hint(crate::keymap::ListAction::Cancel)
+        .unwrap_or_else(|| crate::key_hint::plain(KeyCode::Esc).into());
+    let mut spans: Vec<ratatui::text::Span<'static>> = vec![
+        accept.into(),
         " select · ".into(),
         crate::key_hint::plain(KeyCode::Char('/')).into(),
         " search · ".into(),
     ];
-    if matches!(hint, AgentPickerHint::Close) {
-        spans.extend([
-            crate::key_hint::plain(KeyCode::Char('x')).into(),
-            " close agent · ".into(),
-        ]);
+    let action_spans = row_action_hint_spans(row_actions);
+    if !action_spans.is_empty() {
+        spans.extend(action_spans);
+        spans.push(" · ".into());
     }
     spans.extend([
         crate::key_hint::plain(KeyCode::Char('c')).into(),
         " close idle · ".into(),
         crate::key_hint::plain(KeyCode::Char('q')).into(),
         " hide inactive locally · ".into(),
-        crate::key_hint::plain(KeyCode::Esc).into(),
+        cancel.into(),
         " back".into(),
     ]);
     spans.into()

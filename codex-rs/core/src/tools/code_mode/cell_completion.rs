@@ -644,7 +644,8 @@ impl CellCompletion {
     }
 }
 
-/// Appends a bounded piece to the watcher's tail, keeping the newest `MAX_FRAGMENT_BYTES`.
+/// Appends a bounded piece to the watcher's tail, keeping the newest `MAX_FRAGMENT_BYTES`
+/// before publication enforces both the byte and token caps.
 fn append_tail(tail: &mut Vec<u8>, omitted: &mut usize, piece: &[u8], piece_omitted: usize) {
     if piece.is_empty() {
         *omitted = omitted.saturating_add(piece_omitted);

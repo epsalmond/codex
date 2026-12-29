@@ -77,6 +77,13 @@ impl LocalAgentControl {
     }
 }
 
+#[cfg(test)]
+impl super::LocalAgentRuntime {
+    pub(crate) fn initialize_execution_limit(&self, max_threads: usize) {
+        self.agent_execution_limiter.initialize(max_threads);
+    }
+}
+
 impl AgentExecutionLimiter {
     pub(super) fn initialize(&self, max_threads: usize) {
         let max_threads = *self.max_threads.get_or_init(|| max_threads);

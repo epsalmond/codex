@@ -106,6 +106,18 @@ pub struct ContextSettingsView {
     pub inherited_child_active_cap: Option<i64>,
 }
 
+/// Bounded policy and application-state readback, without usage observations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ContextSettingsSnapshot {
+    /// Monotonic revision published for the next uncaptured request boundary.
+    pub published_revision: u64,
+    /// Revision captured by the active request, if one has been captured in the current turn.
+    pub captured_revision: Option<u64>,
+    /// True when a newer revision is published than the currently captured request.
+    pub pending_next_request: bool,
+    pub policy: ContextSettingsView,
+}
+
 #[cfg(test)]
 #[path = "context_settings_tests.rs"]
 mod tests;

@@ -873,3 +873,52 @@ fn completed_wake_turn_replaces_the_earlier_answer() {
     assert_eq!(processor.final_message.as_deref(), Some("answer B"));
     assert!(processor.emit_final_message_on_shutdown);
 }
+
+struct ErrorWriter(std::io::ErrorKind);
+
+impl std::io::Write for ErrorWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(self.0, "synthetic sink error"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn human_output_ignores_broken_pipe_and_reports_other_sink_errors() {
+    let mut broken = plain_processor();
+    broken.output = crate::event_processor::ExecOutput::with_sinks(
+        Box::new(ErrorWriter(std::io::ErrorKind::BrokenPipe)),
+        Box::new(ErrorWriter(std::io::ErrorKind::BrokenPipe)),
+    );
+    broken.print_thread_started("thread-1");
+    broken.process_warning("heads up".to_string());
+    broken.process_server_notification(root_turn_completed(
+        "turn-1",
+        TurnStatus::Completed,
+        Some("done"),
+    ));
+    broken
+        .print_final_output(/*output*/ None)
+        .expect("broken pipe should succeed");
+
+    let mut failing = plain_processor();
+    failing.output = crate::event_processor::ExecOutput::with_sinks(
+        Box::new(std::io::sink()),
+        Box::new(ErrorWriter(std::io::ErrorKind::PermissionDenied)),
+    );
+    failing.print_thread_started("thread-1");
+    let err = failing
+        .print_final_output(/*output*/ None)
+        .expect_err("non-broken-pipe stderr error should fail");
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .expect("io error")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    // Reporting the failure onto a failing stderr must not panic.
+    crate::event_processor::report_final_output_error(&mut failing, &err);
+}

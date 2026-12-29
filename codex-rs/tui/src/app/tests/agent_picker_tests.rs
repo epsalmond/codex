@@ -1026,3 +1026,245 @@ async fn unloading_a_session_subagent_leaves_it_open_until_the_backend_says_clos
     app_server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer() -> Result<()> {
+    let (mut app, mut rx, _) = make_test_app_with_channels().await;
+    let root = ThreadId::from_u128(/*value*/ 30);
+    let running = ThreadId::from_u128(/*value*/ 31);
+    let idle = ThreadId::from_u128(/*value*/ 32);
+    let closed = ThreadId::from_u128(/*value*/ 33);
+    app.bind_task_root(root);
+    app.bind_thread_view(Some(running));
+    for (id, name, is_closed) in [
+        (root, None, false),
+        (running, Some("Runner"), false),
+        (idle, Some("Idle"), false),
+        (closed, Some("Closed"), true),
+    ] {
+        app.upsert_agent_picker_thread(
+            id,
+            name.map(str::to_string),
+            Some("worker".to_string()),
+            is_closed,
+        );
+    }
+    app.agents_mut().mark_running(running);
+
+    // Default bindings: active child advertises stop + close and dispatches `s` without dismissing.
+    let params = app.agent_picker_selection_view_params(/*selected*/ None);
+    app.chat_widget.show_selection_view(params);
+    insta::assert_snapshot!(
+        "agent_picker_active_stop_normal_width",
+        render_bottom_popup(&app.chat_widget, /*width*/ 96)
+    );
+    let narrow_active = render_bottom_popup(&app.chat_widget, /*width*/ 48);
+    let narrow_normalized = narrow_active
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        narrow_normalized.contains(
+            "enter select · / search · s stop · x close agent · c close idle · q hide inactive locally · esc back"
+        ),
+        "{narrow_active}"
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::StopAgentThread(id)) if id == running
+    ));
+    assert_eq!(
+        app.chat_widget.active_view_id(),
+        Some("agent-picker"),
+        "hard stop keeps the picker open for live status updates"
+    );
+
+    // Slash search types configured action keys as query text without dispatching.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('/')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+    assert!(rx.try_recv().is_err());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
+
+    // Main, idle, and closed rows never dispatch StopAgentThread; Main also rejects close.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Home)); // Main (idx 0)
+    assert_eq!(
+        app.chat_widget
+            .selected_index_for_present_view("agent-picker"),
+        Some(/*value*/ 0)
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+    assert!(rx.try_recv().is_err());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Down)); // Runner (idx 1)
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Down)); // Idle (idx 2)
+    assert_eq!(
+        app.chat_widget
+            .selected_index_for_present_view("agent-picker"),
+        Some(/*value*/ 2)
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    assert!(rx.try_recv().is_err());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Down)); // Closed (idx 3)
+    assert_eq!(
+        app.chat_widget
+            .selected_index_for_present_view("agent-picker"),
+        Some(/*value*/ 3)
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    assert!(rx.try_recv().is_err());
+
+    // Custom rebinding updates both dispatch and footer hints together; old defaults stop firing.
+    let custom_config: codex_config::types::TuiKeymap = toml::from_str(
+        r#"
+        [subagents]
+        stop = "f6"
+        close = "d"
+        "#,
+    )
+    .expect("valid custom subagents keymap");
+    let custom_keymap = crate::keymap::RuntimeKeymap::from_config(&custom_config)
+        .expect("custom subagents keymap resolves");
+    app.keymap = custom_keymap.clone();
+    app.chat_widget
+        .apply_keymap_update(custom_config, &custom_keymap);
+    let params = app.agent_picker_selection_view_params(Some(/*value*/ 1));
+    app.chat_widget.show_selection_view(params);
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(rendered.contains("f6 stop"), "{rendered}");
+    assert!(rendered.contains("d close agent"), "{rendered}");
+    assert!(!rendered.contains("s stop"), "{rendered}");
+    assert!(!rendered.contains("x close agent"), "{rendered}");
+
+    // Old defaults no longer fire.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+    assert!(rx.try_recv().is_err());
+
+    // Custom keys type normally in slash search without dispatching.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('/')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('d')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::F(6)));
+    assert!(rx.try_recv().is_err());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
+    assert_eq!(
+        app.chat_widget
+            .selected_index_for_present_view("agent-picker"),
+        Some(/*value*/ 2),
+        "searching 'd' matched Idle before exiting search"
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Up));
+
+    // Background refresh preserves selected row and custom hotkeys.
+    assert!(app.update_agent_picker_rows_if_present());
+    assert_eq!(
+        app.chat_widget
+            .selected_index_for_present_view("agent-picker"),
+        Some(/*value*/ 1)
+    );
+
+    // Custom stop and close dispatch on the active child.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::F(6)));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::StopAgentThread(id)) if id == running
+    ));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('d')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::CloseAgentThread(id)) if id == running
+    ));
+
+    // Explicit unbinding omits both hints and disables dispatch.
+    let unbound_config: codex_config::types::TuiKeymap = toml::from_str(
+        r#"
+        [subagents]
+        stop = []
+        close = []
+        "#,
+    )
+    .expect("valid unbound subagents keymap");
+    let unbound_keymap = crate::keymap::RuntimeKeymap::from_config(&unbound_config)
+        .expect("unbound subagents keymap resolves");
+    app.keymap = unbound_keymap.clone();
+    app.chat_widget
+        .apply_keymap_update(unbound_config, &unbound_keymap);
+    let params = app.agent_picker_selection_view_params(Some(/*value*/ 1));
+    app.chat_widget.show_selection_view(params);
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(!rendered.contains("stop"), "{rendered}");
+    assert!(!rendered.contains("close agent"), "{rendered}");
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+    assert!(rx.try_recv().is_err());
+
+    // Chord bindings in [tui.keymap.subagents] render chord hints and dispatch through KeyChordMatcher.
+    let chord_config: codex_config::types::TuiKeymap = toml::from_str(
+        r#"
+        [subagents]
+        stop = "ctrl-x s"
+        "#,
+    )
+    .expect("valid chord subagents keymap");
+    let chord_keymap = crate::keymap::RuntimeKeymap::from_config(&chord_config)
+        .expect("chord subagents keymap resolves");
+    app.keymap = chord_keymap.clone();
+    app.chat_widget
+        .apply_keymap_update(chord_config, &chord_keymap);
+    let params = app.agent_picker_selection_view_params(Some(/*value*/ 1));
+    app.chat_widget.show_selection_view(params);
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(rendered.contains("⌃x s stop"), "{rendered}");
+    let mut matcher = crate::keymap::KeyChordMatcher::default();
+    let contexts = app.chat_widget.keymap_contexts();
+    assert!(contexts.contains(crate::keymap::KeymapContext::Subagents));
+    assert!(matches!(
+        matcher.advance(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &app.keymap.chords,
+            contexts
+        ),
+        crate::keymap::KeyChordMatch::Pending(_)
+    ));
+    let crate::keymap::KeyChordMatch::Completed(dispatch) = matcher.advance(
+        KeyEvent::from(KeyCode::Char('s')),
+        &app.keymap.chords,
+        contexts,
+    ) else {
+        panic!("expected completed subagents chord");
+    };
+    app.chat_widget.handle_key_event(dispatch);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::StopAgentThread(id)) if id == running
+    ));
+
+    Ok(())
+}

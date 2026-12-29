@@ -275,19 +275,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: codex-rs -> target
-          key: fork-release-${{ matrix.target }}
-          # Only the branch run writes. A local-features-v* tag run (manual
-          # recovery) saved a 1.3-1.6 GB copy scoped to that tag, which no
-          # branch run could restore and which still counted against the 10 GB
-          # repo budget.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # Packaging steps after the build can fail; keep the compiled
-          # dependencies when they do.
-          cache-on-failure: true
-
       # Downloads and verifies the Codex-built rusty_v8 archive/binding for
       # this target, matching codex-update's --local build exactly.
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -300,6 +287,48 @@ jobs:
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
+
+      # Stage the verified rusty_v8 crate tarball from MODULE.bazel instead of
+      # letting Cargo clone ~2.8 GB of unused native V8/ICU git submodules into
+      # ~/.cargo/git. Guard on file presence so historical release_sha
+      # dispatches that predate the helper still work (and skip saving below).
+      - name: Stage rusty_v8 without native submodules
+        id: v8-source
+        shell: bash
+        run: |
+          if [[ -f "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py" ]]; then
+            python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
+            echo "staged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "staged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Keep steady-state repo cache usage comfortably under GitHub's 10 GB
+      # limit (~6.5 GB total across 4 active caches: fork-ci Linux + Windows,
+      # fork-release-validate, and fork-release x86_64):
+      # - x86_64-unknown-linux-gnu is the critical-path Linux release build
+      #   (~2.75 GB without rusty_v8 submodules; ~56 min warm vs ~68-83 min
+      #   cold).
+      # - aarch64-unknown-linux-gnu (ubuntu-22.04-arm) typically takes ~46-69
+      #   min cold vs ~56-83 min on x86_64, so omitting its ~2.7 GB target/
+      #   cache trades ~0-12 min on slower cold runs to stay comfortably under
+      #   the 10 GB repo cache budget.
+      # - aarch64-apple-darwin (macos-15) rarely acquires a hosted runner and
+      #   still finishes cold well inside the 6h limit.
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: codex-rs -> target
+          key: fork-release-${{ matrix.target }}
+          cache-bin: false
+          # Only the branch run writes (and only when rusty_v8 submodule
+          # staging ran). A local-features-v* tag run (manual recovery) saved a
+          # ref-scoped copy that no branch run could restore and that still
+          # counted against the 10 GB repo budget.
+          save-if: ${{ github.ref == 'refs/heads/main' && steps.v8-source.outputs.staged == 'true' }}
+          # Packaging steps after the build can fail; keep the compiled
+          # dependencies when they do.
+          cache-on-failure: true
 
       # The v8 crate's build script extracts RUSTY_V8_ARCHIVE to
       # target/<profile>/gn_out/obj/librusty_v8.a, outside its OUT_DIR.
@@ -442,6 +471,39 @@ jobs:
             package_args+=(--bwrap-bin target/release/bwrap)
           fi
           bash "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/fork-release-build.sh" package-archive "${package_args[@]}"
+
+      # Install the already-built archive into an isolated temp HOME/CODEX_HOME,
+      # verify its canonical package layout, start the managed daemon, check
+      # readiness and fork identity, and cleanly stop only the owned daemon.
+      - name: Smoke test installed daemon from archive
+        id: daemon-smoke
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SOURCE_VERSION: ${{ needs.prepare.outputs.source_version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          BUILD_REVISION: ${{ needs.prepare.outputs.build_revision }}
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          python3 "$GITHUB_WORKSPACE/fork-release-tools/.github/scripts/fork-release-daemon-smoke.py" \
+            --archive "codex-$target.tar.gz" \
+            --target "$target" \
+            --version "$SOURCE_VERSION" \
+            --release-tag "$RELEASE_TAG" \
+            --source-sha "$RELEASE_SHA" \
+            --build-revision "$BUILD_REVISION" \
+            --failure-log-dir "$RUNNER_TEMP/daemon-smoke-diagnostics-$target"
+
+      - name: Upload daemon smoke failure diagnostics
+        if: ${{ failure() && steps.daemon-smoke.outcome == 'failure' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: daemon-smoke-diagnostics-${{ matrix.target }}
+          path: ${{ runner.temp }}/daemon-smoke-diagnostics-${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:

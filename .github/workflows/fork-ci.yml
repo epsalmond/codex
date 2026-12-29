@@ -58,9 +58,10 @@ jobs:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
       # Smaller target dir and cache on standard runners (as upstream CI).
       CARGO_INCREMENTAL: "0"
-      # Far smaller than the workspace's `debug = "limited"` on disk while
-      # keeping file:line in backtraces.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Omit debuginfo for CI dev/test builds to shrink target/ and keep repo
+      # caches comfortably under GitHub's 10 GB budget (backtraces still keep
+      # symbol names).
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       # Pull requests and main pushes get Linux and Windows. The macOS entry
@@ -98,12 +99,21 @@ jobs:
       # DotSlash and just (for `just fmt-check`), CODEX_REPO_ROOT.
       - uses: ./.github/actions/setup-ci
 
-      # Preserve setup-ci's Dev Drive on Windows. Unix uses the existing cache
-      # location in the checkout; rust-cache follows the actual path below.
+      # setup-ci points CARGO_TARGET_DIR outside the checkout (`~/.cache/codex-ci`
+      # on Unix, `D:/cargo-target` on Windows). Swatinem/rust-cache joins its
+      # `workspaces:` target path relative to the workspace root
+      # (`path.join(root, target)`), so an absolute path cannot be passed there.
+      # Use `codex-rs/target` on every platform (still on the D: Dev Drive on
+      # hosted Windows runners) so rust-cache cleans, saves, and restores the
+      # exact target directory Cargo uses.
       - name: Use in-tree Cargo target dir
-        if: runner.os != 'Windows'
         shell: bash
-        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/codex-rs/target" >> "$GITHUB_ENV"
+        run: |
+          target_dir="$GITHUB_WORKSPACE/codex-rs/target"
+          if [[ "${{ runner.os }}" == Windows ]]; then
+            target_dir="${target_dir//\\//}"
+          fi
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
 
       # libcap-dev (via pkg-config) is required by codex-bwrap's build script.
       - name: Install Linux build dependencies
@@ -143,22 +153,31 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: codex-rs -> ${{ env.CARGO_TARGET_DIR }}
-          key: fork-ci-${{ matrix.target }}
-          # A PR's cache is readable only by that PR, yet each one is 1.4-1.7 GB
-          # per target, so a few open PRs exhausted the 10 GB repo budget and
-          # evicted the release caches. Only the base branch writes; PRs restore
-          # it (a base-branch cache is visible to its PRs).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # Save even when clippy/build fails, so a red push does not leave the
-          # next run cold.
-          cache-on-failure: true
-
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
+
+      # Stage the verified rusty_v8 crate tarball from MODULE.bazel instead of
+      # letting Cargo clone ~2.8 GB of unused native V8/ICU git submodules into
+      # ~/.cargo/git (which otherwise gets duplicated into every rust-cache
+      # archive and blows past the 10 GB repo cache budget).
+      - name: Stage rusty_v8 without native submodules
+        shell: bash
+        run: python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: codex-rs -> target
+          key: fork-ci-${{ matrix.target }}
+          cache-bin: false
+          # A PR's cache is readable only by that PR, and on-demand macOS runs
+          # are rare; only main's Linux and Windows jobs write so steady-state
+          # repo cache usage stays comfortably under the 10 GB budget. PRs
+          # restore main's cache (a base-branch cache is visible to its PRs).
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
+          # Save even when clippy/build fails, so a red push does not leave the
+          # next run cold.
+          cache-on-failure: true
 
       # Same fix as fork-release.yml: rust-cache prunes the extracted
       # native library while the restored fingerprint keeps v8's build script
@@ -185,6 +204,7 @@ jobs:
           bash .github/scripts/test_fork_release_metadata.sh
           bash .github/scripts/test_fork_release_artifacts.sh
           bash .github/scripts/test_fork_release_mac_recovery.sh
+          python3 .github/scripts/test_fork_release_daemon_smoke.py
           bash .github/scripts/test_fork_release_notes.sh
           bash .github/scripts/test_build_fork_deb.sh
           bash .github/scripts/test_render_brew_formula.sh
@@ -210,6 +230,23 @@ jobs:
       # Mirrors rust-ci-full.yml's clippy step (justfile `clippy` + -D warnings).
       - name: cargo clippy
         run: cargo clippy --workspace --exclude codex-voice-host --tests -- -D warnings
+
+      # Ordinary dev builds never compile `#[cfg(not(debug_assertions))]` code
+      # (such as the fork update path). Re-check workspace crates with debug
+      # assertions off while keeping external dependencies and build-overrides
+      # on the debug profile so Cargo reuses all dependency artifacts from the
+      # preceding clippy step (~0 MB cache growth; workspace .rmeta only).
+      - name: cargo clippy (release-only code paths)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo clippy \
+            --config 'profile.dev.debug-assertions=false' \
+            --config 'profile.dev.package."*".debug-assertions=true' \
+            --config 'profile.dev.package."*".overflow-checks=true' \
+            --config 'profile.dev.build-override.debug-assertions=true' \
+            --config 'profile.dev.build-override.overflow-checks=true' \
+            --workspace --exclude codex-voice-host --tests -- -D warnings
 
       # The binaries fork-release ships, in the dev profile. Their
       # release-profile build happens in fork-release.yml on push to

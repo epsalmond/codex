@@ -310,8 +310,10 @@ pub(crate) use list_selection_view::SELECTION_TOGGLE_UNAVAILABLE_PREFIX;
 pub(crate) use list_selection_view::SelectionAction;
 pub(crate) use list_selection_view::SelectionItem;
 pub(crate) use list_selection_view::SelectionKeyAction;
+pub(crate) use list_selection_view::SelectionRowAction;
 pub(crate) use list_selection_view::SelectionSecondaryAction;
 pub(crate) use list_selection_view::SelectionViewAction;
+pub(crate) use list_selection_view::row_action_hint_spans;
 
 struct DelayedApprovalRequest {
     request: ApprovalRequest,
@@ -826,10 +828,26 @@ impl BottomPane {
     pub(crate) fn status_elapsed(&self) -> Option<Duration> {
         self.is_task_running
             .then(|| self.status_timer.elapsed_at(Instant::now()))
+            .flatten()
     }
 
     pub(crate) fn reset_status_timer(&mut self, elapsed: Duration) {
         self.status_timer.reset(elapsed);
+    }
+
+    pub(crate) fn reset_status_timer_at(&mut self, elapsed: Option<Duration>, now: Instant) {
+        self.status_timer.reset_at(elapsed, now);
+    }
+
+    pub(crate) fn status_timer_snapshot(&self) -> crate::status_indicator_widget::StatusTimer {
+        self.status_timer
+    }
+
+    pub(crate) fn restore_status_timer(
+        &mut self,
+        timer: crate::status_indicator_widget::StatusTimer,
+    ) {
+        self.status_timer = timer;
     }
 
     pub(crate) fn set_status_timer_origin(&mut self, started_at: Option<Instant>) {
@@ -1728,6 +1746,21 @@ impl BottomPane {
             }) {
                 item.secondary_action = None;
             }
+            for row_action in &mut item.row_actions {
+                row_action.keys.retain(|key| {
+                    let (code, modifiers) = key.parts();
+                    self.keymap
+                        .list
+                        .action_for(KeyEvent::new(code, modifiers))
+                        .is_none()
+                });
+                if row_action.keys.is_empty() {
+                    row_action.action = None;
+                }
+            }
+            item.row_actions.retain(|row_action| {
+                !row_action.keys.is_empty() || row_action.disabled_hint.is_some()
+            });
         }
         if !params.allow_cancel {
             if params.footer_hint.is_none()
@@ -4041,7 +4074,10 @@ mod tests {
         pane.reset_status_timer(Duration::from_secs(/*secs*/ 42));
         pane.hide_status_indicator();
         pane.pause_status_timer_for_modal();
-        let paused = pane.status_timer.elapsed_at(Instant::now());
+        let paused = pane
+            .status_timer
+            .elapsed_at(Instant::now())
+            .expect("known elapsed duration");
         pane.ensure_status_indicator();
         assert_snapshot!(
             "status_timer_survives_hidden_row",
@@ -4050,17 +4086,23 @@ mod tests {
         assert_eq!(
             pane.status_timer
                 .elapsed_at(Instant::now() + Duration::from_secs(/*secs*/ 10)),
-            paused
+            Some(paused)
         );
         pane.resume_status_timer_after_modal();
         assert!(
             pane.status_timer
                 .elapsed_at(Instant::now() + Duration::from_secs(/*secs*/ 10))
+                .expect("known elapsed duration")
                 >= paused + Duration::from_secs(/*secs*/ 10)
         );
         pane.set_task_running(/*running*/ false);
         pane.set_task_running(/*running*/ true);
-        assert!(pane.status_timer.elapsed_at(Instant::now()) < paused);
+        assert!(
+            pane.status_timer
+                .elapsed_at(Instant::now())
+                .expect("known elapsed duration")
+                < paused
+        );
     }
 
     #[test]
@@ -4075,13 +4117,14 @@ mod tests {
         pane.reset_status_timer(Duration::ZERO);
         pane.ensure_status_indicator();
         let later = Instant::now() + Duration::from_secs(/*secs*/ 120);
-        assert_eq!(pane.status_timer.elapsed_at(later), Duration::ZERO);
+        assert_eq!(pane.status_timer.elapsed_at(later), Some(Duration::ZERO));
 
         pane.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(pane.no_modal_or_popup_active());
         assert!(
             pane.status_timer
                 .elapsed_at(Instant::now() + Duration::from_secs(/*secs*/ 10))
+                .expect("known elapsed duration")
                 >= Duration::from_secs(/*secs*/ 10)
         );
     }
