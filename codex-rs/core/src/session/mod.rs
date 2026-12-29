@@ -3486,6 +3486,11 @@ impl Session {
             && self
                 .services
                 .local_agent_runtime
+                .suspension_root()
+                .is_none()
+            && self
+                .services
+                .local_agent_runtime
                 .terminal_wake_assignment_for_turn(self.thread_id, &turn_context.sub_id)
                 .is_some();
         if !is_final(&status) && !interrupted_wake_attempt {

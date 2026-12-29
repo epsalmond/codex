@@ -871,7 +871,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     }
     let runtime = &sess.services.local_agent_runtime;
     let wakes_root = runtime.suspension_root() == Some(sess.thread_id)
-        && (sess.has_outstanding_durable_sleep() || sess.should_wake_on_agent_messages().await);
+        && (sess.has_outstanding_durable_sleep() || sess.agent_message_wakes_enabled().await);
     let startup_prewarm = {
         // Serialize closing admission with task reservation and final installation. Release
         // both locks before teardown, which aborts tasks and may itself request a wake.

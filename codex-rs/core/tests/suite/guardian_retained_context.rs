@@ -1323,6 +1323,10 @@ async fn retained_answers_cross_real_session_boundaries(
         .with_config(move |config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
             config.multi_agent_v2.preserve_fork_prefix = preserve_fork_prefix;
+            // Keeps the finished forked worker open for compaction checks and scripts
+            // exact SSE responses without wake-on-report root turns.
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             for feature in [
                 Feature::TokenBudget,
                 Feature::DefaultModeRequestUserInput,

@@ -62,6 +62,12 @@ async fn idle_eviction_preserves_worker_context_for_followup(
                 .features
                 .enable(Feature::MultiAgentV2DynamicTools)
                 .expect("enable worker access to client_echo");
+            if version == MultiAgentVersion::V2 {
+                // Reuses the finished V2 worker via `followup_task` and expects reports to stay
+                // queued without waking the root.
+                config.multi_agent_v2.typed_reports = false;
+                config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+            }
             config.multi_agent_v2.max_concurrent_threads_per_session = 2;
         })
         .with_model_info_override("gpt-5.6-sol", move |model| {

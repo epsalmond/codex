@@ -559,6 +559,21 @@ impl Session {
             drop(active);
             if shutting_down {
                 self.clear_taskless_turn(&reservation.turn_state).await;
+                self.emit_turn_abort_lifecycle(
+                    TurnAbortReason::Interrupted,
+                    turn_context.extension_data.as_ref(),
+                )
+                .await;
+                // A turn fenced by shutdown or suspension never started; requeue its mail
+                // without emitting `TurnAborted` or marking the session interrupted, so
+                // graceful suspension still records pending root wakes cleanly.
+                self.requeue_reserved_mail(&reservation).await;
+                self.abandon_root_turn_lifecycle(&turn_context.sub_id);
+                return if reservation.return_input_if_lost {
+                    TaskStartOutcome::Lost(input)
+                } else {
+                    TaskStartOutcome::Aborted
+                };
             }
             self.emit_turn_abort_lifecycle(
                 TurnAbortReason::Interrupted,

@@ -1285,6 +1285,36 @@ async fn exclusive_eviction_recheck_retains_live_registration_and_startup_pin(
 }
 
 #[tokio::test]
+async fn pin_owned_work_owner_allows_internal_sessions_hidden_from_manager_lookup() {
+    let mut config = test_config().await;
+    let temp_home = tempfile::tempdir().unwrap();
+    config.codex_home = temp_home.path().to_path_buf().try_into().unwrap();
+    config.cwd = temp_home.path().to_path_buf().try_into().unwrap();
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let mut options = StartThreadOptions::new(config);
+    options.session_source = Some(codex_protocol::protocol::SessionSource::Internal(
+        codex_protocol::protocol::InternalSessionSource::Guardian,
+    ));
+    let internal = manager.start_thread(options).await.unwrap();
+    assert!(manager.get_thread(internal.thread_id).await.is_err());
+
+    let pin = internal
+        .thread
+        .session
+        .services
+        .local_agent_runtime
+        .pin_owned_work_owner(&internal.thread.session)
+        .await
+        .expect("internal sessions must not fail residency pinning");
+    assert!(pin.is_none());
+}
+
+#[tokio::test]
 async fn waiting_wake_child_holding_ready_owned_completion_is_not_unloadable() {
     use crate::agent::control::WorkKind;
     use crate::session::async_completion::CompletionStatus;
