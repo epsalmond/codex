@@ -293,6 +293,10 @@ impl LocalAgentControl {
                     return false;
                 }
             }
+        } else if self.runtime.wake_mode_enabled() && matches!(status, AgentStatus::Interrupted) {
+            // Suspension can begin after `session/mod.rs` checks `suspension_root()` for
+            // `interrupted_wake_attempt`; do not emit a polling interruption report here.
+            return false;
         }
         // `communication` owns the message. Keep a second copy only when the
         // recorder will actually need it after parent delivery succeeds.
