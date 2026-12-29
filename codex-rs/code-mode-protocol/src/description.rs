@@ -39,7 +39,7 @@ const EXEC_DESCRIPTION_BODY_TEMPLATE: &str = r#"- Runs raw JavaScript -- no Node
 - `yield_time_ms` asks `exec` to yield early if the script is still running. Defaults to {{ default_exec_yield_time_ms }} ms.
 - `max_output_tokens` sets the token budget for direct `exec` results. Defaults to 10000 tokens.
 - `title` optionally supplies a short, human-readable display label for pending-work status views. Cell source is never used as a title.
-- `work_kind` optionally declares `"task"` (the default finite cell) or `"service"` (session-owned work excluded from exec drain). A service cell's nested commands remain finite unless separately declared services.
+- `work_kind` optionally declares `"task"` (the default) or `"service"`. Use `"task"` for finite work whose completion should wake you when automatic delivery is enabled. A `"service"` stays owned until session shutdown, can outlive the current assignment, and does not keep it or exec drain open; its exit may be recorded without waking you. If an event from a service should wake you, start a separate `"task"` that waits for the event and exits with the result (for example, run a tunnel as a `"service"` and the one-shot command waiting for an approval as a `"task"`). Each nested command has its own `work_kind` and defaults to `"task"` unless separately declared `"service"`.
 - When the JS code is fully evaluated, the isolate's lifetime ends and unawaited promises are silently discarded."#;
 const EXEC_HELPERS_TEMPLATE: &str = r#"- Global helpers:
 - `exit()`: Immediately ends the current script successfully (like an early return from the top level).
@@ -1150,6 +1150,32 @@ bar"
         assert!(description.contains("`audio(audioUrlOrItem:"));
         assert!(description.contains("`setTimeout(callback: () => void, delayMs?: number)`"));
         assert!(description.contains("`clearTimeout(timeoutId?: number)`"));
+    }
+
+    #[test]
+    fn exec_description_explains_work_kind_wake_and_nested_commands() {
+        let expected_line = r#"- `work_kind` optionally declares `"task"` (the default) or `"service"`. Use `"task"` for finite work whose completion should wake you when automatic delivery is enabled. A `"service"` stays owned until session shutdown, can outlive the current assignment, and does not keep it or exec drain open; its exit may be recorded without waking you. If an event from a service should wake you, start a separate `"task"` that waits for the event and exits with the result (for example, run a tunnel as a `"service"` and the one-shot command waiting for an approval as a `"task"`). Each nested command has its own `work_kind` and defaults to `"task"` unless separately declared `"service"`."#;
+        for automatic_delivery in [false, true] {
+            let (description, _) = super::build_exec_tool_description_and_definitions_with_delivery(
+                &[],
+                &[],
+                &BTreeMap::new(),
+                crate::DEFAULT_EXEC_YIELD_TIME_MS,
+                /*code_mode_only*/ false,
+                ImageDetailVisibility::Visible,
+                DeferredToolDiscovery::Catalog,
+                /*incremental_exec_enabled*/ false,
+                crate::ToolCatalogFormat::Legacy,
+                SchemaComposition::Legacy,
+                /*messages*/ None,
+                automatic_delivery,
+            );
+            let work_kind_line = description
+                .lines()
+                .find(|line| line.starts_with("- `work_kind`"))
+                .expect("exec description should document work_kind");
+            assert_eq!(work_kind_line, expected_line);
+        }
     }
 
     #[test]
