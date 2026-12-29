@@ -438,9 +438,13 @@ impl LocalAgentControl {
         result: CodexResult<T>,
     ) -> CodexResult<T> {
         let agent_id = thread.session.thread_id;
-        if result
-            .as_ref()
-            .is_err_and(|err| matches!(err.details(), CodexErrorDetails::InternalAgentDied))
+        // Root thread registration belongs to the host/caller (for example,
+        // `request_agent_tree_shutdown` after `suspend_turn_and_shutdown`); only dead
+        // subagents are removed by the local agent controller.
+        if thread.session_source.is_non_root_agent()
+            && result
+                .as_ref()
+                .is_err_and(|err| matches!(err.details(), CodexErrorDetails::InternalAgentDied))
         {
             let _ = state.remove_thread_if_matches(&agent_id, thread).await;
             let threads = state.threads.read().await;

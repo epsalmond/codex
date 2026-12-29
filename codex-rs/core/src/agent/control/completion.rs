@@ -222,7 +222,10 @@ impl LocalAgentControl {
         // receipt whether it is in wake mode. The root is exempt from the capacity check a
         // triggered send adds. Non-root parents keep `wait_agent`.
         let mut trigger_turn = parent_agent_path.is_root();
-        if self.runtime.wake_mode_enabled() {
+        // During graceful tree suspension, deliver synchronously while the child still holds
+        // tree membership so results reach a loaded parent before `wait_for_children` closes
+        // its queue or land in `runtime.mailboxes` for `save_results_after_eviction`.
+        if self.runtime.wake_mode_enabled() && self.runtime.suspension_root().is_none() {
             match self
                 .runtime
                 .terminal_wake_assignment_for_turn(outcome.thread_id, &outcome.turn_id)
