@@ -76,6 +76,9 @@ fn configure_priority_role(config: &mut Config) {
             .enable(feature)
             .expect("test config should allow feature update");
     }
+    // Both tests reuse finished workers without root/parent wake turns.
+    config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
+    config.multi_agent_v2.typed_reports = false;
     config.model_provider.request_max_retries = Some(0);
     config.model_provider.stream_max_retries = Some(0);
     let role_path = config.codex_home.join("priority-worker.toml");
@@ -173,7 +176,6 @@ async fn root_service_tier_change_updates_existing_subagent(
         .with_model("gpt-5.6-sol")
         .with_config(move |config| {
             config.service_tier = initial_service_tier_owned;
-            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
             configure_priority_role(config);
         });
     let test = builder.build_with_auto_env(&server).await?;

@@ -111,6 +111,8 @@ async fn queued_mail_and_cancelled_eviction_keep_worker_ownership() -> Result<()
             config.features.enable(Feature::Collab).unwrap();
             config.features.enable(Feature::MultiAgentV2).unwrap();
             config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+            // Reuses the finished worker via `followup_task`: the typed-reports opt-out path.
+            config.multi_agent_v2.typed_reports = false;
             config.multi_agent_v2.max_concurrent_threads_per_session = 2;
         })
         .build_with_auto_env(&server)
