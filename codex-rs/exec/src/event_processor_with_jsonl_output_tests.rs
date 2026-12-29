@@ -415,3 +415,55 @@ fn completed_wake_turn_replaces_the_earlier_answer() {
     assert_eq!(turn_completed_events, 2);
     assert_eq!(processor.final_message(), Some("answer B"));
 }
+
+struct ErrorWriter(std::io::ErrorKind);
+
+impl std::io::Write for ErrorWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(self.0, "synthetic sink error"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn json_output_ignores_broken_pipe_and_reports_other_sink_errors() {
+    let tempdir = tempdir().expect("create tempdir");
+    let output_path = tempdir.path().join("last-message.txt");
+    let mut broken = EventProcessorWithJsonOutput::new(Some(output_path.clone()));
+    broken.output = crate::event_processor::ExecOutput::with_sinks(
+        Box::new(ErrorWriter(std::io::ErrorKind::BrokenPipe)),
+        Box::new(ErrorWriter(std::io::ErrorKind::BrokenPipe)),
+    );
+    broken.print_thread_started("thread-1");
+    broken.process_server_notification(root_turn_completed(
+        "turn-1",
+        TurnStatus::Completed,
+        Some("done"),
+    ));
+    let bound = BoundOutput::open(&output_path).expect("bind output");
+    EventProcessor::print_final_output(&mut broken, Some(bound))
+        .expect("broken pipe on stdout/stderr should succeed");
+    assert_eq!(
+        std::fs::read_to_string(&output_path).expect("read last message"),
+        "done"
+    );
+
+    let mut failing = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
+    failing.output = crate::event_processor::ExecOutput::with_sinks(
+        Box::new(ErrorWriter(std::io::ErrorKind::PermissionDenied)),
+        Box::new(ErrorWriter(std::io::ErrorKind::BrokenPipe)),
+    );
+    failing.print_thread_started("thread-1");
+    let err = EventProcessor::print_final_output(&mut failing, /*output*/ None)
+        .expect_err("non-broken-pipe stdout error should fail");
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .expect("io error")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    crate::event_processor::report_final_output_error(&mut failing, &err);
+}

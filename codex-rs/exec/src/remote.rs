@@ -296,7 +296,12 @@ async fn run_turn(
     #[cfg(unix)]
     let interrupt_output = processor.output().enable_interrupts()?;
     processor.print_thread_started(&thread.id);
-    approval_warning::warn_if_human_approval(policy, reviewer, /*flags_supported*/ false);
+    approval_warning::warn_if_human_approval(
+        processor.output(),
+        policy,
+        reviewer,
+        /*flags_supported*/ false,
+    );
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {

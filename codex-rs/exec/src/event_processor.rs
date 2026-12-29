@@ -1,4 +1,5 @@
 use anyhow::Context;
+use std::borrow::Cow;
 use std::future::Future;
 use std::io;
 use std::io::Write;
@@ -62,15 +63,58 @@ pub(crate) async fn print_final_output_before_cleanup<T>(
     (output_result, cleanup_result)
 }
 
+/// Writes a line to stderr, treating a broken pipe as a benign early consumer exit.
+pub(crate) fn write_stderr_line(args: std::fmt::Arguments<'_>) -> io::Result<()> {
+    ignore_broken_pipe(writeln!(io::stderr().lock(), "{args}"))
+}
+
+/// Best-effort stderr write for fatal diagnostics before exiting non-zero, so writing to a
+/// broken or unusable stderr never turns an error exit into a panic.
+pub(crate) fn write_stderr_ignore_error(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{args}");
+}
+
+fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+#[derive(Default)]
+enum OutputSink {
+    #[default]
+    Stdio,
+    #[cfg(unix)]
+    Interruptible(StreamWriter),
+    #[cfg(test)]
+    Custom {
+        stdout: Box<dyn Write + Send>,
+        stderr: Box<dyn Write + Send>,
+    },
+}
+
 /// Unix runs keep blocking stream writes off the turn loop so cancellation
 /// can interrupt the wait even when the reader stops draining output.
 #[derive(Default)]
 pub(crate) struct ExecOutput {
-    #[cfg(unix)]
-    writer: Option<StreamWriter>,
+    sink: OutputSink,
+    stdout_broken_pipe: bool,
+    stderr_broken_pipe: bool,
+    first_error: Option<io::Error>,
 }
 
 impl ExecOutput {
+    #[cfg(test)]
+    pub(crate) fn with_sinks(stdout: Box<dyn Write + Send>, stderr: Box<dyn Write + Send>) -> Self {
+        Self {
+            sink: OutputSink::Custom { stdout, stderr },
+            stdout_broken_pipe: false,
+            stderr_broken_pipe: false,
+            first_error: None,
+        }
+    }
+
     pub(crate) fn handle_last_message(
         &mut self,
         last_agent_message: Option<&str>,
@@ -78,14 +122,15 @@ impl ExecOutput {
         file: BoundOutput,
     ) -> anyhow::Result<()> {
         let message = last_agent_message.unwrap_or_default();
-        #[cfg(unix)]
-        let result = if let Some(writer) = &mut self.writer {
-            writer.write(OutputWrite::LastMessage(file, message.to_owned()))
-        } else {
-            file.write(message.as_bytes())
+        let result = match &mut self.sink {
+            #[cfg(unix)]
+            OutputSink::Interruptible(writer) => {
+                writer.write(OutputWrite::LastMessage(file, message.to_owned()))
+            }
+            OutputSink::Stdio => file.write(message.as_bytes()),
+            #[cfg(test)]
+            OutputSink::Custom { .. } => file.write(message.as_bytes()),
         };
-        #[cfg(not(unix))]
-        let result = file.write(message.as_bytes());
         result.with_context(|| format!("Failed to write last message file {path:?}"))?;
         if last_agent_message.is_none() {
             self.try_stderr(format_args!(
@@ -125,7 +170,7 @@ impl ExecOutput {
                     }
                 }
             })?;
-        self.writer = Some(StreamWriter {
+        self.sink = OutputSink::Interruptible(StreamWriter {
             writes,
             status,
             drain_budget: None,
@@ -134,52 +179,88 @@ impl ExecOutput {
         Ok(wake)
     }
 
-    #[allow(clippy::print_stdout)]
     pub(crate) fn stdout(&mut self, line: String) {
-        #[cfg(unix)]
-        if let Some(writer) = &mut self.writer {
-            writer
-                .write(OutputWrite::Stdout(line))
-                .unwrap_or_else(|err| panic!("failed to write exec stdout: {err}"));
-            return;
+        if let Err(err) = self.write_stdout_cow(Cow::Owned(line)) {
+            self.record_error(err);
         }
-        println!("{line}");
     }
 
     pub(crate) fn stderr(&mut self, args: std::fmt::Arguments<'_>) {
-        #[cfg(unix)]
-        if let Some(writer) = &mut self.writer {
-            writer
-                .write(OutputWrite::Stderr(args.to_string()))
-                .unwrap_or_else(|err| panic!("failed to write exec stderr: {err}"));
-            return;
+        if let Err(err) = self.try_stderr(args) {
+            self.record_error(err);
         }
-        eprintln!("{args}");
     }
 
-    /// Writes one stdout line and reports a failed write instead of panicking, so final output
-    /// to a closed pipe does not skip teardown.
+    /// Writes one stdout line and reports a non-broken-pipe failure instead of panicking.
     pub(crate) fn try_stdout(&mut self, line: &str) -> io::Result<()> {
-        #[cfg(unix)]
-        if let Some(writer) = &mut self.writer {
-            return writer.write(OutputWrite::Stdout(line.to_owned()));
-        }
-        writeln!(io::stdout().lock(), "{line}")
+        self.write_stdout_cow(Cow::Borrowed(line))
     }
 
-    /// Writes one stderr line and reports a failed write instead of panicking.
-    pub(crate) fn try_stderr(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
-        #[cfg(unix)]
-        if let Some(writer) = &mut self.writer {
-            return writer.write(OutputWrite::Stderr(args.to_string()));
+    fn write_stdout_cow(&mut self, line: Cow<'_, str>) -> io::Result<()> {
+        if self.stdout_broken_pipe {
+            return Ok(());
         }
-        writeln!(io::stderr().lock(), "{args}")
+        let result = match &mut self.sink {
+            OutputSink::Stdio => writeln!(io::stdout().lock(), "{line}"),
+            #[cfg(unix)]
+            OutputSink::Interruptible(writer) => {
+                writer.write(OutputWrite::Stdout(line.into_owned()))
+            }
+            #[cfg(test)]
+            OutputSink::Custom { stdout, .. } => writeln!(stdout, "{line}"),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.stdout_broken_pipe = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Writes one stderr line and reports a non-broken-pipe failure instead of panicking.
+    pub(crate) fn try_stderr(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        if self.stderr_broken_pipe {
+            return Ok(());
+        }
+        let result = match &mut self.sink {
+            OutputSink::Stdio => writeln!(io::stderr().lock(), "{args}"),
+            #[cfg(unix)]
+            OutputSink::Interruptible(writer) => {
+                writer.write(OutputWrite::Stderr(args.to_string()))
+            }
+            #[cfg(test)]
+            OutputSink::Custom { stderr, .. } => writeln!(stderr, "{args}"),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.stderr_broken_pipe = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn record_error(&mut self, err: io::Error) {
+        if self.first_error.is_none() {
+            self.first_error = Some(err);
+        }
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<io::Error> {
+        self.first_error.take()
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.first_error.is_some()
     }
 
     pub(crate) fn truncated(&self) -> bool {
         #[cfg(unix)]
         {
-            self.writer.as_ref().is_some_and(|writer| writer.truncated)
+            matches!(&self.sink, OutputSink::Interruptible(writer) if writer.truncated)
         }
         #[cfg(not(unix))]
         false
@@ -279,5 +360,84 @@ impl StreamWriter {
                 Err(RecvTimeoutError::Disconnected) => panic!("exec output writer exited"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    struct FailingWriter {
+        kind: io::ErrorKind,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl FailingWriter {
+        fn boxed(kind: io::ErrorKind) -> (Box<dyn Write + Send>, Arc<AtomicUsize>) {
+            let writes = Arc::new(AtomicUsize::new(0));
+            (
+                Box::new(Self {
+                    kind,
+                    writes: Arc::clone(&writes),
+                }),
+                writes,
+            )
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::new(self.kind, "synthetic write failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn broken_pipe_on_stdout_and_stderr_is_normalized_and_latched() {
+        let (stdout, stdout_writes) = FailingWriter::boxed(io::ErrorKind::BrokenPipe);
+        let (stderr, stderr_writes) = FailingWriter::boxed(io::ErrorKind::BrokenPipe);
+        let mut output = ExecOutput::with_sinks(stdout, stderr);
+
+        output.stdout("first".to_string());
+        output.stdout("second".to_string());
+        output.try_stdout("third").expect("broken pipe is ok");
+        output.stderr(format_args!("err1"));
+        output.stderr(format_args!("err2"));
+        output
+            .try_stderr(format_args!("err3"))
+            .expect("broken pipe is ok");
+
+        assert!(!output.has_error());
+        assert!(output.take_error().is_none());
+        assert_eq!(stdout_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(stderr_writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn non_broken_pipe_errors_are_recorded_without_panicking() {
+        let (stdout, _) = FailingWriter::boxed(io::ErrorKind::PermissionDenied);
+        let (stderr, _) = FailingWriter::boxed(io::ErrorKind::WriteZero);
+        let mut output = ExecOutput::with_sinks(stdout, stderr);
+
+        output.stdout("line".to_string());
+        output.stderr(format_args!("err"));
+
+        assert!(output.has_error());
+        let recorded = output.take_error().expect("first error recorded");
+        assert_eq!(recorded.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!output.has_error());
+
+        let direct = output
+            .try_stderr(format_args!("still fails"))
+            .expect_err("non-broken-pipe error must propagate");
+        assert_eq!(direct.kind(), io::ErrorKind::WriteZero);
     }
 }
