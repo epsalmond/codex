@@ -8,8 +8,8 @@ use codex_protocol::context_settings as core;
 use serde::Deserialize;
 use serde::Serialize;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(tag = "type", rename_all = "camelCase", export_to = "v2/")]
 pub enum ThreadShakeThreshold {
     Off,
@@ -21,6 +21,28 @@ pub enum ThreadShakeThreshold {
         #[ts(type = "number")]
         tokens: i64,
     },
+}
+
+impl<'de> Deserialize<'de> for ThreadShakeThreshold {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Serde ignores extra fields on unit variants of internally tagged enums;
+        // empty struct variants enforce `deny_unknown_fields` on every variant.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+        enum Wire {
+            Off {},
+            Percent { percent: i64 },
+            Tokens { tokens: i64 },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Off {} => Self::Off,
+            Wire::Percent { percent } => Self::Percent { percent },
+            Wire::Tokens { tokens } => Self::Tokens { tokens },
+        })
+    }
 }
 
 impl From<ThreadShakeThreshold> for core::ShakeThreshold {
@@ -43,8 +65,8 @@ impl From<core::ShakeThreshold> for ThreadShakeThreshold {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(tag = "type", rename_all = "camelCase", export_to = "v2/")]
 pub enum ThreadCompactionThreshold {
     ModelDefault,
@@ -52,6 +74,26 @@ pub enum ThreadCompactionThreshold {
         #[ts(type = "number")]
         tokens: i64,
     },
+}
+
+impl<'de> Deserialize<'de> for ThreadCompactionThreshold {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Serde ignores extra fields on unit variants of internally tagged enums;
+        // empty struct variants enforce `deny_unknown_fields` on every variant.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+        enum Wire {
+            ModelDefault {},
+            Tokens { tokens: i64 },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::ModelDefault {} => Self::ModelDefault,
+            Wire::Tokens { tokens } => Self::Tokens { tokens },
+        })
+    }
 }
 
 impl From<ThreadCompactionThreshold> for core::CompactionThreshold {
@@ -130,14 +172,36 @@ impl From<core::ContextSettingsOverrides> for ThreadContextSettingsOverrides {
 }
 
 /// Sparse patch or named reset applied to automatic context settings for future requests.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(tag = "type", rename_all = "camelCase", export_to = "v2/")]
 pub enum ThreadContextSettingsUpdate {
     Patch {
         overrides: ThreadContextSettingsOverrides,
     },
     Reset,
+}
+
+impl<'de> Deserialize<'de> for ThreadContextSettingsUpdate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Serde ignores extra fields on unit variants of internally tagged enums;
+        // empty struct variants enforce `deny_unknown_fields` on every variant.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+        enum Wire {
+            Patch {
+                overrides: ThreadContextSettingsOverrides,
+            },
+            Reset {},
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Patch { overrides } => Self::Patch { overrides },
+            Wire::Reset {} => Self::Reset,
+        })
+    }
 }
 
 impl From<ThreadContextSettingsUpdate> for core::ContextSettingsUpdate {
@@ -266,4 +330,81 @@ pub struct ThreadContextSettingsReadResponse {
     pub applies_at: String,
     pub snapshot: ThreadContextSettingsSnapshot,
     pub usage: Option<ThreadContextUsage>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tagged_context_settings_inputs_reject_unknown_fields() {
+        assert!(
+            serde_json::from_value::<ThreadShakeThreshold>(json!({
+                "type": "off",
+                "extra": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ThreadShakeThreshold>(json!({
+                "type": "percent",
+                "percent": 50,
+                "extra": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ThreadCompactionThreshold>(json!({
+                "type": "modelDefault",
+                "extra": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ThreadCompactionThreshold>(json!({
+                "type": "tokens",
+                "tokens": 50_000,
+                "extra": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ThreadContextSettingsUpdate>(json!({
+                "type": "reset",
+                "overrides": { "shakeColdResume": false }
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::from_value::<ThreadShakeThreshold>(json!({ "type": "off" }))
+                .expect("valid off threshold"),
+            ThreadShakeThreshold::Off
+        );
+        assert_eq!(
+            serde_json::from_value::<ThreadCompactionThreshold>(json!({ "type": "modelDefault" }))
+                .expect("valid modelDefault threshold"),
+            ThreadCompactionThreshold::ModelDefault
+        );
+        assert_eq!(
+            serde_json::from_value::<ThreadContextSettingsUpdate>(json!({ "type": "reset" }))
+                .expect("valid reset update"),
+            ThreadContextSettingsUpdate::Reset
+        );
+        assert!(
+            serde_json::from_value::<ThreadContextSettingsUpdate>(json!({
+                "type": "patch",
+                "overrides": { "shakeThreshold": { "type": "off", "extra": 1 } }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ThreadContextSettingsUpdate>(json!({
+                "type": "patch",
+                "overrides": {},
+                "extra": 1
+            }))
+            .is_err()
+        );
+    }
 }

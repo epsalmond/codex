@@ -57,13 +57,51 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+// Input-specific tagged enums reject unknown fields strictly without changing
+// the persisted `codex_protocol::context_settings` rollout types. Empty struct
+// variants are required because serde ignores extra fields on unit variants of
+// internally tagged enums.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum ShakeThresholdArg {
+    Off {},
+    Percent { percent: i64 },
+    Tokens { tokens: i64 },
+}
+
+impl From<ShakeThresholdArg> for ShakeThreshold {
+    fn from(value: ShakeThresholdArg) -> Self {
+        match value {
+            ShakeThresholdArg::Off {} => Self::Off,
+            ShakeThresholdArg::Percent { percent } => Self::Percent { percent },
+            ShakeThresholdArg::Tokens { tokens } => Self::Tokens { tokens },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum CompactionThresholdArg {
+    ModelDefault {},
+    Tokens { tokens: i64 },
+}
+
+impl From<CompactionThresholdArg> for CompactionThreshold {
+    fn from(value: CompactionThresholdArg) -> Self {
+        match value {
+            CompactionThresholdArg::ModelDefault {} => Self::ModelDefault,
+            CompactionThresholdArg::Tokens { tokens } => Self::Tokens { tokens },
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateContextSettingsArgs {
     #[serde(default, deserialize_with = "present")]
     reset: Option<bool>,
     #[serde(default, deserialize_with = "present")]
-    shake_threshold: Option<ShakeThreshold>,
+    shake_threshold: Option<ShakeThresholdArg>,
     #[serde(default, deserialize_with = "present")]
     shake_cold_resume: Option<bool>,
     #[serde(default, deserialize_with = "present")]
@@ -71,7 +109,7 @@ struct UpdateContextSettingsArgs {
     #[serde(default, deserialize_with = "present")]
     shake_min_savings_tokens: Option<i64>,
     #[serde(default, deserialize_with = "present")]
-    compaction_threshold: Option<CompactionThreshold>,
+    compaction_threshold: Option<CompactionThresholdArg>,
     #[serde(default, deserialize_with = "present")]
     compaction_scope: Option<AutoCompactTokenLimitScope>,
     #[serde(default, deserialize_with = "present")]
@@ -85,11 +123,11 @@ struct UpdateContextSettingsArgs {
 impl UpdateContextSettingsArgs {
     fn into_update(self) -> Result<ContextSettingsUpdate, FunctionCallError> {
         let overrides = ContextSettingsOverrides {
-            shake_threshold: self.shake_threshold,
+            shake_threshold: self.shake_threshold.map(Into::into),
             shake_cold_resume: self.shake_cold_resume,
             shake_min_elidable_percent: self.shake_min_elidable_percent,
             shake_min_savings_tokens: self.shake_min_savings_tokens,
-            compaction_threshold: self.compaction_threshold,
+            compaction_threshold: self.compaction_threshold.map(Into::into),
             compaction_scope: self.compaction_scope,
             post_turn_compaction_percent: self.post_turn_compaction_percent,
             child_reduction_enabled: self.child_reduction_enabled,
@@ -139,10 +177,13 @@ impl BoundedContextSettingsOutput {
     ) -> Self {
         truncate_utf8_in_place(&mut snapshot.policy.model, MAX_IDENTIFIER_BYTES);
         truncate_utf8_in_place(&mut snapshot.policy.model_provider_id, MAX_IDENTIFIER_BYTES);
-        if let Some(usage) = &mut usage
-            && let Some(model) = &mut usage.selected_model
-        {
-            truncate_utf8_in_place(model, MAX_IDENTIFIER_BYTES);
+        if let Some(usage) = &mut usage {
+            // The sealed-item boundary and internal prepared floor are non-model metadata.
+            usage.shake_watermark = None;
+            usage.prepared_request_tokens = None;
+            if let Some(model) = &mut usage.selected_model {
+                truncate_utf8_in_place(model, MAX_IDENTIFIER_BYTES);
+            }
         }
         let payload = ContextSettingsToolPayload {
             applies_at: APPLIES_AT_NEXT_UNCAPTURED_REQUEST,

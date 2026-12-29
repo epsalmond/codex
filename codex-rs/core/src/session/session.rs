@@ -646,6 +646,12 @@ impl SessionConfiguration {
 pub(crate) struct SessionSettingsCommit {
     pub(crate) configuration: SessionConfiguration,
     pub(crate) snapshot: ThreadSettingsSnapshot,
+    /// Effective context settings view published directly into the active turn's next step,
+    /// when a running turn was updated atomically with this commit.
+    pub(crate) published_context_view:
+        Option<Arc<codex_protocol::context_settings::ContextSettingsView>>,
+    /// Active turn's last captured context-settings revision observed under the commit lock.
+    pub(crate) published_captured_revision: Option<u64>,
     /// Receipt for the host's local acceptance of this commit, when applicable.
     pub(crate) host_acceptance: Option<Shared<BoxFuture<'static, Result<(), String>>>>,
 }

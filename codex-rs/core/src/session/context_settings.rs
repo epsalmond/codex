@@ -539,6 +539,25 @@ impl super::session::Session {
             .await
     }
 
+    async fn resolve_context_settings_view_for_configuration(
+        &self,
+        configuration: &super::SessionConfiguration,
+    ) -> ContextSettingsView {
+        let mut overrides = configuration.model_info_overrides.clone();
+        overrides.auto_compact_token_limit = None;
+        let model = configuration
+            .step_settings
+            .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
+            .await;
+        resolve(
+            &configuration.original_config_do_not_use,
+            &configuration.context_settings,
+            &model,
+            ContextSettingsTarget::from(&configuration.session_source),
+        )
+        .1
+    }
+
     /// Reads the current policy alongside an explicit in-flight step revision when called
     /// from a tool invocation on an active request.
     pub(crate) async fn context_settings_snapshot_for_step(
@@ -572,26 +591,14 @@ impl super::session::Session {
                 policy,
             };
         }
-        let (configuration, published_revision) = {
+        let configuration = {
             let state = self.state.lock().await;
-            (
-                state.session_configuration.clone(),
-                state.session_configuration.context_settings_revision,
-            )
+            state.session_configuration.clone()
         };
-        let mut overrides = configuration.model_info_overrides.clone();
-        overrides.auto_compact_token_limit = None;
-        let model = configuration
-            .step_settings
-            .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
+        let published_revision = configuration.context_settings_revision;
+        let policy = self
+            .resolve_context_settings_view_for_configuration(&configuration)
             .await;
-        let policy = resolve(
-            &configuration.original_config_do_not_use,
-            &configuration.context_settings,
-            &model,
-            ContextSettingsTarget::from(&configuration.session_source),
-        )
-        .1;
         ContextSettingsSnapshot {
             published_revision,
             captured_revision: explicit_captured_revision,
@@ -620,9 +627,22 @@ impl super::session::Session {
         .await?;
         super::thread_settings::emit_applied(self, super::new_submission_id(), commit.snapshot)
             .await;
-        Ok(self
-            .context_settings_snapshot_for_step(captured_revision)
-            .await)
+        let published_revision = commit.configuration.context_settings_revision;
+        let captured_revision = captured_revision.or(commit.published_captured_revision);
+        let policy = match commit.published_context_view {
+            Some(policy) => policy.as_ref().clone(),
+            None => {
+                self.resolve_context_settings_view_for_configuration(&commit.configuration)
+                    .await
+            }
+        };
+        Ok(ContextSettingsSnapshot {
+            published_revision,
+            captured_revision,
+            pending_next_request: captured_revision
+                .is_some_and(|captured| captured != published_revision),
+            policy,
+        })
     }
 }
 

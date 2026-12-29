@@ -22223,6 +22223,7 @@
     "ThreadCompactionThreshold": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -22239,6 +22240,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "tokens": {
               "format": "int64",
@@ -22460,6 +22462,7 @@
       "description": "Sparse patch or named reset applied to automatic context settings for future requests.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "overrides": {
               "$ref": "#/definitions/ThreadContextSettingsOverrides"
@@ -22480,6 +22483,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -26482,6 +26486,7 @@
     "ThreadShakeThreshold": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -26498,6 +26503,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "percent": {
               "format": "int64",
@@ -26519,6 +26525,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "tokens": {
               "format": "int64",

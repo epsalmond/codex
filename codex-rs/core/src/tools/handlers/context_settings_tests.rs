@@ -185,6 +185,12 @@ async fn self_read_update_reset_tracks_pending_revision_and_preserves_usage_snap
     );
     assert_eq!(updated["usage"]["observed_at"], json!(1_700_000_010));
     assert_eq!(updated["usage"]["selected_model"], json!("earlier-model"));
+    assert_eq!(updated["usage"].get("prepared_request_tokens"), None);
+    assert!(
+        updated["usage"]
+            .get("shake_watermark")
+            .is_none_or(Value::is_null)
+    );
     assert_eq!(
         session.context_usage_snapshot().await,
         Some(existing_usage.clone())
@@ -273,6 +279,12 @@ async fn self_tools_reject_unknown_null_conflicting_and_out_of_range_without_par
         json!({"cache_ttl": "5m"}),
         json!({"shake_cold_resume": null}),
         json!({"compaction_threshold": {"type": "off"}}),
+        json!({"shake_threshold": {"type": "off", "extra": 1}}),
+        json!({"shake_cold_resume": false, "shake_threshold": {"type": "off", "extra": 1}}),
+        json!({"shake_threshold": {"type": "percent", "percent": 50, "extra": 1}}),
+        json!({"compaction_threshold": {"type": "modelDefault", "extra": 1}}),
+        json!({"shake_cold_resume": false, "compaction_threshold": {"type": "modelDefault", "extra": 1}}),
+        json!({"compaction_threshold": {"type": "tokens", "tokens": 50000, "extra": 1}}),
         // Multi-field payload where one field is valid and another is invalid must commit neither.
         json!({
             "shake_cold_resume": false,

@@ -5958,6 +5958,7 @@ class ThreadCompactStartResponse(BaseModel):
 
 class ModelDefaultThreadCompactionThreshold(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     type: Annotated[
@@ -5967,6 +5968,7 @@ class ModelDefaultThreadCompactionThreshold(BaseModel):
 
 class TokensThreadCompactionThreshold(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     tokens: int
@@ -5996,6 +5998,7 @@ class ThreadContextSettingsReadParams(BaseModel):
 
 class ResetThreadContextSettingsUpdate(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     type: Annotated[Literal["reset"], Field(title="ResetThreadContextSettingsUpdateType")]
@@ -7194,6 +7197,7 @@ class ThreadShakeStartResponse(BaseModel):
 
 class OffThreadShakeThreshold(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     type: Annotated[Literal["off"], Field(title="OffThreadShakeThresholdType")]
@@ -7201,6 +7205,7 @@ class OffThreadShakeThreshold(BaseModel):
 
 class PercentThreadShakeThreshold(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     percent: int
@@ -7209,6 +7214,7 @@ class PercentThreadShakeThreshold(BaseModel):
 
 class TokensThreadShakeThreshold(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     tokens: int
@@ -11842,6 +11848,7 @@ class ThreadContextSettingsOverrides(BaseModel):
 
 class PatchThreadContextSettingsUpdate(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     overrides: ThreadContextSettingsOverrides

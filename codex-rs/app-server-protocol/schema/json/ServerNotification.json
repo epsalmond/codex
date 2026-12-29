@@ -4929,6 +4929,7 @@
     "ThreadCompactionThreshold": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -4945,6 +4946,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "tokens": {
               "format": "int64",
@@ -7427,6 +7429,7 @@
     "ThreadShakeThreshold": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -7443,6 +7446,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "percent": {
               "format": "int64",
@@ -7464,6 +7468,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "tokens": {
               "format": "int64",
