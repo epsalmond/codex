@@ -680,17 +680,36 @@ async fn start_or_steer(
                 Err(NotSubmittedReason::NoActiveTurn) => {}
                 Err(reason) => return Ok(TurnInputSubmission::NotSubmitted { reason }),
             }
-            let mut task_installed = {
+            let mut slot_wait = {
                 let mut active_turn = session.active_turn.lock().await;
-                let starting = match active_turn.as_ref() {
-                    Some(turn) if turn.task.is_some() => continue,
+                let wait = match active_turn.as_ref() {
+                    Some(turn)
+                        if turn.task.as_ref().is_some_and(|task| {
+                            task.kind != crate::state::TaskKind::Regular
+                                || task.task.reads_pending_input()
+                        }) =>
+                    {
+                        continue;
+                    }
+                    // A running task that does not read pending input (such as a user shell
+                    // command) cannot accept steers and must not be clobbered on timeout; wait
+                    // for its slot up to the deadline instead of dropping a held assignment.
+                    Some(turn) if turn.task.is_some() => {
+                        if Instant::now() < deadline {
+                            Some(turn.task_installed.subscribe())
+                        } else {
+                            return Ok(TurnInputSubmission::NotSubmitted {
+                                reason: NotSubmittedReason::NotIdle,
+                            });
+                        }
+                    }
                     Some(turn) if turn.finishing.is_none() && Instant::now() < deadline => {
                         Some(turn.task_installed.subscribe())
                     }
                     None | Some(_) => None,
                 };
-                match starting {
-                    Some(task_installed) => task_installed,
+                match wait {
+                    Some(slot_wait) => slot_wait,
                     None => {
                         let admission = if is_delegated_input {
                             None
@@ -735,8 +754,15 @@ async fn start_or_steer(
                     }
                 }
             };
-            // The sender closes when the starting turn releases the slot.
-            let _ = timeout_at(deadline, task_installed.changed()).await;
+            // The sender closes when the starting or non-reading turn releases the slot.
+            tokio::select! {
+                _ = timeout_at(deadline, slot_wait.changed()) => {}
+                () = session.services.local_agent_runtime.shutdown.cancelled() => {
+                    return Ok(TurnInputSubmission::NotSubmitted {
+                        reason: NotSubmittedReason::ServerDraining,
+                    });
+                }
+            }
         };
         match start_reserved(
             session,
@@ -853,9 +879,6 @@ async fn start_reserved<'s>(
     turn_context
         .turn_metadata_state
         .update_responsesapi_client_metadata(responsesapi_client_metadata.clone());
-    session
-        .maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-        .await;
     let (task_input, additional_context) = match std::mem::replace(
         input,
         ExplicitInput::Prepared {
@@ -891,9 +914,12 @@ async fn start_reserved<'s>(
             (task_input, additional_context)
         }
         ExplicitInput::Prepared {
-            items,
+            mut items,
             additional_context,
-        } => (items, additional_context),
+        } => {
+            rebind_receiver_turn_id(&mut items, &turn_context.sub_id);
+            (items, additional_context)
+        }
     };
     if let Some(context) = additional_context.clone() {
         turn_context
@@ -1140,9 +1166,6 @@ async fn start_if_idle(
     turn_context
         .turn_metadata_state
         .apply_start_responsesapi_client_metadata(responsesapi_client_metadata);
-    session
-        .maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-        .await;
 
     let mut additional_context = additional_context.map(SubmittedAdditionalContext);
     let mut task_input = Vec::new();
@@ -1340,8 +1363,11 @@ impl Session {
         }
         true
     }
-    /// Start options a queue-only wake of durable sleep inherits from the previous turn.
-    /// Callers read this while holding the idle reservation, so no other turn can replace it.
+    /// Start options non-triggered wakes (queue-only mail, recorded mail, and owned completions)
+    /// inherit from the previous turn.
+    ///
+    /// Callers read this while holding a taskless reservation; if another turn replaces that
+    /// reservation before this wake installs its task, this wake aborts without starting.
     pub(crate) async fn previous_turn_start_options(&self) -> TurnStartOptions {
         self.state
             .lock()
@@ -1524,6 +1550,9 @@ impl Session {
                 });
             }
         }
+        if !active_task.task.reads_pending_input() {
+            return Err(NotSubmittedReason::NoActiveTurn);
+        }
 
         let is_empty = match &*input {
             ExplicitInput::Submitted { input, .. } => matches!(
@@ -1599,6 +1628,7 @@ impl Session {
                 *is_steer = true;
             }
         }
+        rebind_receiver_turn_id(&mut pending_input, active_turn_id);
         self.bind_realtime_handoffs_to_turn(&pending_input, active_turn_id)
             .await;
         // A user message clears an Esc pause before the turn drains its held results.
@@ -1631,6 +1661,22 @@ impl Session {
             self.emit_agent_wakeups_updated().await;
         }
         Ok((active_turn_id, root_turn_id))
+    }
+}
+
+/// Updates `SenderUserMessages.receiver_turn_id` on prepared function-call outputs when retried
+/// input is accepted by a different turn, so rollback of that turn drops the sender evidence.
+fn rebind_receiver_turn_id(items: &mut [TurnInput], turn_id: &str) {
+    for input in items {
+        if let TurnInput::FunctionCallOutput { item, .. } = input
+            && let Some(messages) = item
+                .metadata
+                .as_mut()
+                .and_then(|metadata| metadata.sender_user_messages.as_deref_mut())
+        {
+            messages.receiver_turn_id = turn_id.to_owned();
+            messages.bound();
+        }
     }
 }
 

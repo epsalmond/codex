@@ -617,7 +617,7 @@ async fn closing_interrupted_parent_cancels_and_releases_evicted_grandchild() {
         .expect("register child identity")
         .commit(AgentMetadata {
             agent_id: Some(child.thread_id),
-            agent_path: Some(child_path),
+            agent_path: Some(child_path.clone()),
             agent_role: Some("worker".to_string()),
             ..Default::default()
         });
@@ -704,7 +704,7 @@ async fn closing_interrupted_parent_cancels_and_releases_evicted_grandchild() {
     coordinator
         .begin_or_continue_assignment(
             child.thread_id,
-            Some(root_assignment),
+            Some(root_assignment.clone()),
             "close-tree-child-turn",
             /*allow_new_generation*/ false,
         )
@@ -735,6 +735,12 @@ async fn closing_interrupted_parent_cancels_and_releases_evicted_grandchild() {
             .interrupt_idle_assignment(&child_assignment, "close-tree-interrupt")
             .expect("interrupted child is still current")
     );
+    assert!(control.runtime.publish_interrupted_assignment(
+        &child_assignment,
+        "close-tree-interrupt",
+        child_path.clone(),
+        /*note*/ None,
+    ));
 
     let _ = control
         .close_agent(child.thread_id)
@@ -754,13 +760,160 @@ async fn closing_interrupted_parent_cancels_and_releases_evicted_grandchild() {
             .current_assignment(grandchild.thread_id)
             .is_none()
     );
-    assert_eq!(
-        coordinator.assignment_status(child.thread_id),
-        Some(AgentStatus::Interrupted),
-        "the child was interrupted before the close, so it stays for the report that publishes"
+    let report = control
+        .runtime
+        .claim_next_report_for_delivery(&root_assignment)
+        .expect("published interruption report remains deliverable after close");
+    assert_eq!(report.sender_thread_id, child.thread_id);
+    assert_eq!(report.communication.author, child_path);
+    assert_eq!(report.communication.recipient, AgentPath::root());
+    assert!(
+        report
+            .communication
+            .content
+            .to_lowercase()
+            .contains("interrupted")
+    );
+    let report_id = report.id.clone();
+    assert!(report.mark_enqueued());
+    assert!(
+        control
+            .runtime
+            .acknowledge_terminal_report_mailbox_delivery(&report_id, root_assignment.thread_id)
+    );
+    assert!(
+        control
+            .runtime
+            .claim_next_report_for_delivery(&root_assignment)
+            .is_none()
     );
     let _ = control.shutdown_live_agent(root.thread_id).await;
     let _ = grandchild_assignment;
+}
+
+/// Closing an interrupted child whose interruption report was already published leaves that
+/// report deliverable to its parent and cleans up once acknowledged.
+#[tokio::test]
+async fn closing_interrupted_child_preserves_published_interruption_report_delivery() {
+    let mut config = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    let temp_home = tempfile::tempdir().expect("create temp home");
+    config.codex_home = temp_home.path().to_path_buf().try_into().unwrap();
+    config.cwd = temp_home.path().to_path_buf().try_into().unwrap();
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let root = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start root thread");
+    let control = manager.agent_control();
+    let state = control.runtime.upgrade().expect("thread manager is live");
+    control.runtime.enable_wake_mode();
+    control
+        .runtime
+        .registry
+        .register_root_thread(root.thread_id);
+
+    let child_path = AgentPath::try_from("/root/worker").expect("child path");
+    let child = spawn_v2_thread_spawn_agent(
+        &control,
+        &state,
+        config,
+        root.thread_id,
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: root.thread_id,
+            depth: 1,
+            agent_path: Some(child_path.clone()),
+            agent_nickname: None,
+            agent_role: Some("worker".to_string()),
+        }),
+        /*slot*/ None,
+    )
+    .await;
+    control
+        .runtime
+        .registry
+        .reserve_spawn_slot(/*max_threads*/ None)
+        .expect("register child identity")
+        .commit(AgentMetadata {
+            agent_id: Some(child.thread_id),
+            agent_path: Some(child_path.clone()),
+            agent_role: Some("worker".to_string()),
+            ..Default::default()
+        });
+    mark_thread_completed(child.thread.as_ref()).await;
+
+    let coordinator = &control.runtime.wake_coordinator;
+    let root_assignment = coordinator
+        .begin_or_continue_assignment(
+            root.thread_id,
+            None,
+            "close-report-root-turn",
+            /*allow_new_generation*/ true,
+        )
+        .expect("root assignment starts");
+    let child_assignment = coordinator
+        .reserve_child_assignment(root_assignment.clone(), child.thread_id)
+        .expect("child assignment is admitted")
+        .commit()
+        .expect("child assignment commits");
+    coordinator
+        .begin_or_continue_assignment(
+            child.thread_id,
+            Some(root_assignment.clone()),
+            "close-report-child-turn",
+            /*allow_new_generation*/ false,
+        )
+        .expect("child turn starts");
+    assert!(
+        coordinator
+            .interrupt_idle_assignment(&child_assignment, "close-report-interrupt")
+            .expect("interrupted child is still current")
+    );
+    assert!(control.runtime.publish_interrupted_assignment(
+        &child_assignment,
+        "close-report-interrupt",
+        child_path.clone(),
+        /*note*/ None,
+    ));
+
+    let _ = control
+        .close_agent(child.thread_id)
+        .await
+        .expect("close child agent");
+
+    let report = control
+        .runtime
+        .claim_next_report_for_delivery(&root_assignment)
+        .expect("published interruption report remains deliverable after close");
+    assert_eq!(report.sender_thread_id, child.thread_id);
+    assert_eq!(report.communication.author, child_path);
+    assert_eq!(report.communication.recipient, AgentPath::root());
+    assert!(
+        report
+            .communication
+            .content
+            .to_lowercase()
+            .contains("interrupted")
+    );
+    let report_id = report.id.clone();
+    assert!(report.mark_enqueued());
+    assert!(
+        control
+            .runtime
+            .acknowledge_terminal_report_mailbox_delivery(&report_id, root_assignment.thread_id)
+    );
+    assert!(
+        control
+            .runtime
+            .claim_next_report_for_delivery(&root_assignment)
+            .is_none()
+    );
+    let _ = control.shutdown_live_agent(root.thread_id).await;
 }
 
 #[tokio::test]

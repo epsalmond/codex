@@ -315,10 +315,12 @@ impl Session {
             }
             return Ok(0);
         }
-        // A reservation without a task is an idle thread whose turn has not started yet. Record
-        // directly so the items are in history when callers observe the injection, and so the
-        // turn that is starting sees them ahead of its own input. A finishing turn has closed
-        // input admission; wait below for its final batch before recording.
+        // A reservation without a task has not started running yet and can still be lost or
+        // replaced, so record directly into history rather than queueing into the reservation
+        // (where non-mail items would be dropped if the reservation never installs its task).
+        // Because `active` is released before recording, this does not guarantee ordering ahead
+        // of a concurrently starting turn's input. A finishing turn has closed input admission;
+        // wait below for its final batch before recording.
         if let Some(active_turn) = active
             .as_mut()
             .filter(|turn| turn.task.is_some() && turn.finishing.is_none())
