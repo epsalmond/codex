@@ -333,10 +333,23 @@ async fn subagents_picker_filters_to_current_conversation_in_main_side_and_neste
     );
     assert_eq!(side_a_params.items[0].name, "Side");
     assert!(
-        side_a_params.items[0].secondary_action.is_none(),
-        "Side root row must not offer the subagent close shortcut"
+        side_a_params.items[0].row_actions.is_empty(),
+        "Side root row must not offer subagent stop/close shortcuts"
     );
-    assert!(side_a_params.items[1].secondary_action.is_some());
+    assert!(
+        side_a_params.items[1]
+            .row_actions
+            .iter()
+            .any(|action| action.id == "stop"),
+        "side subagent row should expose the stop row action"
+    );
+    assert!(
+        side_a_params.items[1]
+            .row_actions
+            .iter()
+            .any(|action| action.id == "close" && action.action.is_some()),
+        "side subagent row should expose an enabled close row action"
+    );
     assert_eq!(
         app.agents().side_subagent_counts(side_a),
         SubagentCounts {
@@ -781,6 +794,9 @@ async fn start_mock_rpc_server(
                     }
                 }
                 "thread/archive" => json!({"result": {}}),
+                "thread/read" => json!({
+                    "error": {"code": -32603, "message": "simulated thread/read failure"}
+                }),
                 "thread/list" => json!({"result": {"data": [], "nextCursor": null}}),
                 "thread/pendingCompletions/list" => {
                     json!({"result": {"data": [], "nextCursor": null}})
@@ -1027,5 +1043,86 @@ async fn late_thread_started_from_abandoned_side_thread_is_rejected_by_ownership
     assert_eq!(picker_selection_keys(&app), vec![main]);
 
     app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_agent_picker_thread_scopes_to_side_conversation_and_skips_main_refresh() -> Result<()>
+{
+    let mut app = make_test_app().await;
+    let main = ThreadId::from_u128(/*value*/ 960);
+    let main_child = ThreadId::from_u128(/*value*/ 961);
+    let side = ThreadId::from_u128(/*value*/ 962);
+    let side_child = ThreadId::from_u128(/*value*/ 963);
+    let stale_side_child = ThreadId::from_u128(/*value*/ 964);
+
+    let (mut app_server, server) = start_mock_rpc_server(HashSet::new()).await?;
+    app.bind_test_backend(app_server.backend_id());
+    app.bind_task_root(main);
+    app.threads
+        .side_threads
+        .insert(side, SideThreadState::new(main));
+    app.bind_thread_view(Some(side));
+
+    for (id, name) in [
+        (main, None),
+        (main_child, Some("MainChild")),
+        (side, None),
+        (side_child, Some("SideChild")),
+        (stale_side_child, Some("StaleSideChild")),
+    ] {
+        app.upsert_agent_picker_thread(
+            id,
+            name.map(str::to_string),
+            None,
+            /*is_closed*/ false,
+        );
+    }
+    app.agents_mut().set_parent_thread(main_child, main);
+    app.agents_mut().set_parent_thread(side_child, side);
+    app.agents_mut().set_parent_thread(stale_side_child, side);
+
+    for (id, turn_id) in [
+        (main_child, "turn-main-child"),
+        (side, "turn-side-root"),
+        (side_child, "turn-side-child"),
+    ] {
+        app.ensure_thread_channel(id);
+        app.enqueue_thread_notification(id, turn_started_notification(id, turn_id))
+            .await?;
+    }
+    app.agents_mut().mark_running(stale_side_child);
+
+    // Refuses the Side root and out-of-scope main subagent.
+    app.stop_agent_picker_thread(&mut app_server, side).await;
+    app.stop_agent_picker_thread(&mut app_server, main_child)
+        .await;
+
+    // Stops the active side subagent.
+    app.stop_agent_picker_thread(&mut app_server, side_child)
+        .await;
+
+    // Stale/error path inside a side conversation must not refresh main's DB via `thread/list`.
+    app.stop_agent_picker_thread(&mut app_server, stale_side_child)
+        .await;
+
+    app_server.shutdown().await?;
+    let recorded = server.await??;
+
+    let interrupted: Vec<&str> = recorded
+        .iter()
+        .filter(|(method, _)| method == "turn/interrupt")
+        .filter_map(|(_, id)| id.as_deref())
+        .collect();
+    assert_eq!(interrupted, vec![side_child.to_string().as_str()]);
+    assert!(
+        recorded.iter().any(|(method, id)| method == "thread/read"
+            && id.as_deref() == Some(stale_side_child.to_string().as_str())),
+        "stale side child should attempt thread/read fallback: {recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(|(method, _)| method == "thread/list"),
+        "stopping a side subagent must not trigger main DB thread/list refresh: {recorded:?}"
+    );
     Ok(())
 }
