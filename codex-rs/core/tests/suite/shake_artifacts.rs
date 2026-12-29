@@ -7,6 +7,7 @@ use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
 use codex_history::RolloutItem;
 use codex_history::ShakeHistoryState;
+use codex_protocol::context_usage::ContextTokenBasis;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
@@ -65,6 +66,43 @@ fn latest_shake_state(rollout_path: &Path) -> Result<ShakeHistoryState> {
 
 fn latest_shake_watermark(rollout_path: &Path) -> Result<usize> {
     usize::try_from(latest_shake_state(rollout_path)?.watermark).map_err(Into::into)
+}
+
+fn is_synthetic_request_prefix_item(item: &serde_json::Value) -> bool {
+    item["type"] == "additional_tools"
+        || item["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+            .as_array()
+            .is_some_and(|kinds| kinds.as_slice() == [json!("model.base_instructions")])
+}
+
+/// Normalizes synthetic request-prefix items (`model.base_instructions`,
+/// `additional_tools`) prepended by `ModelClient` with thread-scoped UUIDv5 IDs
+/// and returns the leading synthetic prefix (without thread-scoped IDs) plus
+/// the first `watermark` sealed history wire items after it.
+fn wire_prefix_through_watermark(
+    input: &[serde_json::Value],
+    watermark: usize,
+) -> (Vec<serde_json::Value>, &[serde_json::Value]) {
+    let offset = input
+        .iter()
+        .take_while(|item| is_synthetic_request_prefix_item(item))
+        .count();
+    let synthetic = input[..offset]
+        .iter()
+        .map(|item| {
+            let mut normalized = item.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                obj.remove("id");
+            }
+            normalized
+        })
+        .collect();
+    assert!(
+        input.len() >= offset + watermark,
+        "wire input len {} is shorter than synthetic prefix ({offset}) + watermark ({watermark})",
+        input.len()
+    );
+    (synthetic, &input[offset..offset + watermark])
 }
 
 /// A shake writes each elided region to a durable file and replaces it with a
@@ -366,10 +404,16 @@ fn run_shake_artifact_durability() -> Pin<Box<dyn Future<Output = Result<()>> + 
         }))
         .await;
         let fork_request_input = fork_response.single_request().input();
-        assert!(fork_request_input.len() >= watermark_after_images);
+        let (dynamic_synthetic, dynamic_sealed) =
+            wire_prefix_through_watermark(&dynamic_request_input, watermark_after_images);
+        let (fork_synthetic, fork_sealed) =
+            wire_prefix_through_watermark(&fork_request_input, watermark_after_images);
         assert_eq!(
-            &dynamic_request_input[..watermark_after_images],
-            &fork_request_input[..watermark_after_images],
+            dynamic_synthetic, fork_synthetic,
+            "synthetic base-instruction prefix content survives a fork"
+        );
+        assert_eq!(
+            dynamic_sealed, fork_sealed,
             "the wire prefix through W survives a fork"
         );
         Box::pin(forked.thread.shutdown_and_wait()).await?;
@@ -760,11 +804,21 @@ async fn shake_elide_recomputes_reported_token_usage_after_reducing_history() ->
         matches!(event, EventMsg::Warning(warning) if warning.message.starts_with("⛭ shake:"))
     }))
     .await;
+    // Without a provider measurement, legacy `token_usage_info` stays absent
+    // while the runtime context usage snapshot records the recomputed estimate.
+    assert_eq!(fixture.codex.token_usage_info().await, None);
     let usage_after = fixture
         .codex
-        .token_usage_info()
+        .context_usage_snapshot()
         .await
-        .context("usage should be populated after the elide shake")?;
-    assert!(usage_after.last_token_usage.total_tokens > 0);
+        .context("context usage snapshot should be populated after the elide shake")?;
+    assert_eq!(usage_after.basis, ContextTokenBasis::Estimate);
+    assert!(usage_after.active_tokens > 0);
+    assert!(
+        usage_after.active_tokens < preview.tokens_before,
+        "expected recomputed active tokens ({}) to drop below pre-shake history tokens ({})",
+        usage_after.active_tokens,
+        preview.tokens_before
+    );
     Ok(())
 }

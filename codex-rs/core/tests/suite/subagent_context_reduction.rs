@@ -161,6 +161,15 @@ fn reduction_test(enabled: bool, threshold_tokens: u64) -> TestCodexBuilder {
                 enabled,
                 threshold_tokens,
             };
+            // These tests inspect completed workers via `list_agents` or
+            // `get_thread`; default `task` workers auto-close after reporting.
+            config.agent_roles.insert(
+                "default".to_string(),
+                AgentRoleConfig {
+                    lifetime: Some(AgentLifetime::Persistent),
+                    ..Default::default()
+                },
+            );
         })
 }
 
@@ -682,14 +691,6 @@ async fn tool_output_crossing_cap_compacts_before_the_next_sample(code_mode: boo
             }
         })
         .with_config(move |config| {
-            // Inspect the completed worker's reduction below; a task closes after its report.
-            config.agent_roles.insert(
-                "default".to_string(),
-                AgentRoleConfig {
-                    lifetime: Some(AgentLifetime::Persistent),
-                    ..Default::default()
-                },
-            );
             if code_mode {
                 assert!(config.features.enable(Feature::CodeModeHost).is_ok());
                 assert!(config.features.enable(Feature::CodeMode).is_ok());
