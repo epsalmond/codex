@@ -27,11 +27,12 @@ use codex_user_input::ResolvedUserInput;
 
 const MAX_RESERVATIONS: usize = 64;
 /// Bounds each rendered completion message by its encoded UTF-8 bytes, including IDs, metadata
-/// and escapes. 3072 bytes is about 768 tokens at a typical ~4 bytes per token. It is not a hard
-/// token bound: token-dense output (hex, base64, CJK, minified JSON) can exceed 768 tokens; see
-/// epsalmond/codex#192 for a token-count cap. 64 reservations at this size bound each owner's
-/// stored payloads to 192 KiB.
+/// and escapes. Kept as a fast secondary bound alongside [`MAX_FRAGMENT_TOKENS`]; 64 reservations
+/// at this size bound each owner's stored payloads to 192 KiB.
 pub(crate) const MAX_FRAGMENT_BYTES: usize = 3072;
+/// Hard model-token cap per rendered completion fragment (start/end markers, header,
+/// identity/status/truncation metadata, and output tail), counted with `o200k_base`.
+pub(crate) const MAX_FRAGMENT_TOKENS: usize = 768;
 /// Correlation identifiers are preserved exactly, never truncated.
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_NEW_REQUEST_FRAGMENTS: usize = 8;
@@ -960,6 +961,11 @@ impl CompletionPublisher {
         let Some(store) = self.store.upgrade() else {
             return;
         };
+        // Avoid holding the store mutex across the one-time BPE table initialization when the
+        // raw payload is large enough to require tokenization.
+        if output.len() > MAX_FRAGMENT_TOKENS {
+            let _ = tiktoken_rs::o200k_base_singleton();
+        }
         let mut state = store.state();
         let records = &mut state.records;
         let Some(record) = records.get_mut(&self.id) else {
@@ -998,16 +1004,20 @@ impl CompletionPublisher {
             CompletionStatus::CellError => "error".to_owned(),
             CompletionStatus::CollectionFailed => "collectionFailed".to_owned(),
         };
-        let start = output.len().saturating_sub(MAX_FRAGMENT_BYTES);
-        let tail = String::from_utf8_lossy(&output[start..]);
-        let mut trim = 0;
-        loop {
-            let omitted = omitted_bytes.saturating_add(start).saturating_add(trim);
+        let raw_start = output.len().saturating_sub(MAX_FRAGMENT_BYTES);
+        let start = skip_bisected_utf8_start(output, raw_start);
+        let decoded = DecodedTail::from_bytes(&output[start..]);
+        let tail: &str = &decoded.text;
+        // Stage 1: enforce the encoded UTF-8 byte cap as a fast bound before tokenizing.
+        let mut trim = 0usize;
+        let mut fragment = loop {
+            let omitted = omitted_bytes
+                .saturating_add(start)
+                .saturating_add(decoded.raw_offset_for(trim));
             let fragment = record.fragment(&self.id, &status, &tail[trim..], omitted);
             let encoded = record.encoded_size(&fragment, &self.id);
             if encoded <= MAX_FRAGMENT_BYTES {
-                record.terminal = Some(fragment);
-                break;
+                break fragment;
             }
             // Escapes can expand bytes; trim whole UTF-8 characters from the oldest end until
             // their encoded width covers the excess, so escaped output keeps the full bound.
@@ -1021,7 +1031,45 @@ impl CompletionPublisher {
                 removed += json_escaped_len(ch);
                 trim += ch.len_utf8();
             }
+        };
+        // Stage 2: enforce the hard token-count cap on the full rendered fragment.
+        if !fragment_fits_token_cap(&fragment) {
+            let mut boundaries: Vec<usize> = tail[trim..]
+                .char_indices()
+                .map(|(offset, _)| trim + offset)
+                .collect();
+            boundaries.push(tail.len());
+            // Binary search for the smallest trim (longest suffix) fitting both token and byte
+            // bounds. `hi` preserves the invariant that `boundaries[hi]` fits (admission checks
+            // that the empty tail at `tail.len()` fits both bounds).
+            let mut lo = 1usize;
+            let mut hi = boundaries.len() - 1;
+            let mut best = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate_trim = boundaries[mid];
+                let omitted = omitted_bytes
+                    .saturating_add(start)
+                    .saturating_add(decoded.raw_offset_for(candidate_trim));
+                let candidate =
+                    record.fragment(&self.id, &status, &tail[candidate_trim..], omitted);
+                if record.encoded_size(&candidate, &self.id) <= MAX_FRAGMENT_BYTES
+                    && fragment_fits_token_cap(&candidate)
+                {
+                    hi = mid;
+                    best = Some(candidate);
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            fragment = best.unwrap_or_else(|| {
+                let omitted = omitted_bytes
+                    .saturating_add(start)
+                    .saturating_add(decoded.raw_offset_for(tail.len()));
+                record.fragment(&self.id, &status, "", omitted)
+            });
         }
+        record.terminal = Some(fragment);
         let drain_hold = if record.assignment_ended {
             record.drain_hold.take()
         } else {
@@ -1041,6 +1089,109 @@ impl CompletionPublisher {
         drop(state);
         store.changed();
         drop(drain_hold);
+    }
+}
+
+/// Counts model tokens for a rendered completion fragment using `o200k_base`.
+///
+/// Uses `encode_ordinary` so literal control-token text in tool output is counted as ordinary
+/// text rather than collapsed into a special token.
+pub(crate) fn count_fragment_tokens(rendered_text: &str) -> usize {
+    tiktoken_rs::o200k_base_singleton()
+        .encode_ordinary(rendered_text)
+        .len()
+}
+
+fn rendered_fragment_text(fragment: &AsyncToolCompletion) -> String {
+    match fragment.render() {
+        codex_protocol::models::ContentItem::InputText { text } => text,
+        other => unreachable!("AsyncToolCompletion renders InputText, got {other:?}"),
+    }
+}
+
+/// Returns whether the rendered completion fragment fits within [`MAX_FRAGMENT_TOKENS`].
+///
+/// `o200k_base` is a byte-level BPE tokenizer containing all 256 single-byte tokens, so the token
+/// count of any UTF-8 string never exceeds its byte length. Fragments up to
+/// [`MAX_FRAGMENT_TOKENS`] bytes are guaranteed to fit without loading or running the BPE table.
+fn fragment_fits_token_cap(fragment: &AsyncToolCompletion) -> bool {
+    let rendered = rendered_fragment_text(fragment);
+    rendered.len() <= MAX_FRAGMENT_TOKENS || count_fragment_tokens(&rendered) <= MAX_FRAGMENT_TOKENS
+}
+
+/// If `start > 0` falls inside a valid UTF-8 scalar value, advance to the next character boundary
+/// so slicing a valid tail does not fabricate leading U+FFFD replacement characters.
+fn skip_bisected_utf8_start(output: &[u8], start: usize) -> usize {
+    if start == 0 || start >= output.len() || (output[start] & 0b1100_0000) != 0b1000_0000 {
+        return start;
+    }
+    let min_lead = start.saturating_sub(3);
+    for lead in (min_lead..start).rev() {
+        if (output[lead] & 0b1100_0000) != 0b1000_0000 {
+            let expected_len = match output[lead] {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return start,
+            };
+            let end = lead + expected_len;
+            if end > start && end <= output.len() && std::str::from_utf8(&output[lead..end]).is_ok()
+            {
+                return end;
+            }
+            return start;
+        }
+    }
+    start
+}
+
+/// Decoded UTF-8 tail paired with the starting offset in raw bytes for each UTF-8 character
+/// boundary when lossy replacement changes byte lengths.
+struct DecodedTail<'a> {
+    text: std::borrow::Cow<'a, str>,
+    raw_offsets: Option<Vec<(usize, usize)>>,
+}
+
+impl<'a> DecodedTail<'a> {
+    fn from_bytes(bytes: &'a [u8]) -> Self {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Self {
+                text: std::borrow::Cow::Borrowed(text),
+                raw_offsets: None,
+            };
+        }
+        let mut text = String::with_capacity(bytes.len());
+        let mut raw_offsets = Vec::with_capacity(bytes.len() + 1);
+        let mut raw = 0usize;
+        for chunk in bytes.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                raw_offsets.push((text.len(), raw));
+                text.push(ch);
+                raw += ch.len_utf8();
+            }
+            if !chunk.invalid().is_empty() {
+                raw_offsets.push((text.len(), raw));
+                text.push(char::REPLACEMENT_CHARACTER);
+                raw += chunk.invalid().len();
+            }
+        }
+        raw_offsets.push((text.len(), raw));
+        Self {
+            text: std::borrow::Cow::Owned(text),
+            raw_offsets: Some(raw_offsets),
+        }
+    }
+
+    fn raw_offset_for(&self, utf8_offset: usize) -> usize {
+        match &self.raw_offsets {
+            None => utf8_offset,
+            Some(offsets) => {
+                let idx = offsets
+                    .binary_search_by_key(&utf8_offset, |(utf8, _)| *utf8)
+                    .unwrap_or_else(|_| unreachable!("utf8_offset is always a char boundary"));
+                offsets[idx].1
+            }
+        }
     }
 }
 
@@ -1074,7 +1225,7 @@ impl Record {
     /// Checks the longest status and truncation count, so publication only ever trims the tail.
     fn metadata_fits(&self, id: &ResponseItemId) -> bool {
         let metadata = self.fragment(id, "exited(-2147483648)", "", usize::MAX);
-        self.encoded_size(&metadata, id) <= MAX_FRAGMENT_BYTES
+        self.encoded_size(&metadata, id) <= MAX_FRAGMENT_BYTES && fragment_fits_token_cap(&metadata)
     }
 
     fn fragment(
