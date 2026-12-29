@@ -7,15 +7,29 @@ use super::app_server_event_targets::server_notification_thread_target;
 use super::*;
 
 impl App {
+    fn refresh_agent_picker_threads_for_scope(
+        &mut self,
+        app_server: &AppServerSession,
+        scope_root: ThreadId,
+    ) {
+        if self.root_thread_id() == Some(scope_root)
+            && !self.agents_mut().queue_picker_refresh(scope_root)
+        {
+            self.refresh_agent_picker_threads(app_server, scope_root);
+        }
+    }
+
     pub(super) async fn stop_agent_picker_thread(
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) {
-        let Some(root) = self.root_thread_id() else {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
             return;
         };
-        if thread_id == root {
+        if thread_id == scope_root
+            || !self.thread_in_conversation_scope(thread_id, Some(scope_root))
+        {
             return;
         }
         let label = self.thread_label(thread_id);
@@ -50,9 +64,7 @@ impl App {
                 Err(error) => {
                     self.chat_widget
                         .add_error_message(format!("Failed to stop {label}: {error:#}"));
-                    if !self.agents_mut().queue_picker_refresh(root) {
-                        self.refresh_agent_picker_threads(app_server, root);
-                    }
+                    self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
                     return;
                 }
             };
@@ -74,9 +86,7 @@ impl App {
                     Err(error) => {
                         self.chat_widget
                             .add_error_message(format!("Failed to stop {label}: {error:#}"));
-                        if !self.agents_mut().queue_picker_refresh(root) {
-                            self.refresh_agent_picker_threads(app_server, root);
-                        }
+                        self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
                         return;
                     }
                 }
@@ -91,17 +101,13 @@ impl App {
                 format!("{label} has no active turn to stop."),
                 /*hint*/ None,
             );
-            if !self.agents_mut().queue_picker_refresh(root) {
-                self.refresh_agent_picker_threads(app_server, root);
-            }
+            self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
             return;
         };
         if let Err(error) = app_server.turn_interrupt(thread_id, turn_id).await {
             self.chat_widget
                 .add_error_message(format!("Failed to stop {label}: {error:#}"));
-            if !self.agents_mut().queue_picker_refresh(root) {
-                self.refresh_agent_picker_threads(app_server, root);
-            }
+            self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
         }
     }
 

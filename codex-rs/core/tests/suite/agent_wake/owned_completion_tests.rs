@@ -1,6 +1,8 @@
 use super::*;
 use codex_protocol::protocol::AgentStatus;
 use core_test_support::TestTargetOs;
+use core_test_support::responses::mount_response_once_match;
+use core_test_support::responses::sse_response;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::test_target_os;
@@ -466,7 +468,7 @@ async fn interrupted_child_retains_running_helper_then_allows_eviction_after_exi
             ev_assistant_message("replacement-child-msg", "replacement done"),
             ev_completed("replacement-child"),
         ]))
-        .set_delay(CHILD_DELAY),
+        .set_delay(Duration::from_secs(1)),
     )
     .await;
     mount_sse_once_match(
