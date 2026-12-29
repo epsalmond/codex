@@ -172,8 +172,12 @@ EOF
 
   if [[ "$with_origin" == true ]]; then
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git init --bare -q "$origin"
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" remote add origin "$origin"
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" push -q origin main
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" remote add origin "https://codex.invalid/epsalmond/codex.git"
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+      GIT_CONFIG_COUNT=1 \
+      GIT_CONFIG_KEY_0="url.file://$origin.insteadOf" \
+      GIT_CONFIG_VALUE_0="https://codex.invalid/epsalmond/codex.git" \
+      git -C "$repo" push -q origin main
   fi
 }
 
@@ -227,6 +231,8 @@ if [[ "${1:-}" == "-V" ]]; then
   exit 0
 fi
 printf '%s\n' "$CODEX_FORK_RELEASE_TAG" >> "$STUB_LOGS/remote-cargo.log"
+printf 'ARCHIVE=%s BINDING=%s TARGET=%s\n' \
+  "${RUSTY_V8_ARCHIVE:-}" "${RUSTY_V8_SRC_BINDING_PATH:-}" "${RUSTY_V8_TARGET:-}" >> "$STUB_LOGS/remote-rusty-v8.log"
 mkdir -p target/release
 build_rev=$(python3 "$STUB_IDENTITY_HELPER" describe "$CODEX_FORK_RELEASE_TAG")
 cat > target/release/codex <<BIN
@@ -254,8 +260,9 @@ EOF
   cat > "$dir/local-bin/bradpc-build" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'HOST=%s DISTRO=%s ARGS=%s\n' \
-  "${BRADPC_BUILD_HOST:-}" "${BRADPC_BUILD_DISTRO:-}" "$*" >> "$STUB_LOGS/bradpc-build.log"
+printf 'HOST_SET=%s HOST=%s DISTRO_SET=%s DISTRO=%s ARGS=%s\n' \
+  "${BRADPC_BUILD_HOST+1}" "${BRADPC_BUILD_HOST:-}" \
+  "${BRADPC_BUILD_DISTRO+1}" "${BRADPC_BUILD_DISTRO:-}" "$*" >> "$STUB_LOGS/bradpc-build.log"
 
 if [[ -n "${STUB_BRADPC_EXIT:-}" ]]; then
   exit "$STUB_BRADPC_EXIT"
@@ -300,16 +307,40 @@ fi
 
 # Optional hook: record seeded counter before shake-local-install.sh runs.
 if [[ "${STUB_RECORD_SEEDED_COUNTER:-}" == "1" ]]; then
-  remote_script="${remote_script/dry_out=/if [[ -f \"\$rcounter\" ]]; then cat \"\$rcounter\" > \"$STUB_LOGS/seeded-counter.txt\"; else printf \"%s\\n\" ABSENT > \"$STUB_LOGS/seeded-counter.txt\"; fi
-dry_out=}"
+  remote_script="${remote_script/dry_rc=0/if [[ -f \"\$rcounter\" ]]; then cat \"\$rcounter\" > \"$STUB_LOGS/seeded-counter.txt\"; else printf \"%s\\n\" ABSENT > \"$STUB_LOGS/seeded-counter.txt\"; fi
+dry_rc=0}"
 fi
 
+# Optional hook: force remote --dry-run to print stdout and fail with exit 17.
+if [[ "${STUB_FORCE_REMOTE_DRY_RUN_FAIL:-}" == "1" ]]; then
+  cat > "$STUB_REMOTE_STAGE/scripts/shake-local-install.sh" <<'DRYFAIL'
+#!/bin/sh
+printf 'captured-dry-run-stdout\n'
+exit 17
+DRYFAIL
+  chmod 755 "$STUB_REMOTE_STAGE/scripts/shake-local-install.sh"
+fi
+
+# Simulate bradpc-build's codex setup hook exporting rusty_v8 env vars for a
+# different Cargo.lock, plus rewrite the test fixture's network origin URL to
+# the local bare origin repo.
 (
   cd "$STUB_REMOTE_STAGE"
+  if [[ -n "${STUB_ORIGIN_BARE:-}" ]]; then
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="url.file://${STUB_ORIGIN_BARE}.insteadOf"
+    export GIT_CONFIG_VALUE_0="https://codex.invalid/epsalmond/codex.git"
+  fi
+  if [[ -n "${STUB_LEAK_RUSTY_V8:-}" ]]; then
+    export RUSTY_V8_ARCHIVE="$STUB_LEAK_RUSTY_V8/wrong-v8.a"
+    export RUSTY_V8_SRC_BINDING_PATH="$STUB_LEAK_RUSTY_V8/wrong-v8.rs"
+    export RUSTY_V8_TARGET="wrong-target"
+  fi
   PATH="$STUB_REMOTE_BIN:$PATH" \
     bash -c "$remote_script" "$script_argv0" "${args[@]}"
 )
 
+# Record RUSTY_V8_* seen by cargo if requested.
 # Optional hook: replace the built tarball's codex binary with one reporting
 # a bad version (keeping sha256 valid) to test install-host verify-version.
 if [[ "${STUB_CORRUPT_BINARY_VERSION:-}" == "1" ]]; then
@@ -373,7 +404,7 @@ EOF
 
   # Populate a rustc/cargo-free wrapper bin directory so we verify --build-host
   # does not require rustc or cargo on the install host.
-  for tool in bash sh env git tar gzip readlink ln ls cp install tee awk sed tr grep mkdir rm mv chmod cat mktemp dirname uname python3 sha256sum date head tail cut; do
+  for tool in bash sh env git tar gzip readlink ln ls cp cmp install tee awk sed tr grep mkdir rm mv chmod cat mktemp dirname uname python3 sha256sum date head tail cut; do
     real_path=$(command -v "$tool" 2>/dev/null || true)
     if [[ -n "$real_path" && ! -e "$dir/local-bin/$tool" ]]; then
       ln -s "$real_path" "$dir/local-bin/$tool"
@@ -416,9 +447,29 @@ test_help_and_argument_validation() {
   assert_eq "$rc" "1" "relative --work-dir exit code"
   assert_contains "$out" "must be an absolute path"
 
+  rc=0; out=$(bash "$script" --repo "$d/repo" --build-host -oProxyCommand=bad HEAD 2>&1) || rc=$?
+  assert_eq "$rc" "1" "leading-dash --build-host exit code"
+  assert_contains "$out" "must not start with '-'"
+
+  rc=0; out=$(BRADPC_BUILD_HOST='-bad' bash "$script" --repo "$d/repo" --build-host bradpc HEAD 2>&1) || rc=$?
+  assert_eq "$rc" "1" "leading-dash BRADPC_BUILD_HOST exit code"
+  assert_contains "$out" "invalid BRADPC_BUILD_HOST"
+
   rc=0; out=$(bash "$script" --repo "$d/repo" --build-host bradpc --work-dir /var/tmp/codex-shake-build/../escape HEAD 2>&1) || rc=$?
   assert_eq "$rc" "1" "dotdot --work-dir exit code"
-  assert_contains "$out" "must not contain '..'"
+  assert_contains "$out" "must not contain '.' or '..' segments"
+
+  rc=0; out=$(bash "$script" --repo "$d/repo" --build-host bradpc --work-dir /var/tmp/codex-shake-build/. HEAD 2>&1) || rc=$?
+  assert_eq "$rc" "1" "dot --work-dir exit code"
+  assert_contains "$out" "must not contain '.' or '..' segments"
+
+  rc=0; out=$(bash "$script" --repo "$d/repo" --build-host bradpc --work-dir /var/tmp/codex-shake-build/./sub HEAD 2>&1) || rc=$?
+  assert_eq "$rc" "1" "mid-dot --work-dir exit code"
+  assert_contains "$out" "must not contain '.' or '..' segments"
+
+  rc=0; out=$(bash "$script" --repo "$d/repo" --build-host bradpc --work-dir /var/tmp/codex-shake-build HEAD 2>&1) || rc=$?
+  assert_eq "$rc" "1" "base --work-dir exit code"
+  assert_contains "$out" "must be a subdirectory, not /var/tmp/codex-shake-build itself"
 
   rc=0; out=$(BRADPC_BUILD_DISTRO='bad;distro' bash "$script" --repo "$d/repo" --build-host bradpc HEAD 2>&1) || rc=$?
   assert_eq "$rc" "1" "invalid distro exit code"
@@ -427,6 +478,10 @@ test_help_and_argument_validation() {
   rc=0; out=$(BRADPC_BUILD_USER='bad user' bash "$script" --repo "$d/repo" --build-host bradpc HEAD 2>&1) || rc=$?
   assert_eq "$rc" "1" "invalid user exit code"
   assert_contains "$out" "invalid BRADPC_BUILD_USER"
+
+  rc=0; out=$(BRADPC_BUILD_USER='root' bash "$script" --repo "$d/repo" --build-host bradpc HEAD 2>&1) || rc=$?
+  assert_eq "$rc" "1" "non-build BRADPC_BUILD_USER exit code"
+  assert_contains "$out" "BRADPC_BUILD_USER=root is not supported"
 
   # Repo without origin/fork remote fails before incrementing counter.
   local d2="$test_root/no-origin"
@@ -514,8 +569,10 @@ test_end_to_end_counter_seed_build_transfer_verify_activate_cleanup() {
     STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
     STUB_REMOTE_STAGE="$d/remote-stage" \
     STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" \
     STUB_IDENTITY_HELPER="$identity_helper" \
     STUB_RECORD_SEEDED_COUNTER=1 \
+    STUB_LEAK_RUSTY_V8="$d/leaked-v8" \
     bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
   )
 
@@ -524,14 +581,19 @@ test_end_to_end_counter_seed_build_transfer_verify_activate_cleanup() {
   assert_eq "$(cat "$d/logs/seeded-counter.txt")" "41" "seeded remote counter (N-1)"
   assert_eq "$(cat "$d/logs/bradpc-build-num.log")" "42" "build_num passed to bradpc-build"
 
-  # 2. bradpc-build used --bradpc-only --wait-for-slot and default /var/tmp path.
+  # 2. bradpc-build used --bradpc-only --wait-for-slot, did NOT set
+  #    BRADPC_BUILD_HOST (preserving Wake-on-LAN), and cleared leaked RUSTY_V8_*.
   assert_eq "$(cat "$d/logs/bradpc-flags.log")" "--bradpc-only --wait-for-slot" "bradpc-build flags"
   assert_eq "$(cat "$d/logs/bradpc-raw-rwork.log")" "/var/tmp/codex-shake-build/$sha12" "default remote work dir"
-  assert_contains "$(cat "$d/logs/bradpc-build.log")" "HOST=epsal@bradpc DISTRO=BRADPC-Build"
+  assert_contains "$(cat "$d/logs/bradpc-build.log")" "HOST_SET= HOST= DISTRO_SET= DISTRO="
   assert_eq "$(cat "$d/logs/remote-cargo.log")" "$expected_tag" "remote cargo stamped tag"
+  assert_not_contains "$(cat "$d/logs/remote-rusty-v8.log")" "wrong-v8" "leaked RUSTY_V8_* must be cleared"
+  assert_not_contains "$(cat "$d/logs/remote-rusty-v8.log")" "wrong-target" "leaked RUSTY_V8_TARGET must be cleared"
+  assert_contains "$(cat "$d/logs/remote-rusty-v8.log")" "/work/out/v8.a" "inner build must resolve rusty_v8 for sha"
 
-  # 3. Transfer used WSL SSH path as user build in BRADPC-Build and verified sha256.
-  assert_contains "$(cat "$d/logs/ssh.log")" "epsal@bradpc wsl.exe -d BRADPC-Build -u build --cd ~ --exec /bin/bash -s"
+  # 3. Transfer used WSL SSH path with ConnectTimeout and -- separator, and verified sha256.
+  assert_contains "$(cat "$d/logs/ssh.log")" "-o ConnectTimeout=15"
+  assert_contains "$(cat "$d/logs/ssh.log")" "-- epsal@bradpc wsl.exe -d BRADPC-Build -u build --cd ~ --exec /bin/bash -s"
   assert_contains "$out" "verified sha256"
 
   # 4. Install, verify-version, activate, and last-local-deploy.json succeeded.
@@ -571,6 +633,7 @@ test_first_build_counter_n1_leaves_remote_counter_absent() {
   STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
   STUB_REMOTE_STAGE="$d/remote-stage" \
   STUB_REMOTE_BIN="$d/remote-bin" \
+  STUB_ORIGIN_BARE="$d/origin.git" \
   STUB_IDENTITY_HELPER="$identity_helper" \
   STUB_RECORD_SEEDED_COUNTER=1 \
   bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD >/dev/null 2>&1
@@ -611,8 +674,8 @@ test_no_activate_keep_worktree_explicit_user_remote_repo_and_discard() {
       --build-host alice@bradpc --no-activate --keep-worktree HEAD 2>&1
   )
 
-  assert_contains "$(cat "$d/logs/bradpc-build.log")" "HOST=alice@bradpc DISTRO=BRADPC-Build"
-  assert_contains "$(cat "$d/logs/ssh.log")" "alice@bradpc wsl.exe -d BRADPC-Build -u build"
+  assert_contains "$(cat "$d/logs/bradpc-build.log")" "HOST_SET=1 HOST=alice@bradpc"
+  assert_contains "$(cat "$d/logs/ssh.log")" "-- alice@bradpc wsl.exe -d BRADPC-Build -u build"
   [[ -x "$d/home/$expected_tag/codex" ]] || fail "installed binary missing with --no-activate"
   assert_eq "$(readlink "$d/home/current")" "keep-current-tag" "current must stay unchanged with --no-activate"
   [[ ! -e "$d/home/last-local-deploy.json" ]] || fail "last-local-deploy.json must not be written with --no-activate"
@@ -680,6 +743,7 @@ test_remote_dry_run_tag_mismatch_stops_before_cargo() {
     STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
     STUB_REMOTE_STAGE="$d/remote-stage" \
     STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" \
     STUB_IDENTITY_HELPER="$identity_helper" \
     STUB_FORCE_TAG_MISMATCH=1 \
     bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
@@ -716,6 +780,7 @@ test_sha256_mismatch_aborts_install_and_cleans_local_tmp() {
     STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
     STUB_REMOTE_STAGE="$d/remote-stage" \
     STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" \
     STUB_IDENTITY_HELPER="$identity_helper" \
     STUB_CORRUPT_TRANSFER=1 \
     bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
@@ -749,6 +814,7 @@ test_verify_version_failure_on_install_host_aborts_before_activation() {
     STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
     STUB_REMOTE_STAGE="$d/remote-stage" \
     STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" \
     STUB_IDENTITY_HELPER="$identity_helper" \
     STUB_CORRUPT_BINARY_VERSION=1 \
     bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
@@ -814,6 +880,7 @@ test_custom_work_dir_keeps_remote_out_and_refuses_discard() {
   STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
   STUB_REMOTE_STAGE="$d/remote-stage" \
   STUB_REMOTE_BIN="$d/remote-bin" \
+  STUB_ORIGIN_BARE="$d/origin.git" \
   STUB_IDENTITY_HELPER="$identity_helper" \
   bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc \
     --work-dir "$custom_rwork" HEAD >/dev/null 2>&1
@@ -857,6 +924,196 @@ test_host_forwards_build_host() {
   assert_contains "$(cat "$d/logs/ssh-host-cmd.log")" "--dry-run"
 }
 
+test_preflight_checks_before_counter_allocation() {
+  local d="$test_root/preflight"
+  mkdir -p "$d"
+  create_fixture_repo "$d" true
+  setup_stub_env "$d"
+
+  local rc out
+
+  # 1. Local filesystem origin URL is rejected before allocating counter (dry-run & real).
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" remote set-url origin "$d/origin.git"
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "local origin path exit code"
+  assert_contains "$out" "is a local path that bradpc cannot clone"
+  [[ ! -e "$d/counter" ]] || fail "counter must not be created for local origin URL"
+
+  # 2. file:// origin URL is also rejected.
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" remote set-url origin "file://$d/origin.git"
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc --dry-run HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "file:// origin URL exit code"
+  assert_contains "$out" "is a local path that bradpc cannot clone"
+  [[ ! -e "$d/counter" ]] || fail "counter must not be created for file:// origin URL"
+
+  # Restore network origin URL.
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" remote set-url origin "https://codex.invalid/epsalmond/codex.git"
+
+  # 3. Unpushed commit is rejected before counter allocation (dry-run & real).
+  printf 'unpushed\n' > "$d/repo/unpushed.txt"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$d/repo" add unpushed.txt
+  GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+    GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" commit -qm "unpushed commit"
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "unpushed commit exit code"
+  assert_contains "$out" "is not reachable from origin"
+  [[ ! -e "$d/counter" ]] || fail "counter must not be created for unpushed commit"
+
+  # 4. Commit missing codex-rs/tui/src/fork_update.rs is rejected before counter allocation.
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$d/repo" rm -q codex-rs/tui/src/fork_update.rs
+  GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+    GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" commit -qm "remove fork_update"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$d/origin.git.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://codex.invalid/epsalmond/codex.git" \
+    git -C "$d/repo" push -q origin main
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "missing fork_update.rs exit code"
+  assert_contains "$out" "missing codex-rs/tui/src/fork_update.rs"
+  [[ ! -e "$d/counter" ]] || fail "counter must not be created when fork_update.rs is missing"
+}
+
+test_remote_symlink_hardening_and_failed_dry_run_output() {
+  local d="$test_root/symlink-hardening"
+  mkdir -p "$d/home" "$d/bin" "$d/real-target"
+  create_fixture_repo "$d" true
+  setup_stub_env "$d"
+
+  local sha sha12 rc out
+  sha=$(git -C "$d/repo" rev-parse HEAD)
+  sha12=${sha:0:12}
+
+  # 1. Symlink $rwork pointing to a directory WITH .shake-remote-build must still be rejected.
+  printf '%s\n' "$sha" > "$d/real-target/.shake-remote-build"
+  ln -s "$d/real-target" "$d/remote-var-tmp/codex-shake-build/$sha12"
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BIN_DIR="$d/bin" \
+    CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    STUB_LOGS="$d/logs" STUB_TMP="$d/tmp" \
+    STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
+    STUB_REMOTE_STAGE="$d/remote-stage" STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" STUB_IDENTITY_HELPER="$identity_helper" \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "symlink rwork exit code"
+  assert_contains "$out" "is a symlink, which this script does not follow"
+  rm -f "$d/remote-var-tmp/codex-shake-build/$sha12"
+
+  # 2. Symlink $rrepo inside $rwork must be rejected before rm -rf.
+  mkdir -p "$d/remote-var-tmp/codex-shake-build/$sha12" "$d/victim"
+  printf '%s\n' "$sha" > "$d/remote-var-tmp/codex-shake-build/$sha12/.shake-remote-build"
+  printf 'precious\n' > "$d/victim/keep.txt"
+  ln -s "$d/victim" "$d/remote-var-tmp/codex-shake-build/$sha12/repo"
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BIN_DIR="$d/bin" \
+    CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    STUB_LOGS="$d/logs" STUB_TMP="$d/tmp" \
+    STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
+    STUB_REMOTE_STAGE="$d/remote-stage" STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" STUB_IDENTITY_HELPER="$identity_helper" \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "symlink rrepo exit code"
+  assert_contains "$out" "is a symlink, which this script does not follow"
+  [[ -f "$d/victim/keep.txt" ]] || fail "symlink target must not be deleted"
+  rm -rf "$d/remote-var-tmp/codex-shake-build/$sha12"
+
+  # 3. Failed remote --dry-run exits non-zero and prints diagnostics.
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BIN_DIR="$d/bin" \
+    CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    STUB_LOGS="$d/logs" STUB_TMP="$d/tmp" \
+    STUB_REMOTE_VAR_TMP="$d/remote-var-tmp" \
+    STUB_REMOTE_STAGE="$d/remote-stage" STUB_REMOTE_BIN="$d/remote-bin" \
+    STUB_ORIGIN_BARE="$d/origin.git" STUB_IDENTITY_HELPER="$identity_helper" \
+    STUB_FORCE_REMOTE_DRY_RUN_FAIL=1 \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "17" "failed remote dry-run exit code"
+  assert_contains "$out" "captured-dry-run-stdout"
+}
+
+test_non_git_script_root_requires_matching_repo_scripts() {
+  local d="$test_root/non-git-root"
+  mkdir -p "$d/copied/scripts" "$d/copied/.github/scripts"
+  create_fixture_repo "$d" true
+  setup_stub_env "$d"
+
+  cp "$script" "$d/copied/scripts/shake-local-install.sh"
+  cp "$repo_root/.github/scripts/fork-release-build.sh" \
+    "$repo_root/.github/scripts/fork-build-identity.py" \
+    "$d/copied/.github/scripts/"
+
+  # 1. When $repo lacks matching scripts (simulating stale checkout via --host),
+  #    it fails loudly BEFORE allocating counter N.
+  local rc=0 out
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$d/copied/scripts/shake-local-install.sh" \
+      --repo "$d/repo" --version 0.163.0 --build-host bradpc --dry-run HEAD 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "mismatched repo scripts exit code"
+  assert_contains "$out" "differs from this script"
+  [[ ! -e "$d/counter" ]] || fail "counter must not be created when repo scripts differ"
+
+  # 2. When $repo has matching scripts, --dry-run succeeds cleanly.
+  cp "$script" "$d/repo/scripts/shake-local-install.sh"
+  cp "$repo_root/.github/scripts/fork-release-build.sh" \
+    "$repo_root/.github/scripts/fork-build-identity.py" \
+    "$d/repo/.github/scripts/"
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$d/copied/scripts/shake-local-install.sh" \
+      --repo "$d/repo" --version 0.163.0 --build-host bradpc --dry-run HEAD 2>&1
+  )
+  assert_contains "$out" "build host    bradpc"
+}
+
 run_test test_help_and_argument_validation
 run_test test_dry_run_without_rust_toolchain
 run_test test_end_to_end_counter_seed_build_transfer_verify_activate_cleanup
@@ -868,6 +1125,9 @@ run_test test_verify_version_failure_on_install_host_aborts_before_activation
 run_test test_bradpc_build_failure_propagates_exit_code_and_cleans_local_tmp
 run_test test_custom_work_dir_keeps_remote_out_and_refuses_discard
 run_test test_host_forwards_build_host
+run_test test_preflight_checks_before_counter_allocation
+run_test test_remote_symlink_hardening_and_failed_dry_run_output
+run_test test_non_git_script_root_requires_matching_repo_scripts
 
 printf '\nRan %d tests, %d failed\n' "$tests_run" "$tests_failed"
 ((tests_failed == 0))

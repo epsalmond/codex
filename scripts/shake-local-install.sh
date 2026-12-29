@@ -42,7 +42,9 @@ Options:
                      host counter to N-1, runs a remote --dry-run to verify the
                      tag, builds with --no-activate under /var/tmp, transfers
                      the archive over WSL SSH with sha256 verification, and
-                     installs, verifies, and activates it here.
+                     installs, verifies, and activates it here. Without
+                     --remote-repo, <commit-ish> must already be pushed to the
+                     network origin/fork remote so HOST can clone it.
   --remote-repo DIR  Repository on SSH_HOST (with --host; default: this
                      repository's path relative to $HOME), or an existing git
                      checkout on --build-host (default: clone into remote work).
@@ -72,7 +74,6 @@ Environment:
                        Linux: skip building bwrap and reuse the installed one.
   BRADPC_BUILD_HOST    SSH target for --build-host bradpc (default epsal@bradpc).
   BRADPC_BUILD_DISTRO  WSL distro on bradpc (default BRADPC-Build).
-  BRADPC_BUILD_USER    WSL user inside BRADPC_BUILD_DISTRO (default build).
   BRADPC_BUILD_SSH_COMMAND
                        SSH binary used for WSL transfers (default ssh).
 EOF
@@ -136,7 +137,7 @@ sha256_file() {
 wsl_run() {
   local remote_script=$1
   printf '%s\n' "$remote_script" |
-    "$ssh_cmd" -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -T -e none \
+    "$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -T -e none -- \
       "$build_ssh_host" \
       "wsl.exe -d $wsl_distro -u $wsl_user --cd ~ --exec /bin/bash -s"
 }
@@ -184,15 +185,20 @@ fi
 build_ssh_host="" wsl_distro="" wsl_user="" ssh_cmd="${BRADPC_BUILD_SSH_COMMAND:-ssh}"
 if [[ -n "$build_host" ]]; then
   case "$build_host" in
+    -*) die "invalid --build-host '$build_host' (must not start with '-')" ;;
     bradpc) build_ssh_host="${BRADPC_BUILD_HOST:-epsal@bradpc}" ;;
     *@bradpc) build_ssh_host="$build_host" ;;
     *) die "unsupported --build-host '$build_host' (supported: bradpc or USER@bradpc)" ;;
   esac
+  [[ "$build_ssh_host" != -* ]] || die "invalid BRADPC_BUILD_HOST: $build_ssh_host"
   wsl_distro="${BRADPC_BUILD_DISTRO:-BRADPC-Build}"
   wsl_user="${BRADPC_BUILD_USER:-build}"
   wsl_ident_re='^[A-Za-z0-9._-]+$'
   [[ "$wsl_distro" =~ $wsl_ident_re ]] || die "invalid BRADPC_BUILD_DISTRO: $wsl_distro"
   [[ "$wsl_user" =~ $wsl_ident_re ]] || die "invalid BRADPC_BUILD_USER: $wsl_user"
+  if [[ "$wsl_user" != build ]]; then
+    die "BRADPC_BUILD_USER=$wsl_user is not supported with --build-host $build_host (bradpc-build always runs jobs as WSL user 'build')"
+  fi
 fi
 ci_run="" ci_attempt=""
 if [[ -n "$ci_identity" ]]; then
@@ -485,8 +491,12 @@ if [[ -n "$build_host" ]]; then
   [[ "$remote_work_dir" == /* && "$remote_work_dir" != "/" ]] ||
     die "--work-dir with --build-host must be an absolute path: $remote_work_dir"
   case "/$remote_work_dir/" in
-    */../*) die "--work-dir with --build-host must not contain '..': $remote_work_dir" ;;
+    */../* | */./*)
+      die "--work-dir with --build-host must not contain '.' or '..' segments: $remote_work_dir"
+      ;;
   esac
+  [[ "$remote_work_dir" != "$remote_work_base" ]] ||
+    die "--work-dir with --build-host must be a subdirectory, not $remote_work_base itself"
   if [[ "$(dirname "$remote_work_dir")" == "$remote_work_base" ]]; then
     remote_managed=true
   fi
@@ -561,12 +571,46 @@ if [[ -n "$build_host" ]]; then
   [[ "$target" == x86_64-unknown-linux-gnu ]] ||
     die "--build-host $build_host only supports x86_64-unknown-linux-gnu (got $target)"
 
-  origin_url=""
+  # Preflight everything we can check locally before allocating a counter
+  # number so rejected runs never burn local build identities.
+  git -C "$repo" cat-file -e "$sha:codex-rs/tui/src/fork_update.rs" 2>/dev/null ||
+    die "commit $sha12 is missing codex-rs/tui/src/fork_update.rs needed for verify-version"
+
+  bradpc_cwd=$repo
+  if git -C "$script_root" rev-parse --show-toplevel >/dev/null 2>&1; then
+    bradpc_cwd=$script_root
+  else
+    for rel in scripts/shake-local-install.sh .github/scripts/fork-release-build.sh .github/scripts/fork-build-identity.py; do
+      if [[ ! -f "$repo/$rel" ]] || ! cmp -s "$script_root/$rel" "$repo/$rel"; then
+        die "$script_root is not a git checkout and $repo/$rel differs from this script; update $repo or run from a checkout containing this script"
+      fi
+    done
+  fi
+
+  origin_remote="" origin_url=""
   if [[ -z "$remote_repo" ]]; then
-    origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null ||
-      git -C "$repo" remote get-url fork 2>/dev/null || true)
+    if origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null); then
+      origin_remote=origin
+    elif origin_url=$(git -C "$repo" remote get-url fork 2>/dev/null); then
+      origin_remote=fork
+    fi
     [[ -n "$origin_url" ]] ||
       die "cannot determine remote clone URL from $repo (no origin or fork remote); pass --remote-repo"
+    case "$origin_url" in
+      https://* | http://* | ssh://* | git://*) ;;
+      /* | ./* | ../* | file://*)
+        die "remote '$origin_remote' URL ($origin_url) is a local path that $build_host cannot clone; push to a network remote or pass --remote-repo"
+        ;;
+      *:*) ;;
+      *)
+        die "remote '$origin_remote' URL ($origin_url) is not a network clone URL that $build_host can reach; pass --remote-repo"
+        ;;
+    esac
+    if [[ -z "$(git -C "$repo" for-each-ref --contains "$sha" "refs/remotes/$origin_remote" 2>/dev/null)" ]]; then
+      git -C "$repo" fetch --no-tags --quiet "$origin_remote" 2>/dev/null || true
+      [[ -n "$(git -C "$repo" for-each-ref --contains "$sha" "refs/remotes/$origin_remote" 2>/dev/null)" ]] ||
+        die "commit $sha12 is not reachable from $origin_remote ($origin_url); push it to $origin_remote or pass --remote-repo"
+    fi
   fi
 
   # Step 1: Allocate (or preview on --dry-run) the local build counter on the
@@ -641,14 +685,25 @@ EOF
 sha=$1 version=$2 expected_tag=$3 build_num=$4 target=$5
 rwork=$6 rrepo_arg=$7 origin_url=$8 keep_wt=$9 rmanaged=${10}
 
+# Clear rusty_v8 env set by bradpc-build setup for caller Cargo.lock, not $sha.
+unset RUSTY_V8_ARCHIVE RUSTY_V8_SRC_BINDING_PATH RUSTY_V8_TARGET
+
+no_link() {
+  [[ ! -L "$1" ]] || {
+    printf "shake-local-install: %s is a symlink, which this script does not follow\n" "$1" >&2
+    exit 1
+  }
+}
+
 [[ -f scripts/shake-local-install.sh ]] || {
   printf "shake-local-install: scripts/shake-local-install.sh not found in %s\n" "$PWD" >&2
   exit 1
 }
 
+no_link "$rwork"
 if [[ "$rmanaged" == true ]]; then
-  if [[ ( -e "$rwork" || -L "$rwork" ) && ! -f "$rwork/.shake-remote-build" ]]; then
-    if [[ -L "$rwork" || ! -d "$rwork" ]] || [[ -n "$(ls -A "$rwork" 2>/dev/null)" ]]; then
+  if [[ -e "$rwork" && ! -f "$rwork/.shake-remote-build" ]]; then
+    if [[ ! -d "$rwork" ]] || [[ -n "$(ls -A "$rwork" 2>/dev/null)" ]]; then
       printf "shake-local-install: %s was not made by this script; move it away or pass --work-dir\n" "$rwork" >&2
       exit 1
     fi
@@ -656,15 +711,12 @@ if [[ "$rmanaged" == true ]]; then
   mkdir -p "$rwork"
   printf "%s\n" "$sha" > "$rwork/.shake-remote-build"
 else
-  [[ ! -L "$rwork" ]] || {
-    printf "shake-local-install: %s is a symlink, which this script does not follow\n" "$rwork" >&2
-    exit 1
-  }
   mkdir -p "$rwork"
 fi
 
 rhome="$rwork/shake-home"
 rcounter="$rwork/local-build-counter"
+no_link "$rhome"
 rm -rf "$rhome"
 mkdir -p "$rhome"
 
@@ -683,6 +735,7 @@ if [[ -n "$rrepo_arg" ]]; then
   fi
 else
   rrepo="$rwork/repo"
+  no_link "$rrepo"
   if [[ -d "$rrepo/.git" ]]; then
     if ! git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null; then
       git -C "$rrepo" fetch --quiet --all || true
@@ -690,6 +743,7 @@ else
         git -C "$rrepo" fetch --no-tags --quiet origin "$sha"
     fi
   else
+    no_link "$rwork/work/src"
     rm -rf "$rrepo" "$rwork/work/src"
     git clone --no-checkout --quiet "$origin_url" "$rrepo"
     if ! git -C "$rrepo" rev-parse --verify --quiet "$sha^{commit}" >/dev/null; then
@@ -710,9 +764,13 @@ common_args=(
 )
 [[ "$keep_wt" == true ]] && common_args+=(--keep-worktree)
 
+dry_rc=0
 dry_out=$(CODEX_SHAKE_HOME="$rhome" CODEX_SHAKE_BUILD_COUNTER="$rcounter" \
-  bash scripts/shake-local-install.sh --dry-run "${common_args[@]}" "$sha")
-printf "%s\n" "$dry_out"
+  bash scripts/shake-local-install.sh --dry-run "${common_args[@]}" "$sha") || dry_rc=$?
+[[ -n "$dry_out" ]] && printf "%s\n" "$dry_out"
+if ((dry_rc != 0)); then
+  exit "$dry_rc"
+fi
 remote_tag=$(printf "%s\n" "$dry_out" | awk '\''$1 == "tag" { print $2; exit }'\'')
 if [[ "$remote_tag" != "$expected_tag" ]]; then
   printf "shake-local-install: build host tag mismatch: got %s, expected %s\n" \
@@ -730,17 +788,24 @@ archive="$rwork/work/out/codex-$target.tar.gz"
 }
 sha256sum -- "$archive" > "$archive.sha256"'
 
-  bradpc_cwd=$repo
-  if git -C "$script_root" rev-parse --show-toplevel >/dev/null 2>&1; then
-    bradpc_cwd=$script_root
+  # Preserve bradpc-build Wake-on-LAN: bradpc-build disables WAKE_MAC whenever
+  # BRADPC_BUILD_HOST is present in the environment, so only pass it when the
+  # target differs from the default or BRADPC_BUILD_HOST was already set.
+  bradpc_env=()
+  if [[ "$build_host" != bradpc && "$build_host" != epsal@bradpc ]]; then
+    bradpc_env+=(BRADPC_BUILD_HOST="$build_ssh_host")
+  elif [[ "$build_host" == epsal@bradpc && -n "${BRADPC_BUILD_HOST:-}" ]]; then
+    bradpc_env+=(BRADPC_BUILD_HOST="$build_ssh_host")
+  fi
+  if [[ -n "${BRADPC_BUILD_DISTRO:-}" ]]; then
+    bradpc_env+=(BRADPC_BUILD_DISTRO="$wsl_distro")
   fi
 
   say "building $tag on $build_host via bradpc-build ($remote_work_dir)"
   bradpc_rc=0
   (
     cd "$bradpc_cwd"
-    BRADPC_BUILD_HOST="$build_ssh_host" \
-    BRADPC_BUILD_DISTRO="$wsl_distro" \
+    env ${bradpc_env[@]+"${bradpc_env[@]}"} \
       bradpc-build --bradpc-only --wait-for-slot -- \
         bash -c "$remote_build_script" _ \
           "$sha" "$version" "$tag" "$build_num" "$target" \
