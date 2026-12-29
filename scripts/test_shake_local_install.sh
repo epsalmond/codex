@@ -403,7 +403,7 @@ EOF
 
   # Populate a rustc/cargo-free wrapper bin directory so we verify --build-host
   # does not require rustc or cargo on the install host.
-  for tool in bash sh env git tar gzip readlink ln ls cp cmp install tee awk sed tr grep mkdir rm mv chmod cat mktemp dirname uname python3 sha256sum date head tail cut; do
+  for tool in bash sh env git tar gzip readlink ln ls cp cmp install tee awk sed tr grep sort mkdir rm mv chmod cat mktemp dirname uname python3 sha256sum date head tail cut; do
     real_path=$(command -v "$tool" 2>/dev/null || true)
     if [[ -n "$real_path" && ! -e "$dir/local-bin/$tool" ]]; then
       ln -s "$real_path" "$dir/local-bin/$tool"
@@ -1135,6 +1135,119 @@ test_non_git_script_root_requires_matching_repo_scripts() {
   assert_contains "$out" "build host    bradpc"
 }
 
+test_tag_only_reachability_without_mutating_local_tags() {
+  local d="$test_root/tag-only"
+  mkdir -p "$d"
+  create_fixture_repo "$d" true
+  setup_stub_env "$d"
+
+  # Point origin at a network ssh:// URL backed by a tiny GIT_SSH_COMMAND
+  # talking real git-upload-pack / git-receive-pack to $d/origin.git.
+  cat > "$d/git-ssh-stub" <<'SSHSTUB'
+#!/bin/sh
+cmd=$(printf '%s' "$2" | awk '{ print $1 }')
+exec "$cmd" "$STUB_SSH_BARE_REPO"
+SSHSTUB
+  chmod 755 "$d/git-ssh-stub"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" remote set-url origin "ssh://codex.invalid/origin.git"
+
+  # Create commits that are NOT on origin/main:
+  # - commit_light: pushed only via lightweight tag
+  # - commit_parent -> commit_annot: pushed only via annotated tag on commit_annot
+  # - commit_unpushed: never pushed anywhere
+  local commit_light commit_parent commit_annot commit_unpushed out rc
+  printf 'light\n' > "$d/repo/light.txt"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$d/repo" add light.txt
+  GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+    GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" commit -qm "lightweight tag commit"
+  commit_light=$(git -C "$d/repo" rev-parse HEAD)
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_SSH_COMMAND="$d/git-ssh-stub" STUB_SSH_BARE_REPO="$d/origin.git" \
+    git -C "$d/repo" push -q origin "$commit_light:refs/tags/lightweight-only"
+
+  printf 'parent\n' > "$d/repo/parent.txt"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$d/repo" add parent.txt
+  GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+    GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" commit -qm "parent of annotated tag"
+  commit_parent=$(git -C "$d/repo" rev-parse HEAD)
+
+  printf 'annot\n' > "$d/repo/annot.txt"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$d/repo" add annot.txt
+  GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+    GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" commit -qm "annotated tag commit"
+  commit_annot=$(git -C "$d/repo" rev-parse HEAD)
+  GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" tag -a -m "annotated release" annotated-only "$commit_annot"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_SSH_COMMAND="$d/git-ssh-stub" STUB_SSH_BARE_REPO="$d/origin.git" \
+    git -C "$d/repo" push -q origin refs/tags/annotated-only
+  # Remove local tag so reachability must come from remote ls-remote (not local tags).
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" tag -d annotated-only >/dev/null
+
+  printf 'unpushed\n' > "$d/repo/unpushed.txt"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$d/repo" add unpushed.txt
+  GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+    GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$d/repo" commit -qm "unpushed commit"
+  commit_unpushed=$(git -C "$d/repo" rev-parse HEAD)
+
+  # 1. Lightweight tag commit succeeds on --dry-run.
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    GIT_SSH_COMMAND="$d/git-ssh-stub" STUB_SSH_BARE_REPO="$d/origin.git" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc --dry-run "$commit_light" 2>&1
+  )
+  assert_contains "$out" "commit        $commit_light"
+
+  # 2. Peeled annotated tag commit succeeds on --dry-run.
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    GIT_SSH_COMMAND="$d/git-ssh-stub" STUB_SSH_BARE_REPO="$d/origin.git" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc --dry-run "$commit_annot" 2>&1
+  )
+  assert_contains "$out" "commit        $commit_annot"
+
+  # 3. Ancestor of a pushed annotated tag succeeds on --dry-run.
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    GIT_SSH_COMMAND="$d/git-ssh-stub" STUB_SSH_BARE_REPO="$d/origin.git" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc --dry-run "$commit_parent" 2>&1
+  )
+  assert_contains "$out" "commit        $commit_parent"
+
+  # Local refs/tags must remain empty (ls-remote must not mutate local tags).
+  assert_eq "$(git -C "$d/repo" tag -l)" "" "local refs/tags must stay untouched"
+
+  # 4. Unpushed commit still fails before counter allocation.
+  rc=0
+  out=$(
+    PATH="$d/local-bin" TMPDIR="$d/tmp" \
+    GIT_SSH_COMMAND="$d/git-ssh-stub" STUB_SSH_BARE_REPO="$d/origin.git" \
+    CODEX_SHAKE_HOME="$d/home" CODEX_SHAKE_BUILD_COUNTER="$d/counter" \
+    SHAKE_LOCAL_INSTALL_TARGET=x86_64-unknown-linux-gnu \
+    bash "$script" --repo "$d/repo" --version 0.163.0 --build-host bradpc "$commit_unpushed" 2>&1
+  ) || rc=$?
+  assert_eq "$rc" "1" "unpushed commit exit code"
+  assert_contains "$out" "is not reachable from origin"
+  [[ ! -e "$d/counter" ]] || fail "counter must not be created for unpushed commit"
+}
+
 run_test test_help_and_argument_validation
 run_test test_dry_run_without_rust_toolchain
 run_test test_end_to_end_counter_seed_build_transfer_verify_activate_cleanup
@@ -1149,6 +1262,7 @@ run_test test_host_forwards_build_host
 run_test test_preflight_checks_before_counter_allocation
 run_test test_remote_symlink_hardening_and_failed_dry_run_output
 run_test test_non_git_script_root_requires_matching_repo_scripts
+run_test test_tag_only_reachability_without_mutating_local_tags
 
 printf '\nRan %d tests, %d failed\n' "$tests_run" "$tests_failed"
 ((tests_failed == 0))

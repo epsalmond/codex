@@ -153,6 +153,30 @@ cleanup_remote_install() {
   return "$status"
 }
 
+remote_commit_reachable() {
+  local remote_refs tip local_tips
+  [[ -n "$(git -C "$repo" for-each-ref --contains "$sha" "refs/remotes/$origin_remote" 2>/dev/null)" ]] && return 0
+  git -C "$repo" fetch --no-tags --quiet "$origin_remote" 2>/dev/null || true
+  [[ -n "$(git -C "$repo" for-each-ref --contains "$sha" "refs/remotes/$origin_remote" 2>/dev/null)" ]] && return 0
+  remote_refs=$(git -C "$repo" ls-remote --heads --tags "$origin_remote" 2>/dev/null || true)
+  [[ -n "$remote_refs" ]] || return 1
+  # Exact match against any advertised branch tip or lightweight/peeled tag.
+  if awk -v sha="$sha" '$1 == sha { found = 1; exit } END { exit !found }' <<< "$remote_refs"; then
+    return 0
+  fi
+  # Ancestor match against any advertised head/tag commit present locally.
+  local_tips=$(awk '{ print $1 }' <<< "$remote_refs" | sort -u |
+    git -C "$repo" cat-file --batch-check='%(objecttype) %(objectname)' 2>/dev/null |
+    awk '$1 == "commit" { print $2 }' || true)
+  while IFS= read -r tip; do
+    [[ -n "$tip" ]] || continue
+    if git -C "$repo" merge-base --is-ancestor "$sha" "$tip" 2>/dev/null; then
+      return 0
+    fi
+  done <<< "$local_tips"
+  return 1
+}
+
 commitish="" version="" repo="" work_dir="" keep_worktree=false activate=true
 host="" build_host="" remote_repo="" dry_run=false ci_identity="" discard=false
 while (($# > 0)); do
@@ -606,11 +630,8 @@ if [[ -n "$build_host" ]]; then
         die "remote '$origin_remote' URL ($origin_url) is not a network clone URL that $build_host can reach; pass --remote-repo"
         ;;
     esac
-    if [[ -z "$(git -C "$repo" for-each-ref --contains "$sha" "refs/remotes/$origin_remote" 2>/dev/null)" ]]; then
-      git -C "$repo" fetch --no-tags --quiet "$origin_remote" 2>/dev/null || true
-      [[ -n "$(git -C "$repo" for-each-ref --contains "$sha" "refs/remotes/$origin_remote" 2>/dev/null)" ]] ||
-        die "commit $sha12 is not reachable from $origin_remote ($origin_url); push it to $origin_remote or pass --remote-repo"
-    fi
+    remote_commit_reachable ||
+      die "commit $sha12 is not reachable from $origin_remote ($origin_url); push it to $origin_remote or pass --remote-repo"
   fi
 
   # Step 1: Allocate (or preview on --dry-run) the local build counter on the
