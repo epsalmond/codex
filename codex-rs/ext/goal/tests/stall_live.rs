@@ -170,17 +170,18 @@ fn running_terminal_header_accepts_optional_work_kind_and_matches_structured_dig
             "original_token_count": 0,
             "output": "",
         });
-        let mut structured = json!({
-            "chunk_id": "chunk-b",
-            "wall_time_seconds": 1.25,
-            "session_id": 99,
-            "original_token_count": 0,
-            "output": "",
-        });
+        let mut structured = serde_json::Map::new();
         if let Some(kind) = work_kind {
+            // Match UnifiedExecCodeModeResult field order under serde_json/preserve_order.
             expected["work_kind"] = json!(kind);
-            structured["work_kind"] = json!(kind);
+            structured.insert("work_kind".to_owned(), json!(kind));
         }
+        structured.insert("chunk_id".to_owned(), json!("chunk-b"));
+        structured.insert("wall_time_seconds".to_owned(), json!(1.25));
+        structured.insert("session_id".to_owned(), json!(99));
+        structured.insert("original_token_count".to_owned(), json!(0));
+        structured.insert("output".to_owned(), json!(""));
+        let structured = serde_json::Value::Object(structured);
         assert_eq!(adapted, expected);
         let observation = observe("write_stdin", adapted);
         assert_eq!(observation, observe("write_stdin", structured));
