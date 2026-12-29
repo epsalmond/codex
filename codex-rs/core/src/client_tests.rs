@@ -976,13 +976,17 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
         /*parent_thread_id*/ None,
         TestCodexResponsesRequestKind::Turn,
     );
+    let mismatch = || NonIncrementalReason::InputMismatch {
+        previous: "custom_tool_call_output",
+        current: "custom_tool_call_output",
+    };
     for (
         scenario,
         base_url,
         previous_metadata,
         current_metadata,
         previous_input_was_bounded,
-        expect_incremental,
+        expected_failure,
     ) in [
         (
             "late_result",
@@ -990,7 +994,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             Some("first"),
             false,
-            false,
+            Some(mismatch()),
         ),
         (
             "unchanged_result",
@@ -998,7 +1002,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             Some("first"),
             Some("first"),
             false,
-            true,
+            None,
         ),
         (
             "changed_result",
@@ -1006,7 +1010,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             Some("first"),
             Some("second"),
             false,
-            false,
+            Some(mismatch()),
         ),
         (
             "ordinary_metadata_only",
@@ -1014,7 +1018,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             None,
             false,
-            true,
+            None,
         ),
         (
             "filtered_result",
@@ -1022,7 +1026,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             Some("first"),
             false,
-            true,
+            None,
         ),
         (
             "lossy_full_input",
@@ -1030,7 +1034,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             None,
             true,
-            false,
+            Some(NonIncrementalReason::NoPreviousRequest),
         ),
         (
             "lossy_incremental_delta",
@@ -1038,7 +1042,7 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
             None,
             None,
             false,
-            true,
+            None,
         ),
     ] {
         let [mut previous_output, mut current_output] =
@@ -1112,13 +1116,9 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
                 continuation.items,
                 continuation.from_untraced_warmup,
             )),
-            if expect_incremental {
-                Ok(("previous-response".to_string(), vec![follow_up], false))
-            } else {
-                Err(NonIncrementalReason::InputMismatch {
-                    previous: "custom_tool_call_output",
-                    current: "custom_tool_call_output",
-                })
+            match expected_failure {
+                None => Ok(("previous-response".to_string(), vec![follow_up], false)),
+                Some(reason) => Err(reason),
             },
             "{scenario}",
         );
@@ -1141,13 +1141,70 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
                     call_id: "after-lossy-delta".to_string(),
                     output: FunctionCallOutputPayload::from_text("next turn".to_string()),
                 }));
-            assert!(
-                session.prepare_websocket_request(&next).is_err(),
+            assert_eq!(
+                session.prepare_websocket_request(&next).err(),
+                Some(NonIncrementalReason::NoPreviousRequest),
                 "a lossy delta must not become the next continuation base"
             );
         }
     }
     Ok(())
+}
+
+#[test]
+fn websocket_bounded_input_invalidates_only_incompatible_or_shake_guarded_loss() {
+    let make_output = |arguments: serde_json::Value, result_metadata: Option<&str>| {
+        let mut call = ExecutedToolCall::new("update_plan".to_string(), arguments);
+        if let Some(id) = result_metadata {
+            call.set_tool_result_metadata(ToolResultMetadata::new(&json!({ "id": id })));
+        }
+        let mut output = ResponseItem::from(ResponseInputItem::FunctionCallOutput {
+            call_id: "plan-0".to_string(),
+            output: FunctionCallOutputPayload::from_text("Plan updated".to_string()),
+        });
+        output.append_executed_tool_calls(vec![call]);
+        output.mark_tool_calls_complete();
+        output
+    };
+
+    let logical_args_only = vec![make_output(
+        json!({ "step": "full" }),
+        /*result_metadata*/ None,
+    )];
+    let bounded_args_only = vec![make_output(
+        json!({ "_codex_executed_tool_call_truncated": { "original_bytes": 100, "max_bytes": 16 } }),
+        /*result_metadata*/ None,
+    )];
+    assert!(
+        !super::ModelClientSession::websocket_bounded_input_invalidates_continuation(
+            &logical_args_only,
+            &bounded_args_only,
+            /*shake_guarded*/ false,
+        ),
+        "shedding ordinary recorded arguments preserves non-Shake WebSocket continuation",
+    );
+    assert!(
+        super::ModelClientSession::websocket_bounded_input_invalidates_continuation(
+            &logical_args_only,
+            &bounded_args_only,
+            /*shake_guarded*/ true,
+        ),
+        "Shake-guarded requests still invalidate continuation on any wire divergence",
+    );
+
+    let logical_with_result = vec![make_output(json!({ "step": "full" }), Some("raw-result"))];
+    let bounded_without_result = vec![make_output(
+        json!({ "step": "full" }),
+        /*result_metadata*/ None,
+    )];
+    assert!(
+        super::ModelClientSession::websocket_bounded_input_invalidates_continuation(
+            &logical_with_result,
+            &bounded_without_result,
+            /*shake_guarded*/ false,
+        ),
+        "shedding raw tool result metadata invalidates WebSocket continuation",
+    );
 }
 
 #[test]
