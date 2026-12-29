@@ -697,14 +697,14 @@ impl Session {
         &self,
         turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
     ) -> bool {
-        let (owns_reservation, shutting_down) = {
+        let shutting_down = self.is_shutting_down().await || self.turn_starts_closed();
+        let owns_reservation = if shutting_down {
+            false
+        } else {
             let active = self.active_turn.lock().await;
-            let shutting_down = self.is_shutting_down().await || self.turn_starts_closed();
-            let owns_reservation = !shutting_down
-                && active.as_ref().is_some_and(|turn| {
-                    turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, turn_state)
-                });
-            (owns_reservation, shutting_down)
+            active.as_ref().is_some_and(|turn| {
+                turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, turn_state)
+            })
         };
         if !owns_reservation && shutting_down {
             self.clear_taskless_turn(turn_state).await;
