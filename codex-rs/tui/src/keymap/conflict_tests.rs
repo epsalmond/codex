@@ -85,6 +85,7 @@ fn conflicting_contexts_report_the_first_conflict_in_validation_order() {
         ("list", "move_up", "cancel"),
         ("agents", "search", "toggle_grouping"),
         ("approval", "open_fullscreen", "cancel"),
+        ("subagents", "stop", "close"),
     ];
     let mut config = serde_json::Map::new();
     for (context, first, second) in contexts {

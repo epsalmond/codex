@@ -4073,6 +4073,9 @@ impl App {
                     self.refresh_agent_picker_threads(app_server, root);
                 }
             }
+            AppEvent::StopAgentThread(thread_id) => {
+                self.stop_agent_picker_thread(app_server, thread_id).await;
+            }
             AppEvent::CloseAgentThread(thread_id) => {
                 self.close_agent_picker_thread(tui, app_server, thread_id).await?;
             }

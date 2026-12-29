@@ -627,3 +627,114 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     proxy.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn stop_agent_picker_thread_interrupts_only_selected_active_child_and_guards_stale_rows()
+-> Result<()> {
+    let (mut app, _app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let codex_home = tempdir()?;
+    app.config.codex_home = codex_home.path().to_path_buf().abs();
+    app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
+    let (mut app_server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+
+    let root = app_server
+        .start_thread(&app.config)
+        .await?
+        .session
+        .thread_id;
+    let active_child = app_server
+        .start_thread(&app.config)
+        .await?
+        .session
+        .thread_id;
+    let other_child = app_server
+        .start_thread(&app.config)
+        .await?
+        .session
+        .thread_id;
+    let stale_child = app_server
+        .start_thread(&app.config)
+        .await?
+        .session
+        .thread_id;
+    let idle_child = ThreadId::new();
+    let closed_child = ThreadId::new();
+    let untracked = ThreadId::new();
+
+    app.bind_task_root(root);
+    app.bind_thread_view(Some(root));
+    for (id, name, is_closed) in [
+        (root, None, false),
+        (active_child, Some("Active"), false),
+        (other_child, Some("Other"), false),
+        (stale_child, Some("Stale"), false),
+        (idle_child, Some("Idle"), false),
+        (closed_child, Some("Closed"), true),
+    ] {
+        app.upsert_agent_picker_thread(
+            id,
+            name.map(str::to_string),
+            Some("worker".to_string()),
+            is_closed,
+        );
+    }
+
+    // Seed active turns in local event stores for root, active_child, and other_child.
+    for (id, turn_id) in [
+        (root, "turn-root"),
+        (active_child, "turn-active-child"),
+        (other_child, "turn-other-child"),
+    ] {
+        app.ensure_thread_channel(id);
+        app.enqueue_thread_notification(id, turn_started_notification(id, turn_id))
+            .await?;
+    }
+    // Mark stale_child as running locally even though its backend thread has no active turn.
+    app.agents_mut().mark_running(stale_child);
+
+    let params = app.agent_picker_selection_view_params(/*selected*/ None);
+    app.chat_widget.show_selection_view(params);
+
+    // Root, idle, closed, and untracked rows must never emit turn/interrupt.
+    for non_stoppable in [root, idle_child, closed_child, untracked] {
+        app.stop_agent_picker_thread(&mut app_server, non_stoppable)
+            .await;
+    }
+    assert!(
+        recorded_params(&requests, "turn/interrupt").is_empty(),
+        "root/idle/closed/untracked rows must not interrupt any turn"
+    );
+
+    // Stale running row whose turn already completed must not interrupt another turn
+    // and must reconcile local running state to stopped.
+    app.stop_agent_picker_thread(&mut app_server, stale_child)
+        .await;
+    assert!(
+        recorded_params(&requests, "turn/interrupt").is_empty(),
+        "stale row with no active backend turn must not send turn/interrupt"
+    );
+    assert!(
+        !app.agents().get(&stale_child).unwrap().is_running,
+        "stale running child should be reconciled to stopped"
+    );
+
+    // Active child sends turn/interrupt targeting exactly its threadId and active turnId.
+    app.stop_agent_picker_thread(&mut app_server, active_child)
+        .await;
+    let interrupts = recorded_params(&requests, "turn/interrupt");
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(
+        interrupts[0]["threadId"].as_str(),
+        Some(active_child.to_string().as_str())
+    );
+    assert_eq!(interrupts[0]["turnId"].as_str(), Some("turn-active-child"));
+
+    app_server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}

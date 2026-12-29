@@ -150,6 +150,53 @@ pub(crate) struct SelectionSecondaryAction {
     pub footer_hint: Line<'static>,
 }
 
+/// A named per-row hotkey action dispatched on the highlighted row.
+///
+/// Pickers attach these to each [`SelectionItem`] so key dispatch and footer
+/// hints derive from the same configured bindings. Setting `action` to `None`
+/// keeps the key reserved as an explicit no-op on rows where the action is
+/// unavailable, optionally surfacing `disabled_hint` in the footer.
+pub(crate) struct SelectionRowAction {
+    pub id: &'static str,
+    pub keys: Vec<KeyBinding>,
+    pub hint: Option<ShortcutHint>,
+    pub label: &'static str,
+    pub action: Option<SelectionAction>,
+    pub disabled_hint: Option<&'static str>,
+    pub dismiss_on_trigger: bool,
+}
+
+/// Format enabled row actions (and optional disabled hints) as footer hint spans.
+pub(crate) fn row_action_hint_spans(actions: &[SelectionRowAction]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut seen_ids = Vec::new();
+    for action in actions {
+        if seen_ids.contains(&action.id) {
+            continue;
+        }
+        seen_ids.push(action.id);
+        if action.action.is_some() {
+            let Some(hint) = action
+                .hint
+                .or_else(|| crate::keymap::primary_binding(&action.keys).map(ShortcutHint::from))
+            else {
+                continue;
+            };
+            if !spans.is_empty() {
+                spans.push(" · ".into());
+            }
+            spans.push(hint.into());
+            spans.push(format!(" {}", action.label).into());
+        } else if let Some(disabled_hint) = action.disabled_hint {
+            if !spans.is_empty() {
+                spans.push(" · ".into());
+            }
+            spans.push(disabled_hint.dim());
+        }
+    }
+    spans
+}
+
 /// Shortcut that acts on the whole view without accepting the selected row.
 pub(crate) struct SelectionViewAction {
     pub keys: Vec<KeyBinding>,
@@ -219,6 +266,8 @@ pub(crate) struct SelectionItem {
     /// Primary action that also needs the physical key to guard a view transition.
     pub on_accept_key: Option<SelectionKeyAction>,
     pub secondary_action: Option<SelectionSecondaryAction>,
+    /// Named per-row hotkey actions dispatched when this row is highlighted.
+    pub row_actions: Vec<SelectionRowAction>,
     /// Footer hint shown while this row is selected.
     pub footer_hint: Option<Line<'static>>,
     /// Footer hint shown instead while on-demand search is active.
@@ -256,6 +305,8 @@ pub(crate) struct SelectionViewParams {
     /// Show a resize prompt instead of allowing a decision with a clipped warning or choices.
     pub require_full_confirmation: bool,
     pub view_id: Option<&'static str>,
+    /// Optional extra keymap context active while this picker is open outside search mode.
+    pub keymap_context: Option<KeymapContext>,
     pub title: Option<String>,
     pub subtitle: Option<String>,
     pub footer_note: Option<Line<'static>>,
@@ -332,6 +383,7 @@ impl Default for SelectionViewParams {
             require_full_confirmation: false,
             presentation: super::ViewPresentation::Inline,
             view_id: None,
+            keymap_context: None,
             title: None,
             subtitle: None,
             footer_note: None,
@@ -391,6 +443,7 @@ pub(crate) struct ListSelectionView {
     allow_input_when_disconnected: bool,
     require_full_confirmation: bool,
     view_id: Option<&'static str>,
+    keymap_context: Option<KeymapContext>,
     footer_note: Option<Line<'static>>,
     footer_hint: Option<Line<'static>>,
     tab_footer_hints: Vec<(String, Line<'static>)>,
@@ -556,6 +609,7 @@ impl ListSelectionView {
             require_full_confirmation: params.require_full_confirmation,
             presentation: params.presentation,
             view_id: params.view_id,
+            keymap_context: params.keymap_context,
             footer_note: params.footer_note,
             footer_hint: params.footer_hint,
             key_actions: params.key_actions,
@@ -690,27 +744,7 @@ impl ListSelectionView {
         }
     }
 
-    fn active_footer_hint(&self) -> Option<&Line<'static>> {
-        if let Some(item) = self
-            .selected_actual_idx()
-            .and_then(|idx| self.active_items().get(idx))
-        {
-            if self.on_demand_search_active()
-                && let Some(hint) = item.search_footer_hint.as_ref()
-            {
-                return Some(hint);
-            }
-            if let Some(hint) = item.footer_hint.as_ref() {
-                return Some(hint);
-            }
-            // Slash search replaces row shortcuts with its own footer while active.
-            if (!self.search_active
-                || self.search_activation == SelectionSearchActivation::Immediate)
-                && let Some(action) = item.secondary_action.as_ref()
-            {
-                return Some(&action.footer_hint);
-            }
-        }
+    fn base_footer_hint(&self) -> Option<&Line<'static>> {
         self.active_tab_id()
             .and_then(|active_tab_id| {
                 self.tab_footer_hints
@@ -718,6 +752,47 @@ impl ListSelectionView {
                     .find_map(|(tab_id, hint)| (tab_id.as_str() == active_tab_id).then_some(hint))
             })
             .or(self.footer_hint.as_ref())
+    }
+
+    fn synthesized_row_action_footer_hint(&self, item: &SelectionItem) -> Option<Line<'static>> {
+        let mut spans = row_action_hint_spans(&item.row_actions);
+        if spans.is_empty() {
+            return None;
+        }
+        if let Some(base) = self.base_footer_hint()
+            && !base.spans.is_empty()
+        {
+            spans.push(" · ".into());
+            spans.extend(base.spans.iter().cloned());
+        }
+        Some(Line::from(spans))
+    }
+
+    fn active_footer_hint(&self) -> Option<std::borrow::Cow<'_, Line<'static>>> {
+        if let Some(item) = self
+            .selected_actual_idx()
+            .and_then(|idx| self.active_items().get(idx))
+        {
+            if self.on_demand_search_active()
+                && let Some(hint) = item.search_footer_hint.as_ref()
+            {
+                return Some(std::borrow::Cow::Borrowed(hint));
+            }
+            if let Some(hint) = item.footer_hint.as_ref() {
+                return Some(std::borrow::Cow::Borrowed(hint));
+            }
+            // Slash search replaces row shortcuts with its own footer while active.
+            if !self.search_active || self.search_activation == SelectionSearchActivation::Immediate
+            {
+                if let Some(hint) = self.synthesized_row_action_footer_hint(item) {
+                    return Some(std::borrow::Cow::Owned(hint));
+                }
+                if let Some(action) = item.secondary_action.as_ref() {
+                    return Some(std::borrow::Cow::Borrowed(&action.footer_hint));
+                }
+            }
+        }
+        self.base_footer_hint().map(std::borrow::Cow::Borrowed)
     }
 
     fn active_tab_id(&self) -> Option<&str> {
@@ -1100,6 +1175,39 @@ impl ListSelectionView {
         }
     }
 
+    fn trigger_row_action(&mut self, key_event: KeyEvent) -> bool {
+        let Some(selected_actual_idx) = self.selected_actual_idx() else {
+            return false;
+        };
+        let Some(item) = self.active_items().get(selected_actual_idx) else {
+            return false;
+        };
+        if item.is_disabled || item.disabled_reason.is_some() {
+            return false;
+        }
+        let Some(row_action) = item
+            .row_actions
+            .iter()
+            .find(|action| action.keys.is_pressed(key_event))
+        else {
+            return false;
+        };
+        let Some(callback) = row_action.action.as_ref() else {
+            // Matching unavailable action consumes the key without dispatching or dismissing.
+            return true;
+        };
+        callback(&self.app_event_tx);
+        if row_action.dismiss_on_trigger {
+            if item.dismiss_on_select {
+                self.completion = Some(ViewCompletion::Accepted);
+            } else if item.dismiss_parent_on_child_accept {
+                self.dismiss_after_child_accept = true;
+            }
+        }
+        self.last_selected_actual_idx = Some(selected_actual_idx);
+        true
+    }
+
     fn select_shortcut(&mut self, actual_idx: usize, key: KeyBinding) {
         let previously_selected = self.selected_actual_idx();
         self.state.selected_idx = Some(actual_idx);
@@ -1163,22 +1271,37 @@ impl ListSelectionView {
         self.last_selected_actual_idx.take()
     }
 
-    fn footer_hint_lines(&self, width: u16) -> Vec<Line<'_>> {
+    fn wrap_owned_footer_line(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+        wrap_styled_line(line, width)
+            .into_iter()
+            .map(|wrapped| {
+                Line::from(
+                    wrapped
+                        .spans
+                        .into_iter()
+                        .map(|span| Span::styled(span.content.into_owned(), span.style))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    }
+
+    fn footer_hint_lines(&self, width: u16) -> Vec<Line<'static>> {
         if self.search_active && self.search_activation == SelectionSearchActivation::Slash {
-            return wrap_styled_line(&self.search_footer_hint, width);
+            return Self::wrap_owned_footer_line(&self.search_footer_hint, width);
         }
         let Some(hint) = self.active_footer_hint() else {
             return Vec::new();
         };
-        let mut lines = wrap_styled_line(hint, width);
+        let mut lines = Self::wrap_owned_footer_line(hint.as_ref(), width);
         // Row-specific hints wrap differently, so reserve the tallest when the
         // view keeps a stable height across selection changes.
         if self.reserve_result_rows || self.has_row_details() {
             let candidates = self
                 .tab_footer_hints
                 .iter()
-                .map(|(_, hint)| hint)
-                .chain(self.footer_hint.iter())
+                .map(|(_, hint)| std::borrow::Cow::Borrowed(hint))
+                .chain(self.footer_hint.iter().map(std::borrow::Cow::Borrowed))
                 .chain(
                     self.items
                         .iter()
@@ -1186,26 +1309,35 @@ impl ListSelectionView {
                         .chain(self.tabs.iter().flat_map(|tab| tab.items.iter()))
                         .flat_map(|item| {
                             [
-                                item.footer_hint.as_ref().or_else(|| {
-                                    item.secondary_action
-                                        .as_ref()
-                                        .map(|action| &action.footer_hint)
-                                }),
-                                item.search_footer_hint.as_ref(),
+                                item.footer_hint
+                                    .as_ref()
+                                    .map(std::borrow::Cow::Borrowed)
+                                    .or_else(|| {
+                                        self.synthesized_row_action_footer_hint(item)
+                                            .map(std::borrow::Cow::Owned)
+                                    })
+                                    .or_else(|| {
+                                        item.secondary_action.as_ref().map(|action| {
+                                            std::borrow::Cow::Borrowed(&action.footer_hint)
+                                        })
+                                    }),
+                                item.search_footer_hint
+                                    .as_ref()
+                                    .map(std::borrow::Cow::Borrowed),
                             ]
                             .into_iter()
                             .flatten()
                         }),
                 );
             // Rows usually share a few hints; wrap each distinct one once.
-            let mut distinct: Vec<&Line<'static>> = Vec::new();
+            let mut distinct: Vec<Line<'static>> = Vec::new();
             for hint in candidates {
-                if !distinct.contains(&hint) {
-                    distinct.push(hint);
+                if !distinct.iter().any(|existing| existing == hint.as_ref()) {
+                    distinct.push(hint.into_owned());
                 }
             }
             let height = distinct
-                .into_iter()
+                .iter()
                 .map(|hint| wrap_styled_line(hint, width).len())
                 .max()
                 .unwrap_or(lines.len());
@@ -1436,16 +1568,22 @@ impl BottomPaneView for ListSelectionView {
     }
 
     fn keymap_contexts(&self) -> KeymapContextSet {
-        if self.search_field_visible()
-            && let Some(editor) = &self.search_editor
-        {
-            let contexts = KeymapContextSet::new(editor.keymap_context());
-            if editor.is_vim_operator_pending() {
-                return contexts;
+        if self.search_field_visible() {
+            if let Some(editor) = &self.search_editor {
+                let contexts = KeymapContextSet::new(editor.keymap_context());
+                if editor.is_vim_operator_pending() {
+                    return contexts;
+                }
+                return contexts.with(KeymapContext::List);
             }
-            return contexts.with(KeymapContext::List);
+            return KeymapContextSet::new(KeymapContext::List);
         }
-        KeymapContextSet::new(KeymapContext::List)
+        let contexts = KeymapContextSet::new(KeymapContext::List);
+        if let Some(extra) = self.keymap_context {
+            contexts.with(extra)
+        } else {
+            contexts
+        }
     }
 
     fn accepts_input_when_disconnected(&self) -> bool {
@@ -1494,6 +1632,9 @@ impl BottomPaneView for ListSelectionView {
             !search_field_visible || !is_plain_text_key_event(key_event);
         let allow_plain_char_actions =
             !self.on_demand_search_active() || !is_plain_text_key_event(key_event);
+        let allow_row_actions = (!self.search_active
+            || self.search_activation == SelectionSearchActivation::Immediate)
+            && allow_plain_char_navigation;
 
         if !search_field_visible
             && let Some(action) = self
@@ -1632,6 +1773,7 @@ impl BottomPaneView for ListSelectionView {
             _ if allow_plain_char_actions && self.keymap.accept.is_pressed(key_event) => {
                 self.accept(SelectionActionKind::Primary, key)
             }
+            _ if allow_row_actions && self.trigger_row_action(key_event) => {}
             _ if allow_plain_char_navigation
                 && self
                     .selected_actual_idx()
@@ -2413,6 +2555,131 @@ mod tests {
             assert_eq!(view.completion, expected.map(|_| ViewCompletion::Accepted));
             assert_eq!(view.search_query, if is_searchable { "s" } else { "" });
         }
+    }
+
+    #[test]
+    fn row_actions_dispatch_render_hints_and_respect_search_and_availability() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut view = new_view(
+            SelectionViewParams {
+                is_searchable: true,
+                search_activation: SelectionSearchActivation::Slash,
+                keymap_context: Some(KeymapContext::Subagents),
+                footer_hint: Some("esc back".into()),
+                items: vec![
+                    SelectionItem {
+                        name: "Active".into(),
+                        search_value: Some("Active".into()),
+                        dismiss_on_select: true,
+                        row_actions: vec![
+                            SelectionRowAction {
+                                id: "stop",
+                                keys: vec![crate::key_hint::plain(KeyCode::Char('s'))],
+                                hint: Some(crate::key_hint::plain(KeyCode::Char('s')).into()),
+                                label: "stop",
+                                action: Some(Box::new(|tx| {
+                                    tx.send(AppEvent::UpdateModel("stopped".into()))
+                                })),
+                                disabled_hint: None,
+                                dismiss_on_trigger: false,
+                            },
+                            SelectionRowAction {
+                                id: "close",
+                                keys: vec![crate::key_hint::plain(KeyCode::Char('x'))],
+                                hint: Some(crate::key_hint::plain(KeyCode::Char('x')).into()),
+                                label: "close",
+                                action: Some(Box::new(|tx| {
+                                    tx.send(AppEvent::UpdateModel("closed".into()))
+                                })),
+                                disabled_hint: None,
+                                dismiss_on_trigger: true,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    SelectionItem {
+                        name: "Idle".into(),
+                        search_value: Some("Idle".into()),
+                        dismiss_on_select: true,
+                        row_actions: vec![
+                            SelectionRowAction {
+                                id: "stop",
+                                keys: vec![crate::key_hint::plain(KeyCode::Char('s'))],
+                                hint: None,
+                                label: "stop",
+                                action: None,
+                                disabled_hint: Some("stop unavailable"),
+                                dismiss_on_trigger: false,
+                            },
+                            SelectionRowAction {
+                                id: "close",
+                                keys: vec![crate::key_hint::plain(KeyCode::Char('x'))],
+                                hint: Some(crate::key_hint::plain(KeyCode::Char('x')).into()),
+                                label: "close",
+                                action: Some(Box::new(|tx| {
+                                    tx.send(AppEvent::UpdateModel("closed-idle".into()))
+                                })),
+                                disabled_hint: None,
+                                dismiss_on_trigger: true,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            AppEventSender::new(tx),
+        );
+
+        assert!(view.keymap_contexts().contains(KeymapContext::Subagents));
+        let active_footer = view
+            .footer_hint_lines(/*width*/ 80)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(active_footer, "s stop · x close · esc back");
+
+        // Non-dismissing row action fires without closing the picker.
+        view.handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::UpdateModel(action)) if action == "stopped"
+        ));
+        assert_eq!(view.completion, None);
+
+        // Entering slash search drops the extra keymap context and lets 's'/'x' type normally.
+        view.handle_key_event(KeyEvent::from(KeyCode::Char('/')));
+        assert!(!view.keymap_contexts().contains(KeymapContext::Subagents));
+        view.handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+        view.handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(view.search_query(), Some("sx"));
+
+        // Exiting search restores the extra keymap context and row actions.
+        view.handle_key_event(KeyEvent::from(KeyCode::Esc));
+        assert!(view.keymap_contexts().contains(KeymapContext::Subagents));
+
+        // On the idle row, unavailable stop shows disabled_hint and does not dispatch.
+        view.handle_key_event(KeyEvent::from(KeyCode::Down));
+        let idle_footer = view
+            .footer_hint_lines(/*width*/ 80)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(idle_footer, "stop unavailable · x close · esc back");
+        view.handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(view.completion, None);
+
+        // Dismissing row action dispatches and accepts/closes the view.
+        view.handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::UpdateModel(action)) if action == "closed-idle"
+        ));
+        assert_eq!(view.completion, Some(ViewCompletion::Accepted));
     }
 
     #[test]

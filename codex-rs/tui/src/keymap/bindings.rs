@@ -26,6 +26,7 @@ pub(crate) enum KeymapContext {
     Pager,
     List,
     Agents,
+    Subagents,
     Approval,
 }
 
@@ -43,6 +44,7 @@ impl KeymapContext {
             Self::Pager => "pager",
             Self::List => "list",
             Self::Agents => "agents",
+            Self::Subagents => "subagents",
             Self::Approval => "approval",
         }
     }
@@ -69,6 +71,8 @@ impl KeymapContext {
                 | (Self::Approval, Self::List)
                 | (Self::List, Self::Agents)
                 | (Self::Agents, Self::List)
+                | (Self::List, Self::Subagents)
+                | (Self::Subagents, Self::List)
                 | (Self::Chat, Self::List)
                 | (Self::List, Self::Chat)
         ) || self.is_shared_main() && other.is_main_editor()
@@ -530,6 +534,12 @@ define_runtime_action_bindings! {
         hide,
         toggle_pin,
         toggle_grouping,
+    ],
+    "subagents" => Subagents, subagents, subagents [
+        stop,
+        compact,
+        shake,
+        close,
     ],
     "approval" => Approval, approval, approval [
         open_fullscreen,
