@@ -103,6 +103,11 @@ extends = "startup"
             .features
             .enable(Feature::Sqlite)
             .expect("enable SQLite");
+        // Reuses finished workers and wakes a sibling directly: opt out of the fork's
+        // task-lifetime typed reports, ancestor-only followups, and wake-on-report defaults.
+        config.multi_agent_v2.typed_reports = false;
+        config.multi_agent_v2.sibling_wake = true;
+        config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         config.multi_agent_v2.max_concurrent_threads_per_session = 3;
     };
     let mut builder = test_codex()
@@ -274,7 +279,10 @@ extends = "startup"
         wait_for_event(sender, |event| matches!(event, EventMsg::TurnComplete(_))).await;
         assert_eq!(
             delivery.function_call_output_text(call_id),
-            Some(String::new())
+            Some(
+                "Follow-up accepted for turn processing; this does not confirm startup or completion."
+                    .to_string()
+            )
         );
         let worker = initial.thread_manager.get_thread(*worker_id).await?;
         wait_for_event(&worker, |event| matches!(event, EventMsg::TurnComplete(_))).await;

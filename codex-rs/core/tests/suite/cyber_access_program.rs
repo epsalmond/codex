@@ -456,11 +456,16 @@ async fn cyber_access_program_is_inherited_by_child_turns() -> Result<()> {
                     .features
                     .enable(Feature::Collab)
                     .expect("enable multi-agent tools");
+                config
+                    .features
+                    .set_enabled(Feature::MultiAgentV2, is_v2)
+                    .expect("set multi-agent version");
                 if is_v2 {
-                    config
-                        .features
-                        .enable(Feature::MultiAgentV2)
-                        .expect("enable v2 tools");
+                    // Reuses the finished worker: the typed-reports opt-out path.
+                    config.multi_agent_v2.typed_reports = false;
+                    // The fork wakes roots on child reports by default; that extra root turn
+                    // would consume a scripted response or add an unexpected request.
+                    config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
                 }
             })
             .build_with_auto_env(&server)

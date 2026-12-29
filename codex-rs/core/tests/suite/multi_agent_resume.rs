@@ -805,6 +805,11 @@ async fn cold_followups_inherit_environments_from_the_parent() -> Result<()> {
                 .enable(feature)
                 .expect("enable test feature");
         }
+        // Reuses finished workers across cold resume and sends sibling follow-ups: opt out
+        // of the fork's task-lifetime typed reports, ancestor-only followups, and root wakes.
+        config.multi_agent_v2.typed_reports = false;
+        config.multi_agent_v2.sibling_wake = true;
+        config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         config.multi_agent_v2.max_concurrent_threads_per_session = 4;
     };
     let initial = test_codex()

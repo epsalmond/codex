@@ -167,11 +167,19 @@ async fn start_active_tree(
     };
     mount_sse_once(server, spawn("worker", "keep working until shutdown")).await;
     let wake_root = finishing.is_some_and(|gate| gate.scenario.wakes_root());
+    let queue_before_suspend =
+        finishing.is_some_and(|gate| gate.scenario == ChildHandoff::QueuedBeforeSuspend);
     let mut builder = test_codex()
         .with_history_mode(history_mode)
         .with_model("gpt-5.6-sol")
         .with_config(move |config| {
             config.multi_agent_v2.max_concurrent_threads_per_session = 3;
+            if queue_before_suspend {
+                // Keep the finished child's report queued instead of waking the idle root
+                // under the fork's wake-on-report default.
+                config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+                config.multi_agent_v2.typed_reports = false;
+            }
             config
                 .features
                 .set_enabled(Feature::WakeOnAgentMessages, wake_root)
@@ -506,9 +514,14 @@ async fn graceful_suspend_preserves_a_finishing_child_result(
     };
     let replacement = test_codex()
         .with_model("gpt-5.6-sol")
-        .with_config(|config| {
+        .with_config(move |config| {
             config.model_provider.include_internal_metadata = true;
             config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+            if !scenario.wakes_root() {
+                // Polling-mode recovery of a suspended child under an idle root without
+                // wake-mode parent assignments or an extra root wake turn.
+                config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+            }
             config
                 .features
                 .enable(Feature::MultiAgentV2)
