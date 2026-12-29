@@ -54,6 +54,15 @@ jobs:
 
       - uses: ./.github/actions/setup-ci
 
+      # setup-ci sets CARGO_TARGET_DIR under ~/.cache/codex-ci, outside the
+      # workspace. Swatinem/rust-cache joins its `workspaces:` target path
+      # relative to the workspace root (path.join(root, target)), so an
+      # absolute path cannot be passed there. Point Cargo at codex-rs/target so
+      # rust-cache cleans, saves, and restores the exact target dir Cargo uses.
+      - name: Use in-tree Cargo target dir
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/codex-rs/target" >> "$GITHUB_ENV"
+
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
@@ -63,10 +72,19 @@ jobs:
         with:
           components: rustfmt
 
-      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
+      - name: Install nextest
+        uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
         with:
-          tool: nextest
-          version: 0.9.103
+          tool: nextest@0.9.103
+
+      - name: Verify nextest version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_output="$(cargo nextest --version)"
+          printf '%s\n' "$version_output"
+          first_line="$(printf '%s\n' "$version_output" | head -n 1)"
+          [[ "$first_line" == "cargo-nextest 0.9.103" || "$first_line" == "cargo-nextest 0.9.103 "* ]]
 
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
@@ -84,6 +102,20 @@ jobs:
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: x86_64-unknown-linux-gnu
+
+      # Same fix as fork-release.yml and fork-ci.yml: rust-cache prunes the
+      # extracted native library while the restored fingerprint keeps v8's
+      # build script fresh, so cached builds fail to link. Re-extract it up
+      # front (no CARGO_BUILD_TARGET is set here, so Cargo builds into debug/).
+      - name: Restore rusty_v8 static library for cached builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$RUSTY_V8_ARCHIVE"
+          lib_dir="$CARGO_TARGET_DIR/debug/gn_out/obj"
+          mkdir -p "$lib_dir"
+          gunzip -c "$RUSTY_V8_ARCHIVE" > "$lib_dir/librusty_v8.a"
+          test -s "$lib_dir/librusty_v8.a"
 
       - name: Check formatting
         run: just fmt-check
