@@ -206,10 +206,30 @@ async fn delegated_async_question_stays_local_and_expires_when_its_turn_ends() {
         &mut chat,
         thread_id,
         turn_id,
-        vec![answer],
+        vec![answer.clone()],
         TurnStatus::Completed,
     );
 
+    // Completed turns keep async questions answerable; interruptions/failures expire them.
+    assert_eq!(
+        chat.bottom_pane
+            .questions
+            .as_ref()
+            .map(|editor| editor.unanswered_count()),
+        Some(1)
+    );
+    assert!(
+        ops.try_recv().is_err(),
+        "question-bearing answer stays in the TUI"
+    );
+
+    finish_turn(
+        &mut chat,
+        thread_id,
+        "interrupted-question-turn",
+        vec![answer],
+        TurnStatus::Interrupted,
+    );
     assert_eq!(
         chat.bottom_pane
             .questions
