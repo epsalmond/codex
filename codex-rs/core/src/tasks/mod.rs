@@ -463,6 +463,17 @@ impl Session {
         let cancellation_token = CancellationToken::new();
         let done = Arc::new(Notify::new());
 
+        // Skip blocking on execution admission if setup already lost the reservation or closed
+        // turn starts.
+        if !self
+            .retain_reservation_for_start(&reservation.turn_state)
+            .await
+        {
+            return self
+                .abort_unstarted_task(&turn_context, &reservation, input)
+                .await;
+        }
+
         let host_admission = self.host_turn_admission();
         let agent_execution_guard = if host_admission.is_none() {
             self.services
@@ -476,19 +487,10 @@ impl Session {
             None
         };
 
-        let (owns_reservation, shutting_down) = {
-            let active = self.active_turn.lock().await;
-            let shutting_down = self.is_shutting_down().await || self.turn_starts_closed();
-            let owns_reservation = !shutting_down
-                && active.as_ref().is_some_and(|turn| {
-                    turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, &reservation.turn_state)
-                });
-            (owns_reservation, shutting_down)
-        };
-        if !owns_reservation {
-            if shutting_down {
-                self.clear_taskless_turn(&reservation.turn_state).await;
-            }
+        if !self
+            .retain_reservation_for_start(&reservation.turn_state)
+            .await
+        {
             // Interrupted, shutting down, or replaced by input that stopped waiting for this
             // start. Never drain mail, emit start lifecycle hooks, or install into a reservation
             // this caller does not hold.
@@ -689,6 +691,25 @@ impl Session {
         turn.turn_id = Some(turn_context.sub_id.clone());
         turn.task_installed.send_replace(());
         TaskStartOutcome::Started
+    }
+
+    async fn retain_reservation_for_start(
+        &self,
+        turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
+    ) -> bool {
+        let (owns_reservation, shutting_down) = {
+            let active = self.active_turn.lock().await;
+            let shutting_down = self.is_shutting_down().await || self.turn_starts_closed();
+            let owns_reservation = !shutting_down
+                && active.as_ref().is_some_and(|turn| {
+                    turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, turn_state)
+                });
+            (owns_reservation, shutting_down)
+        };
+        if !owns_reservation && shutting_down {
+            self.clear_taskless_turn(turn_state).await;
+        }
+        owns_reservation
     }
 
     async fn requeue_reserved_mail(&self, reservation: &TurnReservation) {

@@ -693,7 +693,7 @@ async fn start_or_steer(
                     }
                     // A running task that does not read pending input (such as a user shell
                     // command) cannot accept steers and must not be clobbered on timeout; wait
-                    // for its slot up to the deadline instead of dropping a held assignment.
+                    // for its slot up to the deadline before returning `NotIdle`.
                     Some(turn) if turn.task.is_some() => {
                         if Instant::now() < deadline {
                             Some(turn.task_installed.subscribe())
