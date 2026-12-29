@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -656,6 +657,38 @@ class ForkReleaseDaemonSmokeTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+    def test_ps_fallback_paths_without_proc(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_ws:
+            ws = Path(fake_ws).resolve()
+            codex_home = ws / "c"
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                seen_cmds.append(list(cmd))
+                if "command=" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=f"{codex_home}/packages/app-server-daemon/current/bin/codex\n",
+                    )
+                if "state=" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Z+\n")
+                raise AssertionError(f"unexpected command: {cmd!r}")
+
+            with (
+                mock.patch.object(Path, "is_dir", return_value=False),
+                mock.patch.object(Path, "is_file", return_value=False),
+                mock.patch.object(SMOKE_MOD.os, "kill", return_value=None),
+                mock.patch.object(SMOKE_MOD.subprocess, "run", side_effect=fake_run),
+            ):
+                self.assertTrue(
+                    SMOKE_MOD.pid_belongs_to_workspace(4242, ws, codex_home)
+                )
+                self.assertFalse(SMOKE_MOD.pid_is_alive(4242))
+
+            self.assertIn(["ps", "-ww", "-p", "4242", "-o", "command="], seen_cmds)
+            self.assertIn(["ps", "-p", "4242", "-o", "state="], seen_cmds)
 
 
 if __name__ == "__main__":

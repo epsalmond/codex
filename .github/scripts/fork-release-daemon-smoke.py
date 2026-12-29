@@ -171,13 +171,16 @@ def extract_archive_safely(archive_path: Path, dest_dir: Path) -> None:
         ) from error
 
     if sys.platform == "darwin" and shutil.which("xattr"):
-        subprocess.run(
-            ["xattr", "-dr", "com.apple.quarantine", str(dest_resolved)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=10,
-        )
+        try:
+            subprocess.run(
+                ["xattr", "-dr", "com.apple.quarantine", str(dest_resolved)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def verify_package_layout(
@@ -525,7 +528,7 @@ def pid_belongs_to_workspace(pid: int, temp_root: Path, codex_home: Path) -> boo
 
     try:
         completed = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
