@@ -839,27 +839,41 @@ impl ThreadRequestProcessor {
         params: ThreadAgentCloseParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let _thread_list_state_permit = self.acquire_thread_list_state_permit().await?;
-        let (response, closed_thread_ids, archived_thread_ids) = self
+        match self
             .thread_agent_close_response(request_id.connection_id, params)
-            .await?;
-        self.outgoing
-            .send_response(request_id.clone(), response)
-            .await;
-        for thread_id in closed_thread_ids {
-            self.outgoing
-                .send_server_notification(ServerNotification::ThreadClosed(
-                    ThreadClosedNotification { thread_id },
-                ))
-                .await;
+            .await
+        {
+            Ok((response, closed_thread_ids, archived_thread_ids)) => {
+                self.outgoing
+                    .send_response(request_id.clone(), response)
+                    .await;
+                for thread_id in closed_thread_ids {
+                    self.outgoing
+                        .send_server_notification(ServerNotification::ThreadClosed(
+                            ThreadClosedNotification { thread_id },
+                        ))
+                        .await;
+                }
+                for thread_id in archived_thread_ids {
+                    self.outgoing
+                        .send_server_notification(ServerNotification::ThreadArchived(
+                            ThreadArchivedNotification { thread_id },
+                        ))
+                        .await;
+                }
+                Ok(None)
+            }
+            Err((error, partial_closed_thread_ids)) => {
+                for thread_id in partial_closed_thread_ids {
+                    self.outgoing
+                        .send_server_notification(ServerNotification::ThreadClosed(
+                            ThreadClosedNotification { thread_id },
+                        ))
+                        .await;
+                }
+                Err(error)
+            }
         }
-        for thread_id in archived_thread_ids {
-            self.outgoing
-                .send_server_notification(ServerNotification::ThreadArchived(
-                    ThreadArchivedNotification { thread_id },
-                ))
-                .await;
-        }
-        Ok(None)
     }
 
     pub(crate) async fn thread_increment_elicitation(
@@ -2239,14 +2253,25 @@ impl ThreadRequestProcessor {
         &self,
         connection_id: ConnectionId,
         params: ThreadAgentCloseParams,
-    ) -> Result<(ThreadAgentCloseResponse, Vec<String>, Vec<String>), JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(&params.thread_id)
-            .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
+    ) -> Result<
+        (ThreadAgentCloseResponse, Vec<String>, Vec<String>),
+        (JSONRPCErrorError, Vec<String>),
+    > {
+        let thread_id = ThreadId::from_string(&params.thread_id).map_err(|err| {
+            (
+                invalid_request(format!("invalid session id: {err}")),
+                Vec::new(),
+            )
+        })?;
 
         self.verify_owned_descendant(connection_id, thread_id)
-            .await?;
+            .await
+            .map_err(|err| (err, Vec::new()))?;
 
-        let subtree_thread_ids = self.state_db_spawn_subtree_thread_ids(thread_id).await?;
+        let subtree_thread_ids = self
+            .state_db_spawn_subtree_thread_ids(thread_id)
+            .await
+            .map_err(|err| (err, Vec::new()))?;
 
         // Materialize loaded persistent threads before lookup/archival so freshly spawned
         // subagents preserve readable history, while tracking live runtimes for ThreadClosed.
@@ -2258,7 +2283,7 @@ impl ThreadRequestProcessor {
                     self.thread_store
                         .persist_thread(member_id, PersistContext::Standard)
                         .await
-                        .map_err(|err| thread_store_mutation_error("close", err))?;
+                        .map_err(|err| (thread_store_mutation_error("close", err), Vec::new()))?;
                 }
             }
         }
@@ -2281,7 +2306,7 @@ impl ThreadRequestProcessor {
                 }
                 Err(err) => {
                     if member_id == thread_id && !loaded_thread_ids.contains(&thread_id) {
-                        return Err(thread_store_mutation_error("close", err));
+                        return Err((thread_store_mutation_error("close", err), Vec::new()));
                     }
                     warn!(
                         "failed to read spawned descendant thread {member_id} while closing {thread_id}: {err}"
@@ -2294,30 +2319,61 @@ impl ThreadRequestProcessor {
             .thread_manager
             .inhibit_automatic_agent_completions(&subtree_thread_ids)
             .await;
-        self.thread_manager
-            .close_agent_subtree(thread_id)
-            .await
-            .map_err(|err| core_thread_write_error("close", err))?;
-        self.prepare_thread_for_removal(thread_id, "close").await?;
+        if let Err(err) = self.thread_manager.close_agent_subtree(thread_id).await {
+            return Err(self
+                .partial_close_error(
+                    thread_id,
+                    &loaded_thread_ids,
+                    core_thread_write_error("close", err),
+                )
+                .await);
+        }
+        if let Err(err) = self.prepare_thread_for_removal(thread_id, "close").await {
+            return Err(self
+                .partial_close_error(thread_id, &loaded_thread_ids, err)
+                .await);
+        }
         for &descendant_thread_id in subtree_thread_ids.iter().skip(1).rev() {
-            self.prepare_thread_for_removal(descendant_thread_id, "close")
-                .await?;
+            if let Err(err) = self
+                .prepare_thread_for_removal(descendant_thread_id, "close")
+                .await
+            {
+                return Err(self
+                    .partial_close_error(thread_id, &loaded_thread_ids, err)
+                    .await);
+            }
         }
 
         let archived_thread_ids = if archive_thread_ids.is_empty() {
             Vec::new()
         } else {
-            archive_thread_ids[1..].reverse();
-            self.thread_store
+            if archive_thread_ids.first() == Some(&thread_id) {
+                archive_thread_ids[1..].reverse();
+            } else {
+                archive_thread_ids.reverse();
+            }
+            match self
+                .thread_store
                 .archive_threads(StoreArchiveThreadsParams {
                     thread_ids: archive_thread_ids,
                     writer_lock_thread_ids: subtree_thread_ids,
                 })
                 .await
-                .map_err(|err| thread_store_mutation_error("close", err))?
-                .into_iter()
-                .map(|thread_id| thread_id.to_string())
-                .collect()
+            {
+                Ok(archived) => archived
+                    .into_iter()
+                    .map(|thread_id| thread_id.to_string())
+                    .collect(),
+                Err(err) => {
+                    return Err(self
+                        .partial_close_error(
+                            thread_id,
+                            &loaded_thread_ids,
+                            thread_store_mutation_error("close", err),
+                        )
+                        .await);
+                }
+            }
         };
         let closed_thread_ids = loaded_thread_ids
             .into_iter()
@@ -2330,6 +2386,40 @@ impl ThreadRequestProcessor {
         ))
     }
 
+    async fn partial_close_error(
+        &self,
+        target_thread_id: ThreadId,
+        previously_loaded: &[ThreadId],
+        mut error: JSONRPCErrorError,
+    ) -> (JSONRPCErrorError, Vec<String>) {
+        let mut closed_ids = Vec::new();
+        let mut still_loaded_ids = Vec::new();
+        for &member_id in previously_loaded {
+            if self.thread_manager.get_thread(member_id).await.is_err() {
+                closed_ids.push(member_id.to_string());
+            } else {
+                still_loaded_ids.push(member_id.to_string());
+            }
+        }
+        if !closed_ids.is_empty() {
+            let closed_list = closed_ids.join(", ");
+            let detail = if still_loaded_ids.is_empty() {
+                format!(
+                    "partial close of {target_thread_id}: already closed [{closed_list}] before failing: {}",
+                    error.message
+                )
+            } else {
+                let remaining_list = still_loaded_ids.join(", ");
+                format!(
+                    "partial close of {target_thread_id}: already closed [{closed_list}], still loaded [{remaining_list}]; failure: {}",
+                    error.message
+                )
+            };
+            error.message = detail;
+        }
+        (error, closed_ids)
+    }
+
     async fn verify_owned_descendant(
         &self,
         connection_id: ConnectionId,
@@ -2339,16 +2429,22 @@ impl ThreadRequestProcessor {
             .thread_state_manager
             .owned_thread_ids_for_connection(connection_id)
             .await;
-        if owned_threads.is_empty() {
+        let mut owned_roots = HashSet::new();
+        for owned_id in owned_threads {
+            if !self.is_non_root_subagent(owned_id).await {
+                owned_roots.insert(owned_id);
+            }
+        }
+        if owned_roots.is_empty() {
             return Err(invalid_request(format!(
-                "connection does not own an ancestor of thread {target_thread_id}"
+                "connection does not own a root ancestor of thread {target_thread_id}"
             )));
         }
 
         let mut current = target_thread_id;
         let mut visited = HashSet::from([target_thread_id]);
         while let Some(parent_id) = self.trusted_parent_thread_id(current).await {
-            if owned_threads.contains(&parent_id) {
+            if owned_roots.contains(&parent_id) {
                 return Ok(parent_id);
             }
             if !visited.insert(parent_id) {
@@ -2357,30 +2453,54 @@ impl ThreadRequestProcessor {
             current = parent_id;
         }
 
-        for &owned_id in &owned_threads {
-            if owned_id == target_thread_id {
+        for &owned_root_id in &owned_roots {
+            if owned_root_id == target_thread_id {
                 continue;
             }
-            let subtree = self.state_db_spawn_subtree_thread_ids(owned_id).await?;
+            let subtree = match self.state_db_spawn_subtree_thread_ids(owned_root_id).await {
+                Ok(subtree) => subtree,
+                Err(err) => {
+                    warn!(
+                        "failed to list spawned subtree for owned root {owned_root_id} while authorizing close of {target_thread_id}: {}",
+                        err.message
+                    );
+                    continue;
+                }
+            };
             if subtree.iter().skip(1).any(|id| *id == target_thread_id) {
-                return Ok(owned_id);
+                return Ok(owned_root_id);
             }
         }
 
-        if owned_threads.contains(&target_thread_id)
-            && self
-                .trusted_parent_thread_id(target_thread_id)
-                .await
-                .is_none()
-        {
+        if owned_roots.contains(&target_thread_id) {
             return Err(invalid_request(format!(
                 "cannot close root thread {target_thread_id}; only owned descendant subagents can be closed"
             )));
         }
 
         Err(invalid_request(format!(
-            "connection does not own an ancestor of thread {target_thread_id}"
+            "connection does not own a root ancestor of thread {target_thread_id}"
         )))
+    }
+
+    async fn is_non_root_subagent(&self, thread_id: ThreadId) -> bool {
+        if let Ok(thread) = self.thread_manager.get_thread(thread_id).await
+            && (thread.config_snapshot().await.parent_thread_id.is_some()
+                || thread.session_source().is_non_root_agent())
+        {
+            return true;
+        }
+        self.thread_store
+            .read_thread(StoreReadThreadParams {
+                thread_id,
+                include_archived: true,
+                include_history: false,
+            })
+            .await
+            .ok()
+            .is_some_and(|stored| {
+                stored.parent_thread_id.is_some() || stored.source.is_non_root_agent()
+            })
     }
 
     async fn trusted_parent_thread_id(&self, thread_id: ThreadId) -> Option<ThreadId> {

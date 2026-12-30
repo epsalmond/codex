@@ -2011,7 +2011,10 @@ impl ThreadManager {
         else {
             return Ok(false);
         };
-        let is_spawned_subagent = stored_thread.parent_thread_id.is_some()
+        let is_spawned_subagent = stored_thread
+            .parent_thread_id
+            .or_else(|| stored_thread.source.parent_thread_id())
+            .is_some()
             && matches!(
                 stored_thread.source,
                 SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })

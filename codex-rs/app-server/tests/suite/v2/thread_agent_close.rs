@@ -279,7 +279,8 @@ async fn thread_agent_close_enforces_connection_ownership_and_rejects_roots() ->
     let err = read_error_for_id(&mut other, /*id*/ 22).await?;
     assert_eq!(err.error.code, -32600);
 
-    // 3. Connection subscribed directly to the target child (without owning an ancestor) is refused.
+    // 3. Connection subscribed directly to the intermediate child (without owning root_a) is
+    // refused from closing both child itself and child's descendant (grandchild).
     send_request(
         &mut other,
         "thread/resume",
@@ -296,6 +297,15 @@ async fn thread_agent_close_enforces_connection_ownership_and_rejects_roots() ->
     )
     .await?;
     let err = read_error_for_id(&mut other, /*id*/ 24).await?;
+    assert_eq!(err.error.code, -32600);
+    send_request(
+        &mut other,
+        "thread/agent/close",
+        /*id*/ 25,
+        Some(json!({"threadId": grandchild})),
+    )
+    .await?;
+    let err = read_error_for_id(&mut other, /*id*/ 25).await?;
     assert_eq!(err.error.code, -32600);
 
     // 4. Even the owning connection cannot close a root thread via thread/agent/close.
