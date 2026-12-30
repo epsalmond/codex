@@ -341,10 +341,10 @@ async fn board_is_shared_with_children_and_queues_idle_notices(
     let post: Value =
         serde_json::from_str(&output).with_context(|| format!("child post result: {output}"))?;
     assert_eq!(post["author"], "/root/worker");
-    assert_eq!(
+    assert!(matches!(
         root.codex.agent_status().await,
-        codex_protocol::protocol::AgentStatus::Waiting
-    );
+        codex_protocol::protocol::AgentStatus::Completed(_)
+    ));
     let read = responses::mount_sse_sequence(
         &server,
         vec![
@@ -642,6 +642,8 @@ async fn board_unsubscribe_survives_post_and_resume_until_resubscribed(
         .with_config(move |config| {
             configure(config);
             config.multi_agent_v2.disable_direct_message = disable_direct_message;
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         })
         .with_model_info_override("gpt-5.5", |model| {
             model.multi_agent_version = Some(MultiAgentVersion::V2);
@@ -775,6 +777,8 @@ async fn board_unsubscribe_survives_post_and_resume_until_resubscribed(
         .with_config(move |config| {
             configure(config);
             config.multi_agent_v2.disable_direct_message = disable_direct_message;
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             config.model_provider.base_url = Some(base_url);
             config
                 .features
