@@ -2487,6 +2487,31 @@
           "type": "object"
         },
         {
+          "description": "Close an owned descendant subagent subtree, checking that the calling connection owns an ancestor of the target thread.",
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
+                "thread/agent/close"
+              ],
+              "title": "Thread/agent/closeRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ThreadAgentCloseParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Thread/agent/closeRequest",
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "$ref": "#/definitions/RequestId"
@@ -21862,6 +21887,25 @@
         "waitingOnUserInput"
       ],
       "type": "string"
+    },
+    "ThreadAgentCloseParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Close an owned descendant subagent subtree (stopping live runtimes, releasing agent concurrency slots, and archiving persisted history). Only connections that own an ancestor of `thread_id` are authorized; root threads and unrelated threads are rejected.",
+      "properties": {
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "title": "ThreadAgentCloseParams",
+      "type": "object"
+    },
+    "ThreadAgentCloseResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "ThreadAgentCloseResponse",
+      "type": "object"
     },
     "ThreadApproveGuardianDeniedActionParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",

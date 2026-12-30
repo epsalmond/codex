@@ -637,6 +637,13 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadArchiveResponse,
     },
+    /// Close an owned descendant subagent subtree, checking that the calling connection
+    /// owns an ancestor of the target thread.
+    ThreadAgentClose => "thread/agent/close" {
+        params: v2::ThreadAgentCloseParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadAgentCloseResponse,
+    },
     ThreadDelete => "thread/delete" {
         params: v2::ThreadDeleteParams,
         inspect_params: true,

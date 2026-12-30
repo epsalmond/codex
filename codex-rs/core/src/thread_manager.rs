@@ -1718,6 +1718,26 @@ impl ThreadManager {
             }
         }
 
+        let registry_descendants = {
+            let threads = self.state.threads.read().await;
+            let mut descendants = Vec::new();
+            for thread in threads.values() {
+                descendants.extend(
+                    thread
+                        .session
+                        .services
+                        .local_agent_runtime
+                        .registered_descendant_thread_ids(thread_id),
+                );
+            }
+            descendants
+        };
+        for descendant_id in registry_descendants {
+            if seen_thread_ids.insert(descendant_id) {
+                subtree_thread_ids.push(descendant_id);
+            }
+        }
+
         Ok(subtree_thread_ids)
     }
 
@@ -1932,6 +1952,99 @@ impl ThreadManager {
             .agent_control
             .ensure_child_loaded(parent_thread_id, child_thread_id)
             .await
+    }
+
+    /// Closes a spawned subagent (Multi-Agent V1 or V2) and its descendants in the owning
+    /// agent tree, shutting down live runtimes, marking spawn edges closed, and releasing
+    /// concurrency slots in the agent registry.
+    ///
+    /// Returns `true` when a loaded agent tree owned the subagent. Otherwise, for stored
+    /// non-root spawned subagents, closes recorded open spawn edges and returns `false`.
+    /// Root threads are left untouched.
+    pub async fn close_agent_subtree(&self, thread_id: ThreadId) -> CodexResult<bool> {
+        let owner = {
+            let threads = self.state.threads.read().await;
+            threads
+                .get(&thread_id)
+                .into_iter()
+                .chain(threads.values())
+                .find(|thread| {
+                    thread
+                        .session
+                        .services
+                        .local_agent_runtime
+                        .has_registered_non_root_agent(thread_id)
+                })
+                .map(|thread| {
+                    (
+                        thread.multi_agent_version(),
+                        Arc::clone(&thread.session.services.agent_control),
+                        thread.session.services.local_agent_runtime.clone(),
+                        thread.session.session_id(),
+                    )
+                })
+        };
+        if let Some((version, agent_control, local_runtime, session_id)) = owner {
+            if version == Some(MultiAgentVersion::V2) && local_runtime.has_spawned_agent(thread_id)
+            {
+                agent_control.close_v2_agent(thread_id).await?;
+            } else {
+                local_runtime
+                    .control(session_id)
+                    .close_agent(thread_id)
+                    .await?;
+            }
+            return Ok(true);
+        }
+
+        let Some(agent_graph_store) = self.state.agent_graph_store() else {
+            return Ok(false);
+        };
+        let Ok(stored_thread) = self
+            .state
+            .read_stored_thread(ReadThreadParams {
+                thread_id,
+                include_archived: true,
+                include_history: false,
+            })
+            .await
+        else {
+            return Ok(false);
+        };
+        let is_spawned_subagent = stored_thread.parent_thread_id.is_some()
+            && matches!(
+                stored_thread.source,
+                SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+            );
+        if !is_spawned_subagent {
+            return Ok(false);
+        }
+        let mut closed_thread_ids = vec![thread_id];
+        closed_thread_ids.extend(
+            agent_graph_store
+                .list_thread_spawn_descendants(
+                    thread_id,
+                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+                )
+                .await
+                .map_err(|err| {
+                    CodexErr::Fatal(format!("failed to load thread-spawn descendants: {err}"))
+                })?,
+        );
+        for closed_thread_id in closed_thread_ids {
+            agent_graph_store
+                .set_thread_spawn_edge_status(
+                    closed_thread_id,
+                    codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
+                )
+                .await
+                .map_err(|err| {
+                    CodexErr::Fatal(format!(
+                        "failed to close thread-spawn edge for {closed_thread_id}: {err}"
+                    ))
+                })?;
+        }
+        Ok(false)
     }
 
     /// Closes a Multi-Agent V2 subagent and its descendants before a client archives or

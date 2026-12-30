@@ -527,6 +527,78 @@ mod tests {
         assert_eq!(results, vec![true, false, true, false]);
     }
 
+    #[tokio::test]
+    async fn owned_thread_ids_excludes_inherited_observed_and_foreign_lifecycle_threads() {
+        let manager = ThreadStateManager::new();
+        let owner = ConnectionId(1);
+        let observer = ConnectionId(2);
+        let root = ThreadId::new();
+        let inherited_child = ThreadId::new();
+        let observed_thread = ThreadId::new();
+        let claimed_root = ThreadId::new();
+
+        manager
+            .connection_initialized(owner, ConnectionCapabilities::default())
+            .await;
+        manager
+            .connection_initialized(observer, ConnectionCapabilities::default())
+            .await;
+        assert!(manager.try_add_connection_to_thread(root, owner).await);
+        assert!(
+            manager
+                .try_add_connection_to_thread(claimed_root, owner)
+                .await
+        );
+        assert!(
+            manager
+                .claim_lifecycle_observer(claimed_root, owner)
+                .await
+                .is_ok()
+        );
+        // Second connection subscribes to claimed_root, but owner retains exclusive lifecycle ownership.
+        assert!(
+            manager
+                .try_add_connection_to_thread(claimed_root, observer)
+                .await
+        );
+
+        let inherited_state = manager.created_listener_state(inherited_child).await;
+        let ancestors = [root];
+        manager
+            .subscribe_and_install_listener(
+                inherited_child,
+                &inherited_state,
+                &[owner],
+                SubscriptionRetention::InheritFromAncestors(&ancestors),
+                |_| Ok::<(), ()>(()),
+            )
+            .await
+            .unwrap()
+            .expect("inherited child installed");
+
+        let observed_state = manager.created_listener_state(observed_thread).await;
+        manager
+            .subscribe_and_install_listener(
+                observed_thread,
+                &observed_state,
+                &[observer],
+                SubscriptionRetention::InheritFromAncestors(&ancestors),
+                |_| Ok::<(), ()>(()),
+            )
+            .await
+            .unwrap()
+            .expect("observed thread installed");
+
+        assert_eq!(
+            manager.owned_thread_ids_for_connection(owner).await,
+            HashSet::from([root, claimed_root])
+        );
+        assert_eq!(
+            manager.owned_thread_ids_for_connection(observer).await,
+            HashSet::new()
+        );
+    }
+
     fn thread_settings(model: &str) -> ThreadSettings {
         ThreadSettings {
             disabled_plugin_ids: Vec::new(),
@@ -808,6 +880,37 @@ impl ThreadStateManager {
             .get(&thread_id)
             .map(|thread_entry| thread_entry.subscriptions.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Returns the threads that `connection_id` explicitly owns (started, forked, or resumed),
+    /// excluding inherited/observed-only progress subscriptions and threads exclusively owned by
+    /// another connection's lifecycle observer.
+    pub(crate) async fn owned_thread_ids_for_connection(
+        &self,
+        connection_id: ConnectionId,
+    ) -> HashSet<ThreadId> {
+        let state = self.state.lock().await;
+        if !state.live_connections.contains_key(&connection_id) {
+            return HashSet::new();
+        }
+        let Some(thread_ids) = state.thread_ids_by_connection.get(&connection_id) else {
+            return HashSet::new();
+        };
+        thread_ids
+            .iter()
+            .copied()
+            .filter(|thread_id| {
+                state.threads.get(thread_id).is_some_and(|entry| {
+                    entry
+                        .lifecycle_observer_owner
+                        .is_none_or(|owner| owner == connection_id)
+                        && entry
+                            .subscriptions
+                            .get(&connection_id)
+                            .is_some_and(|sub| sub.owners.contains(thread_id))
+                })
+            })
+            .collect()
     }
 
     /// Bind lifecycle control to the connection that started an observed root thread.

@@ -793,7 +793,7 @@ async fn start_mock_rpc_server(
                         json!({"result": {"status": "unsubscribed"}})
                     }
                 }
-                "thread/archive" => json!({"result": {}}),
+                "thread/archive" | "thread/agent/close" => json!({"result": {}}),
                 "thread/read" => json!({
                     "error": {"code": -32603, "message": "simulated thread/read failure"}
                 }),
@@ -958,7 +958,7 @@ async fn close_agent_picker_thread_and_close_idle_skip_archive_for_temporary_sid
     );
     assert!(!app.agents().get(&side_partial_parent).unwrap().is_closed);
 
-    // Main subagents still close through `thread/archive`.
+    // Main subagents close through the owner-checked `thread/agent/close` RPC.
     app.bind_thread_view(Some(main));
     app.close_agent_picker_thread(&mut tui, &mut app_server, main_child)
         .await?;
@@ -967,12 +967,21 @@ async fn close_agent_picker_thread_and_close_idle_skip_archive_for_temporary_sid
     app_server.shutdown().await?;
     let recorded = server.await??;
 
-    let archived_ids: Vec<&str> = recorded
+    let closed_via_agent_close: Vec<&str> = recorded
         .iter()
-        .filter(|(method, _)| method == "thread/archive")
+        .filter(|(method, _)| method == "thread/agent/close")
         .filter_map(|(_, id)| id.as_deref())
         .collect();
-    assert_eq!(archived_ids, vec![main_child.to_string().as_str()]);
+    assert_eq!(
+        closed_via_agent_close,
+        vec![main_child.to_string().as_str()]
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|(method, _)| method != "thread/archive"),
+        "picker close should use thread/agent/close rather than thread/archive: {recorded:?}"
+    );
 
     let unsubscribed_ids: Vec<&str> = recorded
         .iter()

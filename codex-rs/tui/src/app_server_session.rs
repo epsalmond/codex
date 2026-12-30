@@ -100,6 +100,8 @@ use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::SkillsListParams;
 use codex_app_server_protocol::SkillsListResponse;
 use codex_app_server_protocol::Thread;
+use codex_app_server_protocol::ThreadAgentCloseParams;
+use codex_app_server_protocol::ThreadAgentCloseResponse;
 use codex_app_server_protocol::ThreadApproveGuardianDeniedActionParams;
 use codex_app_server_protocol::ThreadApproveGuardianDeniedActionResponse;
 use codex_app_server_protocol::ThreadArchiveParams;
@@ -2289,6 +2291,21 @@ impl AppServerSession {
             })
             .await
             .wrap_err("failed to archive session")?;
+        Ok(())
+    }
+
+    pub(crate) async fn thread_agent_close(&mut self, thread_id: ThreadId) -> Result<()> {
+        let request_id = self.next_request_id();
+        let _: ThreadAgentCloseResponse = self
+            .request_handle
+            .request_typed(ClientRequest::ThreadAgentClose {
+                request_id,
+                params: ThreadAgentCloseParams {
+                    thread_id: thread_id.to_string(),
+                },
+            })
+            .await
+            .wrap_err("failed to close agent")?;
         Ok(())
     }
 
