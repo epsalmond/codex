@@ -2,9 +2,11 @@
 //! Runtime loading, message delivery and shared state remain in their existing modules.
 
 use super::LocalAgentControl;
+use super::ancestry::unloaded_agent_context_settings_error;
 use super::spawn::SpawnInitialInput;
 use super::work_lifecycle::WorkObservation;
 use crate::agent::api::AgentConfigUpdate;
+use crate::agent::api::AgentContextSettingsReadback;
 use crate::agent::api::AgentControl;
 use crate::agent::api::AgentInfo;
 use crate::agent::api::AgentInput;
@@ -28,7 +30,9 @@ use crate::rollout_budget::RolloutBudgetReminder;
 use codex_protocol::AgentPath;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::context_settings::ContextSettingsUpdate;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
@@ -439,6 +443,79 @@ impl AgentControl for LocalAgentControl {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             LocalAgentControl::mark_budget_reminder_delivered(self, agent, window, reminder);
+        })
+    }
+
+    fn get_context_settings<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+    ) -> BoxFuture<'a, Result<AgentContextSettingsReadback>> {
+        Box::pin(async move {
+            let target_id = self.resolve_target(caller, &target)?;
+            let (thread, agent_path) = self
+                .runtime
+                .resolve_loaded_context_settings_target(caller, target_id)
+                .await?;
+            let _residency_pin = self
+                .runtime
+                .pin_v2_residency(&thread)
+                .await
+                .map_err(|err| {
+                    if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) {
+                        unloaded_agent_context_settings_error(target_id, agent_path.as_ref())
+                    } else {
+                        err
+                    }
+                })?;
+            let snapshot = thread.session.context_settings_snapshot().await;
+            let usage = thread.session.context_usage_snapshot().await;
+            Ok(AgentContextSettingsReadback {
+                thread_id: target_id,
+                agent_path,
+                snapshot,
+                usage,
+            })
+        })
+    }
+
+    fn update_context_settings<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+        update: ContextSettingsUpdate,
+    ) -> BoxFuture<'a, Result<AgentContextSettingsReadback>> {
+        Box::pin(async move {
+            let target_id = self.resolve_target(caller, &target)?;
+            let (thread, agent_path) = self
+                .runtime
+                .resolve_loaded_context_settings_target(caller, target_id)
+                .await?;
+            let _residency_pin = self
+                .runtime
+                .pin_v2_residency(&thread)
+                .await
+                .map_err(|err| {
+                    if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) {
+                        unloaded_agent_context_settings_error(target_id, agent_path.as_ref())
+                    } else {
+                        err
+                    }
+                })?;
+            let snapshot = thread
+                .session
+                .apply_self_context_settings_update(update, /*captured_revision*/ None)
+                .await
+                .map_err(|err| {
+                    CodexErr::InvalidRequest(format!("invalid context settings update: {err}"))
+                })?;
+            let usage = thread.session.context_usage_snapshot().await;
+            Ok(AgentContextSettingsReadback {
+                thread_id: target_id,
+                agent_path,
+                snapshot,
+                usage,
+            })
         })
     }
 }

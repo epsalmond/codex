@@ -76,6 +76,7 @@ pub(in crate::agent) use spawn::inherited_dynamic_tools;
 pub(in crate::agent) use spawn_guard::PendingSpawn;
 pub(in crate::agent) use spawn_guard::SpawnOwner;
 
+mod ancestry;
 mod api;
 #[cfg(test)]
 pub(crate) use api::ANCESTOR_MESSAGE_REJECTION;

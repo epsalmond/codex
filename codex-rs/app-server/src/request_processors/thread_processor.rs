@@ -1015,8 +1015,11 @@ impl ThreadRequestProcessor {
         &self,
         params: ThreadContextSettingsReadParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
-        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let (_, thread) = super::thread_input::load_thread_for_context_settings(
+            self.thread_manager.as_ref(),
+            &params.thread_id,
+        )
+        .await?;
         let snapshot = thread.context_settings_snapshot().await;
         let usage = thread.context_usage_snapshot().await;
         Ok(Some(

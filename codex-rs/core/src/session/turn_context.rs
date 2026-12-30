@@ -735,6 +735,12 @@ impl TurnContext {
         self.next_step_settings.load_full()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_last_captured_context_settings_revision_for_test(&self, revision: u64) {
+        self.last_captured_context_settings_revision
+            .store(revision, Ordering::Release);
+    }
+
     /// Country captured when this turn was admitted. Subsequent steps capture their own settings.
     pub fn request_country(&self) -> &codex_protocol::RequestCountry {
         self.initial_settings.request_country()

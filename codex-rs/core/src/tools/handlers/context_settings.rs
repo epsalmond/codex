@@ -1,11 +1,16 @@
-//! Bounded on-demand self context-settings read, update, and reset tools.
+//! Bounded on-demand self and parent-to-descendant context-settings read, update, and reset tools.
 //!
-//! Self identity is derived strictly from the trusted `ToolInvocation.session`.
-//! Reads inspect existing captured policy and `context_usage_snapshot` without
-//! preparing a request or refreshing observation timestamps. Writes commit
-//! through the shared serialized thread-settings path and apply at the next
-//! uncaptured request boundary without executing Shake or compaction.
+//! Caller identity is derived strictly from the trusted `ToolInvocation.session`. When `target`
+//! is omitted, the tool operates on the caller thread itself; when `target` is supplied, the
+//! controller verifies same-runtime direct or transitive open descendant ownership before
+//! reading or updating. Reads inspect existing captured policy and `context_usage_snapshot`
+//! without preparing a request, refreshing observation timestamps, reloading unloaded agents,
+//! or launching a model. Writes commit through the shared serialized thread-settings path and
+//! apply at the next uncaptured request boundary without starting a turn or executing Shake or
+//! compaction.
 
+use crate::agent::agent_resolver::resolve_agent_target;
+use crate::agent::api::AgentTarget;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -15,6 +20,7 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_code_mode::CodeModeToolResult;
+use codex_protocol::AgentPath;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::context_settings::CompactionThreshold;
 use codex_protocol::context_settings::ContextSettingsOverrides;
@@ -22,6 +28,8 @@ use codex_protocol::context_settings::ContextSettingsSnapshot;
 use codex_protocol::context_settings::ContextSettingsUpdate;
 use codex_protocol::context_settings::ShakeThreshold;
 use codex_protocol::context_usage::AgentContextUsage;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
@@ -50,7 +58,10 @@ const UPDATE_TIMING_NOTE: &str = "Applies to the next uncaptured request boundar
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GetContextSettingsArgs {}
+struct GetContextSettingsArgs {
+    #[serde(default, deserialize_with = "present")]
+    target: Option<String>,
+}
 
 // Omission leaves a field untouched; explicit null is rejected as invalid.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -99,6 +110,8 @@ impl From<CompactionThresholdArg> for CompactionThreshold {
 #[serde(deny_unknown_fields)]
 struct UpdateContextSettingsArgs {
     #[serde(default, deserialize_with = "present")]
+    target: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     reset: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     shake_threshold: Option<ShakeThresholdArg>,
@@ -121,7 +134,10 @@ struct UpdateContextSettingsArgs {
 }
 
 impl UpdateContextSettingsArgs {
-    fn into_update(self) -> Result<ContextSettingsUpdate, FunctionCallError> {
+    fn into_target_and_update(
+        self,
+    ) -> Result<(Option<String>, ContextSettingsUpdate), FunctionCallError> {
+        let target = self.target;
         let overrides = ContextSettingsOverrides {
             shake_threshold: self.shake_threshold.map(Into::into),
             shake_cold_resume: self.shake_cold_resume,
@@ -134,16 +150,21 @@ impl UpdateContextSettingsArgs {
             child_reduction_threshold_tokens: self.child_reduction_threshold_tokens,
         };
         let has_overrides = overrides != ContextSettingsOverrides::default();
-        match (self.reset, has_overrides) {
-            (Some(true), true) => Err(bounded_model_error(
-                "Cannot combine `reset: true` with override fields.",
-            )),
-            (Some(true), false) => Ok(ContextSettingsUpdate::Reset),
-            (Some(false) | None, true) => Ok(ContextSettingsUpdate::Patch { overrides }),
-            (Some(false) | None, false) => Err(bounded_model_error(
-                "Specify `reset: true` or at least one automatic context setting field to update.",
-            )),
-        }
+        let update = match (self.reset, has_overrides) {
+            (Some(true), true) => {
+                return Err(bounded_model_error(
+                    "Cannot combine `reset: true` with override fields.",
+                ));
+            }
+            (Some(true), false) => ContextSettingsUpdate::Reset,
+            (Some(false) | None, true) => ContextSettingsUpdate::Patch { overrides },
+            (Some(false) | None, false) => {
+                return Err(bounded_model_error(
+                    "Specify `reset: true` or at least one automatic context setting field to update.",
+                ));
+            }
+        };
+        Ok((target, update))
     }
 }
 
@@ -158,6 +179,8 @@ struct SnapshotStateView {
 struct ContextSettingsToolPayload {
     applies_at: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'static str>,
     snapshot: SnapshotStateView,
     policy: codex_protocol::context_settings::ContextSettingsView,
@@ -171,10 +194,14 @@ struct BoundedContextSettingsOutput {
 
 impl BoundedContextSettingsOutput {
     fn new(
+        mut target: Option<String>,
         mut snapshot: ContextSettingsSnapshot,
         mut usage: Option<AgentContextUsage>,
         note: Option<&'static str>,
     ) -> Self {
+        if let Some(target) = &mut target {
+            truncate_utf8_in_place(target, MAX_IDENTIFIER_BYTES);
+        }
         truncate_utf8_in_place(&mut snapshot.policy.model, MAX_IDENTIFIER_BYTES);
         truncate_utf8_in_place(&mut snapshot.policy.model_provider_id, MAX_IDENTIFIER_BYTES);
         if let Some(usage) = &mut usage {
@@ -187,6 +214,7 @@ impl BoundedContextSettingsOutput {
         }
         let payload = ContextSettingsToolPayload {
             applies_at: APPLIES_AT_NEXT_UNCAPTURED_REQUEST,
+            target,
             note,
             snapshot: SnapshotStateView {
                 published_revision: snapshot.published_revision,
@@ -244,10 +272,20 @@ impl ToolExecutor<ToolInvocation> for GetContextSettingsHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: self.tool_name().name,
-            description: "Read this thread's current automatic context settings (auto-Shake, auto-compaction, post-turn compaction, and child reduction defaults), pending/applied revision state, and the most recent captured context usage snapshot without preparing a request or mutating observations.".to_string(),
+            description: "Read this thread's or an owned direct/transitive open descendant's current automatic context settings (auto-Shake, auto-compaction, post-turn compaction, and child reduction defaults), pending/applied revision state, and the most recent captured context usage snapshot without preparing a request, mutating observations, reloading unloaded agents, or launching a model.".to_string(),
             strict: false,
             defer_loading: None,
-            parameters: JsonSchema::object(BTreeMap::new(), /*required*/ None, Some(false.into())),
+            parameters: JsonSchema::object(
+                BTreeMap::from([(
+                    "target".into(),
+                    JsonSchema::string(Some(
+                        "Optional target agent path (for example \"worker\" or \"/root/worker/sub\") or thread id. Omit for this thread; must be self or a loaded open descendant."
+                            .into(),
+                    )),
+                )]),
+                /*required*/ None,
+                Some(false.into()),
+            ),
             output_schema: None,
         })
     }
@@ -256,16 +294,65 @@ impl ToolExecutor<ToolInvocation> for GetContextSettingsHandler {
         Box::pin(async move {
             let arguments =
                 function_arguments(&invocation.payload, GET_CONTEXT_SETTINGS_TOOL_NAME)?;
-            let _: GetContextSettingsArgs = parse_bounded_arguments(arguments)?;
-            let captured_revision =
-                Some(invocation.step_context.settings.context_settings_revision);
-            let snapshot = invocation
+            let args: GetContextSettingsArgs = parse_bounded_arguments(arguments)?;
+            let Some(target) = args.target else {
+                let captured_revision =
+                    Some(invocation.step_context.settings.context_settings_revision);
+                let snapshot = invocation
+                    .session
+                    .context_settings_snapshot_for_step(captured_revision)
+                    .await;
+                let usage = invocation.session.context_usage_snapshot().await;
+                return Ok(boxed_tool_output(BoundedContextSettingsOutput::new(
+                    /*target*/ None, snapshot, usage, /*note*/ None,
+                )));
+            };
+            if target.trim().is_empty() {
+                return Err(bounded_model_error(
+                    "target must be a non-empty agent path or thread id.",
+                ));
+            }
+            let target_id =
+                resolve_agent_target(&invocation.session, &invocation.step_context.turn, &target)
+                    .await
+                    .map_err(bound_function_call_error)?;
+            if target_id == invocation.session.thread_id {
+                invocation
+                    .session
+                    .services
+                    .local_agent_runtime
+                    .ensure_agent_not_closed(target_id)
+                    .map_err(bounded_controller_error)?;
+                let captured_revision =
+                    Some(invocation.step_context.settings.context_settings_revision);
+                let snapshot = invocation
+                    .session
+                    .context_settings_snapshot_for_step(captured_revision)
+                    .await;
+                let usage = invocation.session.context_usage_snapshot().await;
+                return Ok(boxed_tool_output(BoundedContextSettingsOutput::new(
+                    Some(self_target_label(&invocation)),
+                    snapshot,
+                    usage,
+                    /*note*/ None,
+                )));
+            }
+            let readback = invocation
                 .session
-                .context_settings_snapshot_for_step(captured_revision)
-                .await;
-            let usage = invocation.session.context_usage_snapshot().await;
+                .services
+                .agent_control
+                .get_context_settings(invocation.session.thread_id, AgentTarget::Id(target_id))
+                .await
+                .map_err(bounded_controller_error)?;
+            let target_label = readback
+                .agent_path
+                .map(|path| path.to_string())
+                .unwrap_or_else(|| readback.thread_id.to_string());
             Ok(boxed_tool_output(BoundedContextSettingsOutput::new(
-                snapshot, usage, /*note*/ None,
+                Some(target_label),
+                readback.snapshot,
+                readback.usage,
+                /*note*/ None,
             )))
         })
     }
@@ -287,7 +374,7 @@ impl ToolExecutor<ToolInvocation> for UpdateContextSettingsHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: self.tool_name().name,
-            description: "Update or reset this thread's automatic context settings (auto-Shake, auto-compaction, post-turn compaction, and child reduction defaults). Applies to thread defaults and the next uncaptured request boundary; already-captured requests retain their settings, and no Shake or compaction is executed by this call.".to_string(),
+            description: "Update or reset this thread's or an owned direct/transitive open descendant's automatic context settings (auto-Shake, auto-compaction, post-turn compaction, and child reduction defaults). Applies only to the targeted thread's defaults and next uncaptured request boundary; already-captured requests retain their settings, and no turn, reload, Shake, or compaction is started by this call.".to_string(),
             strict: false,
             defer_loading: None,
             parameters: update_context_settings_parameters_schema(),
@@ -300,20 +387,77 @@ impl ToolExecutor<ToolInvocation> for UpdateContextSettingsHandler {
             let arguments =
                 function_arguments(&invocation.payload, UPDATE_CONTEXT_SETTINGS_TOOL_NAME)?;
             let args: UpdateContextSettingsArgs = parse_bounded_arguments(arguments)?;
-            let update = args.into_update()?;
-            let captured_revision =
-                Some(invocation.step_context.settings.context_settings_revision);
-            let snapshot = invocation
+            let (target, update) = args.into_target_and_update()?;
+            let Some(target) = target else {
+                let captured_revision =
+                    Some(invocation.step_context.settings.context_settings_revision);
+                let snapshot = invocation
+                    .session
+                    .apply_self_context_settings_update(update, captured_revision)
+                    .await
+                    .map_err(|err| {
+                        bounded_model_error(format!("invalid context settings update: {err}"))
+                    })?;
+                let usage = invocation.session.context_usage_snapshot().await;
+                return Ok(boxed_tool_output(BoundedContextSettingsOutput::new(
+                    /*target*/ None,
+                    snapshot,
+                    usage,
+                    Some(UPDATE_TIMING_NOTE),
+                )));
+            };
+            if target.trim().is_empty() {
+                return Err(bounded_model_error(
+                    "target must be a non-empty agent path or thread id.",
+                ));
+            }
+            let target_id =
+                resolve_agent_target(&invocation.session, &invocation.step_context.turn, &target)
+                    .await
+                    .map_err(bound_function_call_error)?;
+            if target_id == invocation.session.thread_id {
+                invocation
+                    .session
+                    .services
+                    .local_agent_runtime
+                    .ensure_agent_not_closed(target_id)
+                    .map_err(bounded_controller_error)?;
+                let captured_revision =
+                    Some(invocation.step_context.settings.context_settings_revision);
+                let snapshot = invocation
+                    .session
+                    .apply_self_context_settings_update(update, captured_revision)
+                    .await
+                    .map_err(|err| {
+                        bounded_model_error(format!("invalid context settings update: {err}"))
+                    })?;
+                let usage = invocation.session.context_usage_snapshot().await;
+                return Ok(boxed_tool_output(BoundedContextSettingsOutput::new(
+                    Some(self_target_label(&invocation)),
+                    snapshot,
+                    usage,
+                    Some(UPDATE_TIMING_NOTE),
+                )));
+            }
+            let readback = invocation
                 .session
-                .apply_self_context_settings_update(update, captured_revision)
+                .services
+                .agent_control
+                .update_context_settings(
+                    invocation.session.thread_id,
+                    AgentTarget::Id(target_id),
+                    update,
+                )
                 .await
-                .map_err(|err| {
-                    bounded_model_error(format!("invalid context settings update: {err}"))
-                })?;
-            let usage = invocation.session.context_usage_snapshot().await;
+                .map_err(bounded_controller_error)?;
+            let target_label = readback
+                .agent_path
+                .map(|path| path.to_string())
+                .unwrap_or_else(|| readback.thread_id.to_string());
             Ok(boxed_tool_output(BoundedContextSettingsOutput::new(
-                snapshot,
-                usage,
+                Some(target_label),
+                readback.snapshot,
+                readback.usage,
                 Some(UPDATE_TIMING_NOTE),
             )))
         })
@@ -411,9 +555,16 @@ fn update_context_settings_parameters_schema() -> JsonSchema {
     );
     let properties = BTreeMap::from([
         (
+            "target".into(),
+            JsonSchema::string(Some(
+                "Optional target agent path (for example \"worker\" or \"/root/worker/sub\") or thread id. Omit for this thread; must be self or a loaded open descendant."
+                    .into(),
+            )),
+        ),
+        (
             "reset".into(),
             JsonSchema::boolean(Some(
-                "Set true alone to clear this thread's overrides and restore its configured or inherited baseline.".into(),
+                "Set true alone to clear the targeted thread's overrides and restore its configured or inherited baseline.".into(),
             )),
         ),
         ("shake_threshold".into(), shake_threshold),
@@ -491,6 +642,36 @@ fn parse_bounded_arguments<T: serde::de::DeserializeOwned>(
 
 fn bounded_model_error(message: impl Into<String>) -> FunctionCallError {
     FunctionCallError::RespondToModel(bound_model_text(message.into()))
+}
+
+fn bound_function_call_error(err: FunctionCallError) -> FunctionCallError {
+    match err {
+        FunctionCallError::RespondToModel(message) => bounded_model_error(message),
+        other => other,
+    }
+}
+
+fn bounded_controller_error(err: CodexErr) -> FunctionCallError {
+    match err.details() {
+        CodexErrorDetails::UnsupportedOperation(message)
+        | CodexErrorDetails::InvalidRequest(message) => bounded_model_error(message.clone()),
+        CodexErrorDetails::ThreadNotFound(id) => {
+            bounded_model_error(format!("target `{id}` is not an owned open descendant"))
+        }
+        CodexErrorDetails::InternalAgentDied => {
+            bounded_model_error("target agent is closed".to_string())
+        }
+        _ => bounded_model_error(format!("context settings request failed: {err}")),
+    }
+}
+
+fn self_target_label(invocation: &ToolInvocation) -> String {
+    let source = &invocation.step_context.turn.session_source;
+    source
+        .get_agent_path()
+        .or_else(|| (!source.is_non_root_agent()).then(AgentPath::root))
+        .map(|path| path.to_string())
+        .unwrap_or_else(|| invocation.session.thread_id.to_string())
 }
 
 pub(crate) fn bound_model_text(mut text: String) -> String {
