@@ -588,14 +588,46 @@ async fn nested_wake_reports_final_child_result_to_root_once() -> Result<()> {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
-    let root_requests = server
+    let all_requests = server
         .requests()
         .await
         .into_iter()
         .filter_map(|request| serde_json::from_slice::<Value>(&request).ok())
+        .collect::<Vec<_>>();
+    assert_eq!(all_requests.len(), 7);
+    let root_requests = all_requests
+        .iter()
         .filter(|request| streaming_request_has_thread_id(request, root_thread_id))
         .collect::<Vec<_>>();
+    let child_requests = all_requests
+        .iter()
+        .filter(|request| streaming_request_has_thread_id(request, child_thread_id))
+        .collect::<Vec<_>>();
+    let grandchild_request_count = all_requests
+        .iter()
+        .filter(|request| streaming_request_has_thread_id(request, grandchild_thread_id))
+        .count();
     assert_eq!(root_requests.len(), 3);
+    assert_eq!(child_requests.len(), 3);
+    assert_eq!(grandchild_request_count, 1);
+    assert!(all_requests.iter().all(|request| {
+        request["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|item| {
+                !(item["type"] == "function_call"
+                    && matches!(item["name"].as_str(), Some("wait_agent" | "sleep")))
+            })
+    }));
+    let child_grandchild_report_count = child_requests
+        .iter()
+        .flat_map(|request| request["input"].as_array().into_iter().flatten())
+        .filter(|item| {
+            item["type"] == "agent_message" && item.to_string().contains("grandchild result marker")
+        })
+        .count();
+    assert_eq!(child_grandchild_report_count, 1);
     let worker_report_count = root_requests
         .iter()
         .flat_map(|request| request["input"].as_array().into_iter().flatten())
