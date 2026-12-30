@@ -37,6 +37,10 @@ pub(crate) fn closed_agent_error(reference: &str) -> CodexErr {
 }
 
 impl LocalAgentRuntime {
+    pub(crate) fn is_agent_closed(&self, thread_id: ThreadId) -> bool {
+        self.registry.closed_agent_path(thread_id).is_some()
+    }
+
     pub(crate) fn ensure_agent_not_closed(&self, thread_id: ThreadId) -> CodexResult<()> {
         match self.registry.closed_agent_path(thread_id) {
             Some(agent_path) => Err(closed_agent_error(agent_path.as_str())),

@@ -2015,6 +2015,80 @@ impl ThreadManager {
         Ok(false)
     }
 
+    /// Reports whether a Multi-Agent V2 subagent is known to be closed in a loaded agent tree or
+    /// in the persisted thread-spawn graph (including when any ancestor edge is closed), without
+    /// loading or mutating any thread.
+    pub async fn is_multi_agent_v2_subagent_closed(
+        &self,
+        parent_thread_id: Option<ThreadId>,
+        child_thread_id: ThreadId,
+    ) -> bool {
+        {
+            let threads = self.state.threads.read().await;
+            if threads.values().any(|thread| {
+                thread
+                    .multi_agent_version()
+                    .is_some_and(MultiAgentVersion::uses_v2_runtime)
+                    && thread
+                        .session
+                        .services
+                        .local_agent_runtime
+                        .is_agent_closed(child_thread_id)
+            }) {
+                return true;
+            }
+        }
+        let Some(agent_graph_store) = self.state.agent_graph_store() else {
+            return false;
+        };
+        let Some(parent_thread_id) = parent_thread_id else {
+            return false;
+        };
+        if let Ok(closed_children) = agent_graph_store
+            .list_thread_spawn_children(
+                parent_thread_id,
+                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed),
+            )
+            .await
+            && closed_children.contains(&child_thread_id)
+        {
+            return true;
+        }
+        let mut current = parent_thread_id;
+        let mut visited = std::collections::HashSet::from([child_thread_id, parent_thread_id]);
+        while let Ok(stored_parent) = self
+            .state
+            .read_stored_thread(ReadThreadParams {
+                thread_id: current,
+                include_archived: true,
+                include_history: false,
+            })
+            .await
+        {
+            let Some(grandparent_id) = stored_parent
+                .parent_thread_id
+                .or_else(|| stored_parent.source.parent_thread_id())
+            else {
+                break;
+            };
+            if let Ok(closed_children) = agent_graph_store
+                .list_thread_spawn_children(
+                    grandparent_id,
+                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed),
+                )
+                .await
+                && closed_children.contains(&current)
+            {
+                return true;
+            }
+            if !visited.insert(grandparent_id) {
+                break;
+            }
+            current = grandparent_id;
+        }
+        false
+    }
+
     #[instrument(level = "trace", skip_all)]
     pub async fn resume_thread_with_history(
         &self,

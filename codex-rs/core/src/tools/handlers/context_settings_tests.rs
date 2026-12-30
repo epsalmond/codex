@@ -790,7 +790,7 @@ async fn parent_tools_inspect_tune_and_reset_descendants_and_reject_unauthorized
         foreign_before
     );
 
-    // Closed descendant fails explicitly by path and ID.
+    // Closed descendant fails explicitly by path and ID for its owning ancestor.
     root_a
         .session
         .services
@@ -819,6 +819,51 @@ async fn parent_tools_inspect_tune_and_reset_descendants_and_reject_unauthorized
         assert!(
             message.contains("closed"),
             "expected closed message for {closed_target}, got: {message}"
+        );
+    }
+
+    // Closed non-descendant sibling/cousin targeted by path or ID must fail as not an owned
+    // open descendant without leaking its closed status.
+    for non_descendant_closed in [
+        "/root/worker_2".to_string(),
+        worker_2.session.thread_id.to_string(),
+        "/root/worker_2/cousin".to_string(),
+        cousin.session.thread_id.to_string(),
+    ] {
+        let read_err = GetContextSettingsHandler
+            .handle(invocation(
+                Arc::clone(&worker.session),
+                Arc::clone(&worker_step),
+                GET_CONTEXT_SETTINGS_TOOL_NAME,
+                json!({"target": non_descendant_closed}),
+            ))
+            .await
+            .err()
+            .expect("closed sibling read must fail");
+        let FunctionCallError::RespondToModel(read_msg) = read_err else {
+            panic!("expected RespondToModel error");
+        };
+        assert!(
+            read_msg.contains("not an owned open descendant") && !read_msg.contains("closed"),
+            "closed sibling path/id must not leak closed status on read ({non_descendant_closed}): {read_msg}"
+        );
+
+        let write_err = UpdateContextSettingsHandler
+            .handle(invocation(
+                Arc::clone(&worker.session),
+                Arc::clone(&worker_step),
+                UPDATE_CONTEXT_SETTINGS_TOOL_NAME,
+                json!({"target": non_descendant_closed, "shake_cold_resume": false}),
+            ))
+            .await
+            .err()
+            .expect("closed sibling write must fail");
+        let FunctionCallError::RespondToModel(write_msg) = write_err else {
+            panic!("expected RespondToModel error");
+        };
+        assert!(
+            write_msg.contains("not an owned open descendant") && !write_msg.contains("closed"),
+            "closed sibling path/id must not leak closed status on write ({non_descendant_closed}): {write_msg}"
         );
     }
 

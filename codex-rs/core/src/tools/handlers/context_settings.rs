@@ -21,6 +21,7 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_code_mode::CodeModeToolResult;
 use codex_protocol::AgentPath;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::context_settings::CompactionThreshold;
 use codex_protocol::context_settings::ContextSettingsOverrides;
@@ -307,15 +308,7 @@ impl ToolExecutor<ToolInvocation> for GetContextSettingsHandler {
                     /*target*/ None, snapshot, usage, /*note*/ None,
                 )));
             };
-            if target.trim().is_empty() {
-                return Err(bounded_model_error(
-                    "target must be a non-empty agent path or thread id.",
-                ));
-            }
-            let target_id =
-                resolve_agent_target(&invocation.session, &invocation.step_context.turn, &target)
-                    .await
-                    .map_err(bound_function_call_error)?;
+            let target_id = resolve_context_settings_target(&invocation, &target).await?;
             if target_id == invocation.session.thread_id {
                 invocation
                     .session
@@ -406,15 +399,7 @@ impl ToolExecutor<ToolInvocation> for UpdateContextSettingsHandler {
                     Some(UPDATE_TIMING_NOTE),
                 )));
             };
-            if target.trim().is_empty() {
-                return Err(bounded_model_error(
-                    "target must be a non-empty agent path or thread id.",
-                ));
-            }
-            let target_id =
-                resolve_agent_target(&invocation.session, &invocation.step_context.turn, &target)
-                    .await
-                    .map_err(bound_function_call_error)?;
+            let target_id = resolve_context_settings_target(&invocation, &target).await?;
             if target_id == invocation.session.thread_id {
                 invocation
                     .session
@@ -672,6 +657,46 @@ fn self_target_label(invocation: &ToolInvocation) -> String {
         .or_else(|| (!source.is_non_root_agent()).then(AgentPath::root))
         .map(|path| path.to_string())
         .unwrap_or_else(|| invocation.session.thread_id.to_string())
+}
+
+async fn resolve_context_settings_target(
+    invocation: &ToolInvocation,
+    target: &str,
+) -> Result<ThreadId, FunctionCallError> {
+    if target.trim().is_empty() {
+        return Err(bounded_model_error(
+            "target must be a non-empty agent path or thread id.",
+        ));
+    }
+    // Check path ancestry before hitting registry/closed-path resolution so a non-descendant
+    // sibling or ancestor targeted by path fails as not an owned open descendant without
+    // leaking whether that unrelated branch is closed.
+    if ThreadId::from_string(target).is_err() {
+        let source = &invocation.step_context.turn.session_source;
+        let caller_path = source
+            .get_agent_path()
+            .or_else(|| (!source.is_non_root_agent()).then(AgentPath::root));
+        match caller_path {
+            Some(caller_path) => {
+                if let Ok(resolved_path) = caller_path.resolve(target)
+                    && resolved_path != caller_path
+                    && !caller_path.is_ancestor_of(&resolved_path)
+                {
+                    return Err(bounded_model_error(format!(
+                        "target `{resolved_path}` is not an owned open descendant of `{caller_path}`"
+                    )));
+                }
+            }
+            None => {
+                return Err(bounded_model_error(format!(
+                    "target `{target}` is not an owned open descendant"
+                )));
+            }
+        }
+    }
+    resolve_agent_target(&invocation.session, &invocation.step_context.turn, target)
+        .await
+        .map_err(bound_function_call_error)
 }
 
 pub(crate) fn bound_model_text(mut text: String) -> String {

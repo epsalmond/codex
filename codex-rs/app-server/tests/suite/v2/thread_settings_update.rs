@@ -1580,3 +1580,310 @@ async fn operator_v2_rpc_manages_loaded_v2_child_context_settings_while_blocking
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn operator_v2_rpc_reports_closed_unloaded_v2_child_as_closed_not_unloaded() -> Result<()> {
+    use codex_app_server_protocol::ItemCompletedNotification;
+    use codex_app_server_protocol::SubAgentActivityKind;
+    use codex_app_server_protocol::ThreadContextSettingsUpdate;
+    use codex_app_server_protocol::ThreadItemPayload;
+    use codex_app_server_protocol::ThreadLoadedListParams;
+    use codex_app_server_protocol::ThreadLoadedListResponse;
+
+    const PARENT_SPAWN_PROMPT: &str = "spawn a worker then finish";
+    const PARENT_CLOSE_PROMPT: &str = "close the worker now";
+    const CHILD_PROMPT: &str = "worker ready for close test";
+    const SPAWN_CALL_ID: &str = "spawn-call-closed-v2-child";
+    const CLOSE_CALL_ID: &str = "close-call-closed-v2-child";
+
+    let server = responses::start_mock_server().await;
+    let spawn_args = serde_json::to_string(&json!({
+        "message": CHILD_PROMPT,
+        "task_name": "worker",
+    }))?;
+    let close_args = serde_json::to_string(&json!({
+        "targets": ["/root/worker"],
+    }))?;
+    let body_contains = |req: &wiremock::Request, needle: &str| {
+        std::str::from_utf8(&req.body).is_ok_and(|body| body.contains(needle))
+    };
+    let _parent_spawn_turn = responses::mount_sse_once_match(
+        &server,
+        move |req: &wiremock::Request| {
+            body_contains(req, PARENT_SPAWN_PROMPT)
+                && !body_contains(req, SPAWN_CALL_ID)
+                && !body_contains(req, PARENT_CLOSE_PROMPT)
+        },
+        responses::sse(vec![
+            responses::ev_response_created("resp-spawn-1"),
+            responses::ev_function_call_with_namespace(
+                SPAWN_CALL_ID,
+                "collaboration",
+                "spawn_agent",
+                &spawn_args,
+            ),
+            responses::ev_completed("resp-spawn-1"),
+        ]),
+    )
+    .await;
+    let _child_turn = responses::mount_sse_once_match(
+        &server,
+        |req: &wiremock::Request| {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                return false;
+            };
+            body["input"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["type"] == "agent_message" && item["recipient"] == "/root/worker"
+                })
+            })
+        },
+        responses::sse(vec![
+            responses::ev_assistant_message("msg-child-close", "Worker ready."),
+            responses::ev_completed("resp-child-close"),
+        ]),
+    )
+    .await;
+    let _parent_spawn_followup = responses::mount_sse_once_match(
+        &server,
+        move |req: &wiremock::Request| {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                return false;
+            };
+            body_contains(req, SPAWN_CALL_ID)
+                && !body_contains(req, PARENT_CLOSE_PROMPT)
+                && !body["input"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["type"] == "agent_message" && item["recipient"] == "/root/worker"
+                    })
+                })
+        },
+        responses::sse(vec![
+            responses::ev_assistant_message("msg-parent-spawned", "Spawned."),
+            responses::ev_completed("resp-parent-spawned"),
+        ]),
+    )
+    .await;
+    let _parent_close_turn = responses::mount_sse_once_match(
+        &server,
+        move |req: &wiremock::Request| {
+            body_contains(req, PARENT_CLOSE_PROMPT) && !body_contains(req, CLOSE_CALL_ID)
+        },
+        responses::sse(vec![
+            responses::ev_response_created("resp-close-1"),
+            responses::ev_function_call(CLOSE_CALL_ID, "close_agents", &close_args),
+            responses::ev_completed("resp-close-1"),
+        ]),
+    )
+    .await;
+    let _parent_close_followup = responses::mount_sse_once_match(
+        &server,
+        move |req: &wiremock::Request| body_contains(req, CLOSE_CALL_ID),
+        responses::sse(vec![
+            responses::ev_assistant_message("msg-parent-closed", "Closed."),
+            responses::ev_completed("resp-parent-closed"),
+        ]),
+    )
+    .await;
+
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("compact_prompt = \"compact\"")
+        .with_provider_config("supports_websockets = false")
+        .with_extra_config(
+            "[features.multi_agent_v2]\n\
+             enabled = true\n\
+             agent_polling = \"enabled\"\n\
+             typed_reports = false",
+        )
+        .write(codex_home.path())?;
+    write_models_cache(codex_home.path()).await?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let ThreadStartResponse { thread: parent, .. } = mcp
+        .start_thread(ThreadStartParams {
+            model: Some("gpt-5.4".to_string()),
+            ..Default::default()
+        })
+        .await?;
+
+    let _: TurnStartResponse = mcp
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: parent.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: PARENT_SPAWN_PROMPT.to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let child_thread_id = timeout(DEFAULT_TIMEOUT, async {
+        loop {
+            let completed: ItemCompletedNotification =
+                mcp.read_notification("item/completed").await?;
+            if let ThreadItemPayload::SubAgentActivity {
+                id,
+                kind: SubAgentActivityKind::Started,
+                agent_thread_id,
+                ..
+            } = completed.item.payload
+                && id == SPAWN_CALL_ID
+            {
+                return Ok::<String, anyhow::Error>(agent_thread_id);
+            }
+        }
+    })
+    .await??;
+
+    for finished_thread in [&parent.id, &child_thread_id] {
+        timeout(
+            DEFAULT_TIMEOUT,
+            mcp.read_stream_until_matching_notification("initial turn completed", |notification| {
+                notification.method == "turn/completed"
+                    && notification.params.as_ref().is_some_and(|params| {
+                        params["threadId"].as_str() == Some(finished_thread.as_str())
+                    })
+            }),
+        )
+        .await??;
+    }
+
+    // Close the child via `close_agents`, which persists `ThreadSpawnEdgeStatus::Closed` and
+    // unloads the child without archiving it (`archived_at == None`).
+    let _: TurnStartResponse = mcp
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: parent.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: PARENT_CLOSE_PROMPT.to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+    timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_matching_notification("close turn completed", |notification| {
+            notification.method == "turn/completed"
+                && notification
+                    .params
+                    .as_ref()
+                    .is_some_and(|params| params["threadId"].as_str() == Some(parent.id.as_str()))
+        }),
+    )
+    .await??;
+
+    let requests_before = received_response_bodies(&server).await?.len();
+
+    // Closed V2 child must fail as closed (not "not loaded") while parent is still loaded.
+    let read_req = mcp
+        .send_raw_request(
+            "thread/contextSettings/read",
+            Some(json!({ "threadId": child_thread_id })),
+        )
+        .await?;
+    let read_err = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(read_req)),
+    )
+    .await??;
+    assert_eq!(read_err.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(
+        read_err.error.message.contains("closed") && !read_err.error.message.contains("not loaded"),
+        "before restart: expected closed error on read, got: {}",
+        read_err.error.message
+    );
+
+    let update_req = mcp
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: child_thread_id.clone(),
+            context_settings: Some(ThreadContextSettingsUpdate::Reset),
+            ..Default::default()
+        })
+        .await?;
+    let update_err = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(update_req)),
+    )
+    .await??;
+    assert_eq!(update_err.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(
+        update_err.error.message.contains("closed")
+            && !update_err.error.message.contains("not loaded"),
+        "before restart: expected closed error on update, got: {}",
+        update_err.error.message
+    );
+
+    // Restart app-server so live registry tombstones are gone and only persisted
+    // `ThreadSpawnEdgeStatus::Closed` (with `archived_at == None`) remains.
+    mcp.shutdown_gracefully().await?;
+    let mut restarted = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let read_req = restarted
+        .send_raw_request(
+            "thread/contextSettings/read",
+            Some(json!({ "threadId": child_thread_id })),
+        )
+        .await?;
+    let read_err = timeout(
+        DEFAULT_TIMEOUT,
+        restarted.read_stream_until_error_message(RequestId::Integer(read_req)),
+    )
+    .await??;
+    assert_eq!(read_err.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(
+        read_err.error.message.contains("closed") && !read_err.error.message.contains("not loaded"),
+        "after restart: expected closed error on read, got: {}",
+        read_err.error.message
+    );
+
+    let update_req = restarted
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: child_thread_id.clone(),
+            context_settings: Some(ThreadContextSettingsUpdate::Reset),
+            ..Default::default()
+        })
+        .await?;
+    let update_err = timeout(
+        DEFAULT_TIMEOUT,
+        restarted.read_stream_until_error_message(RequestId::Integer(update_req)),
+    )
+    .await??;
+    assert_eq!(update_err.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(
+        update_err.error.message.contains("closed")
+            && !update_err.error.message.contains("not loaded"),
+        "after restart: expected closed error on update, got: {}",
+        update_err.error.message
+    );
+
+    let loaded_list: ThreadLoadedListResponse = restarted
+        .request(|request_id| ClientRequest::ThreadLoadedList {
+            request_id,
+            params: ThreadLoadedListParams::default(),
+        })
+        .await?;
+    assert!(
+        loaded_list.data.is_empty(),
+        "closed V2 child must not be restored: {:?}",
+        loaded_list.data
+    );
+    assert_eq!(
+        received_response_bodies(&server).await?.len(),
+        requests_before
+    );
+    Ok(())
+}

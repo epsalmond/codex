@@ -69,15 +69,18 @@ pub(super) async fn load_thread_for_context_settings(
                     include_history: false,
                 })
                 .await
-                && matches!(
-                    stored.source,
-                    SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                        agent_path: Some(_),
-                        ..
-                    })
-                )
+                && let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id,
+                    agent_path: Some(_),
+                    ..
+                }) = stored.source
             {
-                if stored.archived_at.is_some() {
+                let parent_id = stored.parent_thread_id.or(Some(parent_thread_id));
+                if stored.archived_at.is_some()
+                    || thread_manager
+                        .is_multi_agent_v2_subagent_closed(parent_id, parsed_id)
+                        .await
+                {
                     return Err(invalid_request(format!(
                         "multi-agent v2 sub-agent {parsed_id} is closed"
                     )));

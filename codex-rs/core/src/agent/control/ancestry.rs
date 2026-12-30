@@ -84,7 +84,7 @@ impl LocalAgentRuntime {
             self.registry
                 .agent_metadata_for_thread(caller)
                 .and_then(|metadata| metadata.agent_path),
-        );
+        )?;
 
         if target == caller {
             return Ok(OwnedAgentTarget::SelfThread {
@@ -177,6 +177,23 @@ impl LocalAgentRuntime {
             return Err(not_owned_descendant_error(caller_path.as_ref(), target));
         }
 
+        // Defense-in-depth: even when `in_open_spawn_graph` is true (for example, while a
+        // subtree close has recorded tombstones before persisted edges flush), reject any
+        // intermediate ancestor carrying a closed tombstone in the registry.
+        if let (Some(caller_path), Some(target_path)) = (&caller_path, &target_path)
+            && self.any_intermediate_path_has_closed_tombstone(caller_path, target_path)
+        {
+            let label = target_label(target, Some(target_path));
+            return Err(closed_agent_error(&label));
+        }
+        if self
+            .any_live_intermediate_has_closed_tombstone(&state, caller, target)
+            .await
+        {
+            let label = target_label(target, target_path.as_ref());
+            return Err(closed_agent_error(&label));
+        }
+
         match loaded_target {
             Some(thread) => {
                 if !thread.is_running()
@@ -252,23 +269,91 @@ impl LocalAgentRuntime {
         }
         true
     }
+
+    fn any_intermediate_path_has_closed_tombstone(
+        &self,
+        caller_path: &AgentPath,
+        target_path: &AgentPath,
+    ) -> bool {
+        let Some(relative) = target_path
+            .as_str()
+            .strip_prefix(caller_path.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
+            return false;
+        };
+        let mut current = caller_path.clone();
+        let segments: Vec<&str> = relative.split('/').collect();
+        for segment in segments.iter().take(segments.len().saturating_sub(1)) {
+            let Ok(next) = current.join(segment) else {
+                return true;
+            };
+            match self.registry.agent_id_for_path(&next) {
+                Some(intermediate_id) => {
+                    if self.registry.closed_agent_path(intermediate_id).is_some() {
+                        return true;
+                    }
+                }
+                None => {
+                    if self.registry.is_closed_agent_path(&next) {
+                        return true;
+                    }
+                }
+            }
+            current = next;
+        }
+        false
+    }
+
+    async fn any_live_intermediate_has_closed_tombstone(
+        &self,
+        state: &crate::thread_manager::ThreadManagerState,
+        caller: ThreadId,
+        target: ThreadId,
+    ) -> bool {
+        let parent_by_child: std::collections::HashMap<ThreadId, ThreadId> = state
+            .list_live_thread_spawn_edges()
+            .await
+            .into_iter()
+            .map(|(parent, child)| (child, parent))
+            .collect();
+        let mut visited = std::collections::HashSet::from([target]);
+        let mut current = target;
+        while let Some(&parent) = parent_by_child.get(&current) {
+            if parent == caller {
+                break;
+            }
+            if self.registry.closed_agent_path(parent).is_some() {
+                return true;
+            }
+            if !visited.insert(parent) {
+                break;
+            }
+            current = parent;
+        }
+        false
+    }
 }
 
 fn trusted_agent_path(
     source: &SessionSource,
     registered_path: Option<AgentPath>,
-) -> Option<AgentPath> {
+) -> CodexResult<Option<AgentPath>> {
     if !source.is_non_root_agent() {
-        return Some(AgentPath::root());
+        return Ok(Some(AgentPath::root()));
     }
-    let source_path = source.get_agent_path()?;
+    let Some(source_path) = source.get_agent_path() else {
+        return Ok(None);
+    };
     if registered_path
         .as_ref()
         .is_some_and(|registered| registered != &source_path)
     {
-        return None;
+        return Err(CodexErr::UnsupportedOperation(
+            "caller agent path metadata is inconsistent with the runtime registry".to_string(),
+        ));
     }
-    Some(source_path)
+    Ok(Some(source_path))
 }
 
 fn target_label(thread_id: ThreadId, agent_path: Option<&AgentPath>) -> String {
@@ -581,5 +666,39 @@ mod tests {
         );
         // Confirm it was NOT implicitly reloaded.
         assert!(state.get_thread(sub.session.thread_id).await.is_err());
+
+        // Non-root caller whose source path disagrees with registry metadata fails closed.
+        let mismatched_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: root_a.session.thread_id,
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").expect("valid path")),
+            agent_nickname: None,
+            agent_role: None,
+        });
+        assert!(
+            trusted_agent_path(
+                &mismatched_source,
+                Some(AgentPath::try_from("/root/other").expect("valid path")),
+            )
+            .is_err()
+        );
+
+        // Recording a closed tombstone on an intermediate ancestor rejects a still-loaded
+        // descendant even when the persisted spawn graph still reports an open edge.
+        let mid = spawn_v2_child(&root_a, &config, "mid", 1).await;
+        let leaf = spawn_v2_child(&mid, &config, "leaf", 2).await;
+        runtime_a.registry.record_closed_agents([(
+            mid.session.thread_id,
+            AgentPath::try_from("/root/mid").expect("valid path"),
+        )]);
+        let tombstone_err = runtime_a
+            .verify_same_runtime_target(root_a.session.thread_id, leaf.session.thread_id)
+            .await
+            .err()
+            .expect("tombstoned intermediate must reject descendant");
+        assert!(
+            tombstone_err.to_string().contains("closed"),
+            "expected closed error for tombstoned intermediate, got: {tombstone_err}"
+        );
     }
 }
