@@ -1212,9 +1212,18 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
-        self.ensure_direct_input_allowed(request_id, thread.as_ref())
-            .await?;
+        let (_, thread) = if is_context_settings_only_update(&params) {
+            super::thread_input::load_thread_for_context_settings(
+                self.thread_manager.as_ref(),
+                &params.thread_id,
+            )
+            .await?
+        } else {
+            let loaded = self.load_thread(&params.thread_id).await?;
+            self.ensure_direct_input_allowed(request_id, loaded.1.as_ref())
+                .await?;
+            loaded
+        };
         let cwd = resolve_request_cwd(params.cwd)?;
         let environments =
             resolve_turn_environment_requests(self.thread_manager.as_ref(), params.environments)?;
@@ -1902,6 +1911,42 @@ fn interrupt_terminal_turn_id<'a>(state: &'a ThreadState, turn_id: &'a str) -> O
         turn_id
     };
     (state.last_terminal_turn_id.as_deref() != Some(terminal_id)).then_some(terminal_id)
+}
+
+fn is_context_settings_only_update(params: &ThreadSettingsUpdateParams) -> bool {
+    let ThreadSettingsUpdateParams {
+        thread_id: _,
+        disabled_plugin_ids,
+        cwd,
+        environments,
+        approval_policy,
+        approvals_reviewer,
+        sandbox_policy,
+        permissions,
+        model,
+        service_tier,
+        effort,
+        summary,
+        collaboration_mode,
+        multi_agent_mode,
+        personality,
+        context_settings,
+    } = params;
+    context_settings.is_some()
+        && disabled_plugin_ids.is_none()
+        && cwd.is_none()
+        && environments.is_none()
+        && approval_policy.is_none()
+        && approvals_reviewer.is_none()
+        && sandbox_policy.is_none()
+        && permissions.is_none()
+        && model.is_none()
+        && service_tier.is_none()
+        && effort.is_none()
+        && summary.is_none()
+        && collaboration_mode.is_none()
+        && multi_agent_mode.is_none()
+        && personality.is_none()
 }
 
 #[cfg(test)]

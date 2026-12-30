@@ -171,11 +171,14 @@ push build.
 - **Subagent context reduction** keeps each subagent under a context cap: a
   child shakes, then compacts, when it reaches the cap. See
   [subagents](codex-rs/docs/shake.md#subagents).
-- **Agent self context controls** let any agent (with or without multi-agent
-  collaboration enabled) inspect and tune its own automatic Shake,
-  compaction, post-turn compaction, and child-reduction thresholds via
-  `get_context_settings` and `update_context_settings`, applying at the next
-  uncaptured request boundary without running maintenance. See
+- **Agent and parent context controls** let any agent (with or without
+  multi-agent collaboration enabled) inspect and tune its own — or a loaded
+  direct/transitive open descendant's (via optional `target`) — automatic
+  Shake, compaction, post-turn compaction, and child-reduction thresholds via
+  `get_context_settings` and `update_context_settings`, and let operator v2
+  clients read and update loaded multi-agent v2 sub-agent context settings,
+  applying at the next uncaptured request boundary without launching a model
+  or running maintenance. See
   [thread context selections](codex-rs/docs/shake.md#thread-context-selections).
 - **Wake mode** lets an agent wait for its subagents without polling: each
   child report starts a new turn on its parent. This covers interactive roots,

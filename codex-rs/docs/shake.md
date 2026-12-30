@@ -717,19 +717,22 @@ enabled = false
 
 ## Thread context selections
 
-Every agent can inspect and tune its own automatic context settings through
-built-in self tools (`get_context_settings` and `update_context_settings`),
-available even when multi-agent collaboration is disabled. Operator clients
-share the same backend through app-server v2 (`thread/contextSettings/read`,
-`thread/settings/update`'s `contextSettings` field, and
-`ThreadSettings.contextSettings` on `thread/settings/updated`). Descendant
-target controls (#128) and the `/context` TUI screen (#131) build on this
-backend in later stages. An accepted write updates thread defaults and the next
-uncaptured request boundary without starting a turn, running Shake or
-compaction, clearing `last_started_turn_id`, or superseding an active
-assignment or automatic continuation. Already-captured in-flight requests
-retain their settings, and ongoing tool, MCP, Code Mode, and environment
-bindings remain intact.
+Every agent can inspect and tune its own automatic context settings — and a
+parent agent can inspect and tune any loaded direct or transitive open
+descendant — through the built-in tools (`get_context_settings` and
+`update_context_settings`), available even when multi-agent collaboration is
+disabled. Operator clients share the same backend through app-server v2
+(`thread/contextSettings/read`, `thread/settings/update`'s `contextSettings`
+field, and `ThreadSettings.contextSettings` on `thread/settings/updated`),
+including owner-configured loaded multi-agent v2 sub-agents. The `/context`
+TUI screen (#131) builds on this backend in a later stage. Neither inspection
+nor tuning launches a model, starts a delegated task/turn, or runs Shake or
+compaction. An accepted write updates only the targeted thread's defaults and
+next uncaptured request boundary without clearing `last_started_turn_id`,
+superseding an active assignment or automatic continuation, or rewriting global
+config, ancestors, siblings, or untouched descendants. Already-captured
+in-flight requests retain their settings, and ongoing tool, MCP, Code Mode,
+and environment bindings remain intact.
 
 | Thread field | Values and baseline |
 | --- | --- |
@@ -742,26 +745,50 @@ bindings remain intact.
 | `post_turn_compaction_percent` | 0–100 percent of usable full model window; baseline zero. Zero disables the post-turn trigger, as in startup configuration. |
 | `child_reduction_enabled`, `child_reduction_threshold_tokens` | Boolean and positive tokens; configured baseline enabled at 272,000, bounded by a smaller usable model window. |
 
-### Self tools and v2 contract
+### Model tools, parent targeting, and v2 contract
 
-Self identity is derived strictly from the trusted `ToolInvocation.session`
-(the self tools accept no target parameter). Model-facing outputs and errors
-are bounded to at most 4,096 UTF-8 bytes and 768 approximate tokens, with no
-history content, family/provider maps, implicit wakes, or polling.
+Caller identity is always derived strictly from the trusted
+`ToolInvocation.session` — never from model arguments. Model-facing outputs
+and errors are bounded to at most 4,096 UTF-8 bytes and 768 approximate
+tokens, with no history content, family/provider maps, implicit wakes, or
+polling.
 
-- `get_context_settings`: takes `{}` (unknown fields are rejected). Returns
-  `applies_at: "next_uncaptured_request"`, `snapshot`
-  (`published_revision`, `captured_revision`, `pending_next_request`),
-  `policy` (`requested`, `baseline`, `effective`, `model`,
-  `model_provider_id`, window bases, effective thresholds, and inherited child
-  default/cap), and `usage` (read strictly from `context_usage_snapshot`, or
-  `null` when no observation has been captured).
-- `update_context_settings`: accepts either `{"reset": true}` alone to clear
-  this thread's overrides and restore its configured or inherited baseline, or
-  any non-empty subset of the nine fields above. Unknown fields, explicit
-  `null` field values, combining `reset: true` with override fields, empty
-  patches, and out-of-range numeric values are rejected atomically with no
-  partial writes.
+- `get_context_settings`: takes `{}` for self, or `{"target": "<path-or-id>"}`
+  for self or an owned direct/transitive open descendant (unknown fields,
+  explicit `null`, and empty/whitespace targets are rejected). Returns
+  `applies_at: "next_uncaptured_request"`, optional `target` (canonical path
+  or thread ID when targeted), `snapshot` (`published_revision`,
+  `captured_revision`, `pending_next_request`), `policy` (`requested`,
+  `baseline`, `effective`, `model`, `model_provider_id`, window bases,
+  effective thresholds, and inherited child default/cap), and `usage` (read
+  strictly from `context_usage_snapshot`, or `null` when no observation has
+  been captured).
+- `update_context_settings`: accepts an optional `target` plus either
+  `{"reset": true}` alone to clear the targeted thread's overrides and restore
+  its configured or inherited baseline, or any non-empty subset of the nine
+  fields above. Unknown fields, explicit `null` field values, combining
+  `reset: true` with override fields, empty patches, and out-of-range numeric
+  values are rejected atomically with no partial writes.
+
+#### Trusted ancestry and denial behavior
+
+Name or ID resolution alone never authorizes inspection or mutation. When
+`target` is supplied, the controller resolves the path or thread ID relative
+to the caller and verifies ownership through the shared same-runtime ancestry
+helper (`codex-rs/core/src/agent/control/ancestry.rs`):
+
+- Both caller and target must belong to the same `AgentRegistry` allocation
+  (`Arc::ptr_eq`) and session tree, and the target must be either the caller
+  itself or a direct/transitive open descendant in the spawn graph and
+  registry (using whole-segment `AgentPath::is_ancestor_of`).
+- Siblings, prefix-collision siblings (for example `/root/worker_2` targeted
+  by `/root/worker`), ancestors (parent or root), cousins, internal/review
+  sub-agents, foreign/cross-runtime threads, and forged/unknown targets are
+  rejected with a bounded error and zero side effects.
+- Explicitly closed descendants fail as closed.
+- Unloaded open descendants (evicted or cold on disk) fail explicitly as
+  unavailable; neither read nor write implicitly reloads an unloaded agent
+  from caller configuration or launches a model/turn.
 
 Bounded self-tool update example:
 
@@ -772,11 +799,35 @@ Bounded self-tool update example:
 }
 ```
 
-Bounded self-tool readback shape:
+Bounded parent-to-descendant inspect, tune, and reset examples:
+
+```json
+{
+  "target": "/root/worker"
+}
+```
+
+```json
+{
+  "target": "/root/worker",
+  "shake_threshold": { "type": "tokens", "tokens": 200000 },
+  "child_reduction_threshold_tokens": 250000
+}
+```
+
+```json
+{
+  "target": "/root/worker",
+  "reset": true
+}
+```
+
+Bounded targeted readback shape (for an active transitive descendant):
 
 ```json
 {
   "applies_at": "next_uncaptured_request",
+  "target": "/root/worker/sub",
   "snapshot": {
     "published_revision": 2,
     "captured_revision": 1,
@@ -788,30 +839,53 @@ Bounded self-tool readback shape:
     "resolved_context_window": 272000,
     "usable_context_window": 258400,
     "shake_threshold_tokens": 136000,
-    "compaction_scope_token_limit": 244800
+    "compaction_scope_token_limit": 244800,
+    "inherited_child_default_tokens": 120000,
+    "inherited_child_active_cap": 120000
   },
   "usage": null
 }
 ```
 
-When a write runs inside an active request, `published_revision` advances while
-`captured_revision` remains on the revision captured by the in-flight request,
-so `pending_next_request` is `true` until the next uncaptured request boundary
-captures the new `ResolvedStepSettings` snapshot (including refreshed
-compaction-dependent model metadata). Automatic Shake, scoped compaction
-limits, prepared child admission, post-turn compaction decisions, context
-observations, and new-child spawn overlays all read that coherent captured
-selection.
+When a write runs inside an active request (on self or on a running
+descendant), `published_revision` advances while `captured_revision` remains
+on the revision captured by the in-flight request, so `pending_next_request`
+is `true` until the next uncaptured request boundary captures the new
+`ResolvedStepSettings` snapshot (including refreshed compaction-dependent
+model metadata). Automatic Shake, scoped compaction limits, prepared child
+admission, post-turn compaction decisions, context observations, and new-child
+spawn overlays all read that coherent captured selection. Active assignment,
+queued work, continuation, and parent/root attribution remain intact, and the
+existing `ThreadSettingsApplied` / `thread/settings/updated` event transport
+publishes the applied/pending snapshot without agent polling.
 
-Operator v2 clients use the same serialized settings backend:
+Operator v2 clients use the same serialized settings backend while preserving
+the existing app-server transport/auth trust boundary (no fictitious
+connection-to-agent-root identity is invented, and authority is never inferred
+from subscriptions):
 
 - `thread/contextSettings/read` (`{"threadId": "..."}`) returns
-  `{appliesAt, snapshot, usage}` without preparing a request or mutating
-  observation timestamps.
+  `{appliesAt, snapshot, usage}` for any loaded open thread, including an
+  owner-configured loaded multi-agent v2 sub-agent, without preparing a
+  request, mutating observation timestamps, or launching a model.
 - `thread/settings/update` accepts optional `contextSettings`:
   `{"type": "patch", "overrides": { ...camelCase fields... }}` or
   `{"type": "reset"}`. Accepted updates publish to `ThreadSettings.contextSettings`
-  on `thread/settings/updated`.
+  on `thread/settings/updated` without starting a turn.
+- For multi-agent v2 sub-agents, only narrow context-settings-only
+  `thread/settings/update` requests (`contextSettings` alone, with every other
+  override field omitted) and `thread/contextSettings/read` are admitted.
+  Ordinary direct user input (`turn/start`, `turn/steer`, queue/goal routes),
+  revert (`thread/revert`), shell execution, manual `/shake` preview/start,
+  and non-context-settings `thread/settings/update` mutations (such as `model`,
+  `cwd`, `sandboxPolicy`, `approvalPolicy`, `permissions`, `environments`, or
+  mixed updates) remain rejected with
+  `direct app-server input is not allowed for multi-agent v2 sub-agents`.
+- Unloaded multi-agent v2 sub-agents are never silently restored from caller
+  configuration on these routes; both `thread/contextSettings/read` and narrow
+  `thread/settings/update` fail explicitly and instruct the caller to resume
+  the sub-agent through its owning parent first. Closed sub-agents fail as
+  closed.
 
 ### Capture freshness, safeguards, and persistence
 

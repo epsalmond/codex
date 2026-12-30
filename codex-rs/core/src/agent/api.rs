@@ -19,6 +19,9 @@ use crate::rollout_budget::RolloutBudgetReminder;
 use codex_protocol::AgentPath;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::context_settings::ContextSettingsSnapshot;
+use codex_protocol::context_settings::ContextSettingsUpdate;
+use codex_protocol::context_usage::AgentContextUsage;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::protocol::AgentStatus;
@@ -219,6 +222,48 @@ pub trait AgentControl: Send + Sync {
         window: &'a str,
         reminder: RolloutBudgetReminder,
     ) -> BoxFuture<'a, ()>;
+
+    /// Read automatic context settings and existing captured usage for `caller` itself or a
+    /// direct/transitive open descendant in the same runtime without loading unloaded agents,
+    /// preparing a request, or launching a turn.
+    fn get_context_settings<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+    ) -> BoxFuture<'a, Result<AgentContextSettingsReadback>> {
+        let _ = (caller, target);
+        Box::pin(async {
+            Err(CodexErr::UnsupportedOperation(
+                "this agent backend does not support targeted context settings reads".to_string(),
+            ))
+        })
+    }
+
+    /// Update or reset automatic context settings for `caller` itself or a direct/transitive
+    /// open descendant in the same runtime without loading unloaded agents, starting a turn,
+    /// or executing Shake or compaction.
+    fn update_context_settings<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+        update: ContextSettingsUpdate,
+    ) -> BoxFuture<'a, Result<AgentContextSettingsReadback>> {
+        let _ = (caller, target, update);
+        Box::pin(async {
+            Err(CodexErr::UnsupportedOperation(
+                "this agent backend does not support targeted context settings updates".to_string(),
+            ))
+        })
+    }
+}
+
+/// Policy snapshot and existing captured context usage for a targeted agent.
+#[derive(Clone, Debug)]
+pub struct AgentContextSettingsReadback {
+    pub thread_id: ThreadId,
+    pub agent_path: Option<AgentPath>,
+    pub snapshot: ContextSettingsSnapshot,
+    pub usage: Option<AgentContextUsage>,
 }
 
 /// References resolve relative to the registered caller. IDs retain each operation's
