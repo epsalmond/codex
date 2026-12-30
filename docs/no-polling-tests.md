@@ -17,20 +17,25 @@ exact expected test set with zero missing or ignored cases, and executes those
 ## Quota-free guarantees
 
 - Every Rust test in the suite talks only to an in-process loopback mock
-  Responses/SSE server (`start_mock_server`, `start_streaming_sse_server`, or
+  Responses/SSE server (`start_mock_server`, `start_streaming_sse_server`,
+  `start_routed_streaming_sse_server`, or
   `create_mock_responses_server_sequence`) with an isolated temporary
   `CODEX_HOME`.
 - `scripts/test_no_polling.py` scrubs `OPENAI_API_KEY`, `CODEX_API_KEY`,
-  `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, and `CODEX_HOME`
-  from the child test environment so host credentials and user configuration
-  cannot leak into test runs.
+  `CODEX_ACCESS_TOKEN`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`,
+  `OPENAI_PROJECT_ID`, `OPENAI_FEDERATION_RULE_ID`,
+  `OPENAI_IDENTITY_TOKEN_FILE`, `OPENAI_IDENTITY_TOKEN_SOURCE`,
+  `OPENAI_SPIFFE_AUDIENCE`, `OPENAI_SPIFFE_ID`,
+  `OPENAI_WORKLOAD_IDENTITY_CONTEXT`, and `CODEX_HOME` from the child test
+  environment so host credentials and user configuration cannot leak into test
+  runs.
 - No live API credentials, paid endpoints, or real-model calls are used.
 
 ## Prerequisites and environment checks
 
 - **Host OS**: Linux or macOS. Windows is rejected explicitly because selected
-  POSIX fixtures (`abort_tasks`, `nested_process_wake_tests`, and
-  `polling_tools_tests`) are unavailable or skipped on Windows.
+  POSIX fixtures (`nested_process_wake_tests` and `polling_tools_tests`) are
+  unavailable or skipped on Windows.
 - **Tools**: `just`, `python3` (3.10+), `cargo`, and `cargo-nextest`
   (`cargo install --locked cargo-nextest`).
 - **Helper binaries**: `scripts/test_no_polling.py` builds

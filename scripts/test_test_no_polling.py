@@ -133,7 +133,9 @@ class TestNoPollingValidator(unittest.TestCase):
                 "PATH": "/usr/bin",
                 "OPENAI_API_KEY": "sk-secret",
                 "CODEX_API_KEY": "sk-codex",
+                "CODEX_ACCESS_TOKEN": "at-secret",
                 "OPENAI_BASE_URL": "https://api.openai.com/v1",
+                "OPENAI_FEDERATION_RULE_ID": "rule-secret",
                 "CODEX_HOME": "/home/user/.codex",
                 "RUST_MIN_STACK": "8388608",
             }

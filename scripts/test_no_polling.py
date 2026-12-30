@@ -36,9 +36,16 @@ DEFAULT_NEXTEST_PROFILE = "local"
 SCRUBBED_ENV_VARS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
     "OPENAI_BASE_URL",
     "OPENAI_ORG_ID",
     "OPENAI_PROJECT_ID",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
+    "OPENAI_SPIFFE_AUDIENCE",
+    "OPENAI_SPIFFE_ID",
+    "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
     "CODEX_HOME",
 )
 
@@ -421,8 +428,8 @@ def validate_environment(
     if platform_name == "win32":
         raise SuiteValidationError(
             "just test-no-polling requires a Unix host (Linux or macOS): "
-            "selected POSIX fixtures (abort_tasks, nested_process_wake_tests, "
-            "and polling_tools_tests) are unavailable or skipped on Windows."
+            "selected POSIX fixtures (nested_process_wake_tests and "
+            "polling_tools_tests) are unavailable or skipped on Windows."
         )
     if "CODEX_SANDBOX_NETWORK_DISABLED" in env:
         raise SuiteValidationError(
