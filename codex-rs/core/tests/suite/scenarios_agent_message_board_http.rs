@@ -101,6 +101,10 @@ async fn http_board_is_shared_with_children(mode: BoardMode) -> anyhow::Result<(
     let configured_sqlite = sqlite.clone();
     let configure_board = move |config: &mut codex_core::config::Config| {
         configure(config);
+        // Keep the finished worker open for follow-up board turns and verify idle-queued
+        // board notices on the parent's next turn.
+        config.multi_agent_v2.typed_reports = false;
+        config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         config.sqlite = configured_sqlite.clone();
         config.ephemeral = in_memory;
         if mode == BoardMode::Feature {
