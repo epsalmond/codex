@@ -365,9 +365,10 @@ async fn close_idle_archives_only_idle_subtrees() -> Result<()> {
         .await?;
 
     assert_eq!(
-        recorded_params(&requests, "thread/archive"),
+        recorded_params(&requests, "thread/agent/close"),
         vec![serde_json::json!({ "threadId": idle.to_string() })]
     );
+    assert!(recorded_params(&requests, "thread/archive").is_empty());
     assert!(app.agents().get(&idle).unwrap().is_closed);
     assert!(!app.agents().get(&busy).unwrap().is_closed);
     assert!(next_history_message(&mut rx).contains("Closed 1 idle subagent."));
@@ -523,18 +524,19 @@ async fn close_agent_archives_child_returns_main_and_preserves_failures() -> Res
     );
     app.close_agent_picker_thread(&mut tui, &mut app_server, child)
         .await?;
-    assert_eq!(recorded_params(&requests, "thread/archive").len(), 1);
+    assert_eq!(recorded_params(&requests, "thread/agent/close").len(), 1);
     assert_eq!(app.active_thread_id(), Some(grandchild));
     app.threads.pending_server_profiles.clear();
     app.close_agent_picker_thread(&mut tui, &mut app_server, root)
         .await?;
-    assert_eq!(recorded_params(&requests, "thread/archive").len(), 1);
+    assert_eq!(recorded_params(&requests, "thread/agent/close").len(), 1);
     // Highlight the middle row while another child is displayed.
     let params = app.agent_picker_selection_view_params(Some(/*value*/ 2));
     app.chat_widget.show_selection_view(params);
     app.close_agent_picker_thread(&mut tui, &mut app_server, child)
         .await?;
-    assert_eq!(recorded_params(&requests, "thread/archive").len(), 2);
+    assert_eq!(recorded_params(&requests, "thread/agent/close").len(), 2);
+    assert!(recorded_params(&requests, "thread/archive").is_empty());
     assert_eq!(app.active_thread_id(), Some(root));
     assert!(
         !app.agents()
@@ -733,6 +735,260 @@ async fn stop_agent_picker_thread_interrupts_only_selected_active_child_and_guar
         Some(active_child.to_string().as_str())
     );
     assert_eq!(interrupts[0]["turnId"].as_str(), Some("turn-active-child"));
+
+    app_server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_agent_confirms_active_subtree_and_closes_idle_immediately() -> Result<()> {
+    let (mut app, mut rx, _) = make_test_app_with_channels().await;
+    let codex_home = tempdir()?;
+    app.config.codex_home = codex_home.path().to_path_buf().abs();
+    app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
+    let (mut app_server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.start_fresh_session(
+        &mut tui,
+        &mut app_server,
+        FreshSessionStart::PreserveCurrentView(None),
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    let root = app.chat_widget.thread_id().expect("root thread started");
+    app.bind_task_root(root);
+
+    let make_child = |ts: &str, iso: &str, name: &str, parent: ThreadId, depth: i32| {
+        ThreadId::from_string(
+            &create_fake_parented_rollout_with_source(
+                &app.config.codex_home,
+                ts,
+                iso,
+                name,
+                Some(&app.config.model_provider_id),
+                /*git_info*/ None,
+                RolloutSessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id: parent,
+                    depth,
+                    agent_path: None,
+                    agent_nickname: Some(name.into()),
+                    agent_role: Some("worker".into()),
+                }),
+                root.into(),
+                parent,
+            )
+            .expect("child rollout"),
+        )
+        .expect("child thread id")
+    };
+
+    let active_child = make_child(
+        "2026-10-03T03-00-00",
+        "2026-10-03T03:00:00Z",
+        "active_child",
+        root,
+        /*depth*/ 1,
+    );
+    let parent_with_active_desc = make_child(
+        "2026-10-03T03-00-01",
+        "2026-10-03T03:00:01Z",
+        "idle_parent",
+        root,
+        /*depth*/ 1,
+    );
+    let active_grandchild = make_child(
+        "2026-10-03T03-00-02",
+        "2026-10-03T03:00:02Z",
+        "active_grandchild",
+        parent_with_active_desc,
+        /*depth*/ 2,
+    );
+    let idle_child = make_child(
+        "2026-10-03T03-00-03",
+        "2026-10-03T03:00:03Z",
+        "idle_child",
+        root,
+        /*depth*/ 1,
+    );
+
+    for (id, parent, name) in [
+        (active_child, root, "active_child"),
+        (parent_with_active_desc, root, "idle_parent"),
+        (
+            active_grandchild,
+            parent_with_active_desc,
+            "active_grandchild",
+        ),
+        (idle_child, root, "idle_child"),
+    ] {
+        app_server
+            .resume_thread(
+                &app.local_settings,
+                app.config.clone(),
+                id,
+                app.resume_model_settings(&app.config),
+            )
+            .await?;
+        app.upsert_agent_picker_thread(
+            id,
+            Some(name.into()),
+            Some("worker".into()),
+            /*is_closed*/ false,
+        );
+        app.agents_mut().set_parent_thread(id, parent);
+    }
+    app.agents_mut().mark_running(active_child);
+    app.agents_mut().mark_running(active_grandchild);
+    while rx.try_recv().is_ok() {}
+
+    // 1. Active child prompts for confirmation; Cancel sends no RPC and preserves work.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CloseAgentThread(active_child),
+    ))
+    .await?;
+    assert_eq!(
+        app.chat_widget.active_view_id(),
+        Some("agent-picker-close-confirm")
+    );
+    assert!(
+        recorded_params(&requests, "thread/agent/close").is_empty(),
+        "opening confirmation must not close the active child yet"
+    );
+    let popup =
+        crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 90);
+    assert!(popup.contains("Close"), "{popup}");
+    assert!(popup.contains("still active"), "{popup}");
+    assert!(popup.contains("Cancel"), "{popup}");
+    assert!(popup.contains("Close active subtree"), "{popup}");
+
+    // Default selection is Cancel; pressing Enter dismisses without mutating backend state.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(app.chat_widget.active_view_id(), None);
+    assert!(rx.try_recv().is_err());
+    assert!(recorded_params(&requests, "thread/agent/close").is_empty());
+    assert!(!app.agents().get(&active_child).unwrap().is_closed);
+    assert!(app.agents().get(&active_child).unwrap().is_running);
+
+    // Confirming dispatches ConfirmCloseAgentThread with stable thread identity and closes it.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CloseAgentThread(active_child),
+    ))
+    .await?;
+    assert_eq!(
+        app.chat_widget.active_view_id(),
+        Some("agent-picker-close-confirm")
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Down));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let confirm_event = rx.try_recv().expect("expected confirmation event");
+    assert!(matches!(
+        confirm_event,
+        AppEvent::ConfirmCloseAgentThread(id) if id == active_child
+    ));
+    Box::pin(app.handle_event(&mut tui, &mut app_server, confirm_event)).await?;
+    assert_eq!(
+        recorded_params(&requests, "thread/agent/close"),
+        vec![serde_json::json!({ "threadId": active_child.to_string() })]
+    );
+    assert!(app.agents().get(&active_child).unwrap().is_closed);
+
+    // 2. Idle parent with an active descendant also requires confirmation; Esc cancels safely.
+    while rx.try_recv().is_ok() {}
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CloseAgentThread(parent_with_active_desc),
+    ))
+    .await?;
+    assert_eq!(
+        app.chat_widget.active_view_id(),
+        Some("agent-picker-close-confirm")
+    );
+    let descendant_popup =
+        crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 90);
+    assert!(
+        descendant_popup.contains("1 descendant"),
+        "{descendant_popup}"
+    );
+    assert_eq!(recorded_params(&requests, "thread/agent/close").len(), 1);
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
+    assert_eq!(app.chat_widget.active_view_id(), Some("agent-picker"));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(recorded_params(&requests, "thread/agent/close").len(), 1);
+    assert!(
+        !app.agents()
+            .get(&parent_with_active_desc)
+            .unwrap()
+            .is_closed
+    );
+
+    // Confirming the idle parent with active descendant closes its subtree.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CloseAgentThread(parent_with_active_desc),
+    ))
+    .await?;
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Down));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let confirm_parent = rx.try_recv().expect("expected parent confirmation event");
+    assert!(matches!(
+        confirm_parent,
+        AppEvent::ConfirmCloseAgentThread(id) if id == parent_with_active_desc
+    ));
+    Box::pin(app.handle_event(&mut tui, &mut app_server, confirm_parent)).await?;
+    assert_eq!(
+        recorded_params(&requests, "thread/agent/close"),
+        vec![
+            serde_json::json!({ "threadId": active_child.to_string() }),
+            serde_json::json!({ "threadId": parent_with_active_desc.to_string() }),
+        ]
+    );
+    assert!(
+        app.agents()
+            .get(&parent_with_active_desc)
+            .unwrap()
+            .is_closed
+    );
+
+    // 3. Idle child with no active descendants closes immediately without confirmation.
+    while rx.try_recv().is_ok() {}
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CloseAgentThread(idle_child),
+    ))
+    .await?;
+    assert_ne!(
+        app.chat_widget.active_view_id(),
+        Some("agent-picker-close-confirm")
+    );
+    assert_eq!(
+        recorded_params(&requests, "thread/agent/close"),
+        vec![
+            serde_json::json!({ "threadId": active_child.to_string() }),
+            serde_json::json!({ "threadId": parent_with_active_desc.to_string() }),
+            serde_json::json!({ "threadId": idle_child.to_string() }),
+        ]
+    );
+    assert!(app.agents().get(&idle_child).unwrap().is_closed);
 
     app_server.shutdown().await?;
     proxy.await??;

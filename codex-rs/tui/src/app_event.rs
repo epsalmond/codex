@@ -579,8 +579,10 @@ pub(crate) enum AppEvent {
     SelectAgentThread(ThreadId),
     /// Hard-stop the selected active subagent turn via `turn/interrupt`.
     StopAgentThread(ThreadId),
-    /// Close and archive a child and its descendants while retaining saved history.
+    /// Request closing a child and its descendants (prompts for confirmation if active).
     CloseAgentThread(ThreadId),
+    /// Confirmed close of a child and its descendants after active-subtree confirmation.
+    ConfirmCloseAgentThread(ThreadId),
     /// Hide inactive descendant rows locally without stopping or archiving threads.
     DismissInactiveSubagents,
     /// Close and archive every idle descendant whose own descendants are idle too.

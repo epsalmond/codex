@@ -276,6 +276,10 @@ impl AgentNavigationState {
             && self.pending_jobs(thread_id).is_some_and(<[_]>::is_empty)
     }
 
+    pub(crate) fn is_awaiting_first_turn(&self, thread_id: &ThreadId) -> bool {
+        self.awaiting_first_turn.contains(thread_id)
+    }
+
     pub(crate) fn pending_jobs_request_matches(&self, thread_id: ThreadId, request: Uuid) -> bool {
         self.pending_work_requests.get(&thread_id) == Some(&request)
     }

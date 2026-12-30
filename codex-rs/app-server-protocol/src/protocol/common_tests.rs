@@ -20,6 +20,39 @@ fn client_response_payload_serializes_without_an_intermediate_json_value() -> Re
 }
 
 #[test]
+fn thread_agent_close_request_and_response_roundtrip() -> Result<()> {
+    let request = ClientRequest::ThreadAgentClose {
+        request_id: RequestId::Integer(9),
+        params: v2::ThreadAgentCloseParams {
+            thread_id: "child-thread-1".to_string(),
+        },
+    };
+    let wire = serde_json::to_value(&request)?;
+    assert_eq!(
+        wire,
+        json!({
+            "method": "thread/agent/close",
+            "id": 9,
+            "params": {
+                "threadId": "child-thread-1",
+            },
+        })
+    );
+    let decoded: ClientRequest = serde_json::from_value(wire)?;
+    assert_eq!(decoded, request);
+
+    let payload = ClientResponsePayload::ThreadAgentClose(v2::ThreadAgentCloseResponse {});
+    assert_eq!(serde_json::to_string(&payload)?, "{}");
+    let Some(ClientResponse::ThreadAgentClose { request_id, .. }) =
+        payload.into_client_response(RequestId::Integer(9))
+    else {
+        panic!("expected thread/agent/close client response");
+    };
+    assert_eq!(request_id, RequestId::Integer(9));
+    Ok(())
+}
+
+#[test]
 fn interrupt_conversation_payload_stays_jsonrpc_only() -> Result<()> {
     let payload = ClientResponsePayload::InterruptConversation(v1::InterruptConversationResponse {
         abort_reason: TurnAbortReason::Interrupted,

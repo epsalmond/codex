@@ -1085,7 +1085,8 @@ impl MessageProcessor {
             | ClientRequest::ThreadEnvironmentAttach { .. }
             | ClientRequest::TurnSettingsUpdate { .. }
             | ClientRequest::ThreadDelete { .. }
-            | ClientRequest::ThreadArchive { .. } => (Some(self.turn_admission.admit()?), false),
+            | ClientRequest::ThreadArchive { .. }
+            | ClientRequest::ThreadAgentClose { .. } => (Some(self.turn_admission.admit()?), false),
             ClientRequest::ThreadSample { .. }
             | ClientRequest::ThreadGuardianReview { .. }
             | ClientRequest::TurnStart { .. }
@@ -1530,6 +1531,11 @@ impl MessageProcessor {
             ClientRequest::ThreadArchive { params, .. } => {
                 self.thread_processor
                     .thread_archive(request_id.clone(), params)
+                    .await
+            }
+            ClientRequest::ThreadAgentClose { params, .. } => {
+                self.thread_processor
+                    .thread_agent_close(request_id.clone(), params)
                     .await
             }
             ClientRequest::ThreadDelete { params, .. } => {

@@ -123,6 +123,22 @@ impl LocalAgentRuntime {
             .is_some_and(|agent_path| !agent_path.is_root())
     }
 
+    /// Whether this tree registers `thread_id` as a non-root spawned agent (V1 or V2).
+    pub(crate) fn has_registered_non_root_agent(&self, thread_id: ThreadId) -> bool {
+        self.registry
+            .agent_metadata_for_thread(thread_id)
+            .is_some_and(|metadata| {
+                !metadata
+                    .agent_path
+                    .as_ref()
+                    .is_some_and(codex_protocol::AgentPath::is_root)
+            })
+    }
+
+    pub(crate) fn registered_descendant_thread_ids(&self, thread_id: ThreadId) -> Vec<ThreadId> {
+        self.registry.descendant_thread_ids(thread_id)
+    }
+
     pub(crate) async fn list_live_agent_subtree_thread_ids(
         &self,
         agent_id: ThreadId,

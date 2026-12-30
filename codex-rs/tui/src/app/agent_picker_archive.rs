@@ -6,6 +6,8 @@ use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use super::*;
 
+pub(super) const AGENT_PICKER_CLOSE_CONFIRM_VIEW_ID: &str = "agent-picker-close-confirm";
+
 impl App {
     fn refresh_agent_picker_threads_for_scope(
         &mut self,
@@ -157,11 +159,123 @@ impl App {
             }
             (closed, Ok(()))
         } else {
-            match app_server.thread_archive(thread_id).await {
+            match app_server.thread_agent_close(thread_id).await {
                 Ok(()) => (vec![thread_id], Ok(())),
                 Err(err) => (Vec::new(), Err(err)),
             }
         }
+    }
+
+    async fn active_subtree_summary(
+        &self,
+        scope_root: ThreadId,
+        thread_id: ThreadId,
+    ) -> (bool, usize) {
+        let in_side = self.threads.side_threads.contains_key(&scope_root);
+        let mut subtree = if in_side {
+            self.agents().side_subtree_threads(scope_root, &[thread_id])
+        } else {
+            self.agents()
+                .session_subtree_threads(scope_root, &[thread_id])
+        };
+        if !subtree.contains(&thread_id) {
+            subtree.push(thread_id);
+        }
+        let mut target_active = false;
+        let mut active_descendants = 0usize;
+        for member_id in subtree {
+            let Some(entry) = self.agents().get(&member_id) else {
+                continue;
+            };
+            if entry.is_closed {
+                continue;
+            }
+            let is_active = entry.is_running
+                || self.agents().is_awaiting_first_turn(&member_id)
+                || self
+                    .agents()
+                    .pending_jobs(&member_id)
+                    .is_some_and(|jobs| !jobs.is_empty())
+                || self.active_turn_id_for_thread(member_id).await.is_some();
+            if is_active {
+                if member_id == thread_id {
+                    target_active = true;
+                } else {
+                    active_descendants += 1;
+                }
+            }
+        }
+        (target_active, active_descendants)
+    }
+
+    pub(super) async fn request_close_agent_picker_thread(
+        &mut self,
+        tui: &mut tui::Tui,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) -> Result<()> {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
+            return Ok(());
+        };
+        if thread_id == scope_root
+            || !self.thread_in_conversation_scope(thread_id, Some(scope_root))
+            || self.agents().get(&thread_id).is_none()
+        {
+            return Ok(());
+        }
+        let (target_active, active_descendants) =
+            self.active_subtree_summary(scope_root, thread_id).await;
+        if !target_active && active_descendants == 0 {
+            return self
+                .close_agent_picker_thread(tui, app_server, thread_id)
+                .await;
+        }
+        let label = self.thread_label(thread_id);
+        let subtitle = if target_active && active_descendants > 0 {
+            let noun = if active_descendants == 1 {
+                "descendant"
+            } else {
+                "descendants"
+            };
+            format!(
+                "{label} and {active_descendants} {noun} are still active. Closing will stop their work and close this subtree."
+            )
+        } else if active_descendants > 0 {
+            let (noun, verb) = if active_descendants == 1 {
+                ("descendant", "is")
+            } else {
+                ("descendants", "are")
+            };
+            format!(
+                "{active_descendants} {noun} in this subtree {verb} still active. Closing will stop their work and close this subtree."
+            )
+        } else {
+            format!(
+                "{label} is still active. Closing will stop its current work and close this subtree."
+            )
+        };
+        self.chat_widget.show_selection_view(SelectionViewParams {
+            view_id: Some(AGENT_PICKER_CLOSE_CONFIRM_VIEW_ID),
+            title: Some(format!("Close {label}?")),
+            subtitle: Some(subtitle),
+            items: vec![
+                SelectionItem {
+                    name: "Cancel".to_string(),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+                SelectionItem {
+                    name: "Close active subtree".to_string(),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(AppEvent::ConfirmCloseAgentThread(thread_id));
+                    })],
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+            ],
+            ..SelectionViewParams::confirmation()
+        });
+        Ok(())
     }
 
     pub(super) async fn close_agent_picker_thread(
