@@ -97,6 +97,11 @@ test *args:
 test-github-scripts:
     {{ python }} -m unittest discover -s {{ justfile_directory() }}/.github/scripts -p 'test_*.py'
 
+# Run the quota-free local-mock anti-polling regression suite.
+[no-cd]
+test-no-polling *args:
+    {{ python }} {{ justfile_directory() }}/scripts/test_no_polling.py {args}
+
 # Run explicit workspace benchmark targets.
 bench *args:
     cargo bench --workspace --bench '*' {args}

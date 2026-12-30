@@ -254,6 +254,13 @@ cached **when the prior requests ran**. Future cache hits, quota usage, cost
 and time savings require separate measurements. The underlying session
 logs remain private.
 
+## Regression testing
+
+Run the quota-free local-mock regression suite for automatic completion,
+nested wake delivery, and polling guards with `just test-no-polling`. See
+[no-polling-tests.md](no-polling-tests.md) for prerequisites, selected
+coverage, and limits.
+
 ## What to compare next
 
 For a controlled comparison, pair runs with the same task, model, and acceptance

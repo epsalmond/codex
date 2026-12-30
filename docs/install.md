@@ -43,6 +43,8 @@ just fix -p <crate-you-touched>
 
 # Run the relevant tests (project-specific is fastest), for example:
 just test -p codex-tui
+# Run the quota-free local-mock anti-polling regression suite (see docs/no-polling-tests.md):
+just test-no-polling
 # `just test` runs the test suite via nextest:
 just test
 # Avoid `--all-features` for routine local runs because it increases build

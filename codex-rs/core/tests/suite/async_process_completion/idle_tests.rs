@@ -186,11 +186,43 @@ async fn idle_owner_receives_native_completion(v2: bool, case: IdleCase) -> Resu
     .await;
     let requests = request_bodies(&server).await;
     assert_eq!(requests.len(), 3);
+    assert!(completions(&requests[0]).is_empty());
+    assert!(completions(&requests[1]).is_empty());
+    assert!(requests.iter().all(|request| {
+        request["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|item| {
+                !(item["type"] == "function_call" && item["name"].as_str() == Some("write_stdin"))
+            })
+    }));
     let delivered = completions(&requests[2]);
     assert_eq!(delivered.len(), 1);
-    assert!(delivered[0].contains("status=exited(0)"));
-    assert!(delivered[0].contains("terminal-tail"));
-    assert!(delivered[0].contains(if v2 { "assignment=" } else { "assignment=none" }));
+    let process_id = initial
+        .process_id
+        .as_deref()
+        .expect("yielded process ID should be present");
+    let owner_id = test.session_configured.thread_id;
+    for expected in [
+        "call=finite".to_owned(),
+        format!("owner={owner_id}"),
+        format!("process={process_id}"),
+        "kind=process".to_owned(),
+        "status=exited(0)".to_owned(),
+        "terminal-tail".to_owned(),
+        if v2 {
+            "assignment=".to_owned()
+        } else {
+            "assignment=none".to_owned()
+        },
+    ] {
+        assert!(
+            delivered[0].contains(&expected),
+            "missing {expected} in completion receipt: {}",
+            delivered[0]
+        );
+    }
     if case != IdleCase::Paused {
         let texts = requests[2]["input"]
             .as_array()
