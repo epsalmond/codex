@@ -18,6 +18,7 @@ use codex_protocol::TranscriptFormat;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
@@ -799,7 +800,7 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
                 image: ImageReference::Inline {
                     image_url: Arc::from(image_url),
                 },
-                detail: None,
+                detail: Some(ImageDetail::Original),
             },
         ]))
         .await?;

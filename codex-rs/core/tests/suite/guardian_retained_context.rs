@@ -875,6 +875,8 @@ async fn standalone_fork_retains_inherited_user_instructions(
                 .disable(Feature::TokenBudget)
                 .expect("use local compaction for worker checkpoint");
             config.model_provider.name = "Local compaction test provider".to_owned();
+            // Keep the finished forked worker open for subsequent local turns.
+            config.multi_agent_v2.typed_reports = false;
             config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             for feature in [
                 Feature::GuardianApproval,
@@ -1092,6 +1094,10 @@ async fn forked_parent_instructions_do_not_become_local_authorization(
             config.experimental_thread_store = ThreadStoreConfig::Local;
             config.update_plan_enabled = true;
             config.multi_agent_v2.preserve_fork_prefix = preserve_fork_prefix;
+            // Keep the finished forked child open for subsequent local turns without
+            // triggering wake-on-report parent turns.
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             for feature in [Feature::TokenBudget, Feature::Collab, Feature::MultiAgentV2] {
                 config
                     .features

@@ -22,6 +22,10 @@ async fn heartbeat_keeps_user_restriction_after_status_questions(
     let test = test_codex()
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
+            // Keep the finished worker registered for root handoff snapshots without
+            // triggering wake-on-report root turns.
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             for feature in [
                 Feature::Collab,
                 Feature::MultiAgentV2,
@@ -197,6 +201,10 @@ async fn heartbeat_root_projection_uses_latest_turn_skills(
     let server = start_mock_server().await;
     let test = test_codex()
         .with_config(move |config| {
+            // Keep the finished worker registered for root handoff snapshots without
+            // triggering wake-on-report root turns.
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             for feature in [Feature::Collab, Feature::MultiAgentV2]
                 .into_iter()
                 .chain(enabled_features.iter().copied())
