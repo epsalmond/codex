@@ -74,6 +74,19 @@ impl LocalAgentControl {
     /// registered and persisted descendants, including agents that are currently evicted.
     pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<AgentInfo> {
         let state = self.runtime.upgrade()?;
+        let metadata = self.get_agent_metadata(agent_id);
+        let known_agent = metadata.is_some();
+        match state.get_thread(agent_id).await {
+            Ok(thread) => {
+                if thread.session.session_id() != self.session_id() {
+                    return Err(CodexErr::ThreadNotFound(agent_id));
+                }
+            }
+            Err(err)
+                if known_agent && matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) => {
+            }
+            Err(err) => return Err(err),
+        }
         let mut subtree_thread_ids = self
             .runtime
             .list_live_agent_subtree_thread_ids(agent_id)
@@ -108,8 +121,6 @@ impl LocalAgentControl {
                 crate::session_prefix::CLOSED_CHILD_NOTE,
             );
         }
-        let metadata = self.get_agent_metadata(agent_id);
-        let known_agent = metadata.is_some();
         if let Some(agent_graph_store) = state.agent_graph_store() {
             for descendant_id in subtree_thread_ids
                 .iter()

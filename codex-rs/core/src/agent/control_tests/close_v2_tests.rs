@@ -347,3 +347,326 @@ async fn close_after_final_rejects_follow_up_queued_behind_it() {
         .expect("closed children");
     assert_eq!(closed_children, vec![worker.thread_id]);
 }
+
+#[tokio::test]
+async fn close_agent_rejects_foreign_session_without_mutating_state() {
+    let (home, mut config) = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    let _ = config.features.enable(Feature::Sqlite);
+    config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+
+    let (root_a_id, root_a) = harness.start_thread().await;
+    let (root_b_id, root_b) = harness.start_thread().await;
+    let control_a = root_a
+        .session
+        .services
+        .local_agent_runtime
+        .control(root_a.session.session_id());
+    let control_b = root_b
+        .session
+        .services
+        .local_agent_runtime
+        .control(root_b.session.session_id());
+
+    let child_b =
+        spawn_v2_reload_test_child(&control_b, harness.config.clone(), &root_b, "worker").await;
+    let child_b_thread = harness
+        .manager
+        .get_thread(child_b.thread_id)
+        .await
+        .expect("child_b live");
+    let grandchild_b = spawn_v2_reload_test_child(
+        &control_b,
+        harness.config.clone(),
+        &child_b_thread,
+        "helper",
+    )
+    .await;
+    drop(child_b_thread);
+
+    let state = control_b.runtime.upgrade().expect("manager live");
+    let graph_store = state.agent_graph_store().expect("sqlite agent graph store");
+    control_b.runtime.enable_wake_mode();
+    let coordinator = &control_b.runtime.wake_coordinator;
+    let root_assignment = coordinator
+        .begin_or_continue_assignment(
+            root_b_id,
+            /*parent*/ None,
+            "root-b-turn",
+            /*allow_new_generation*/ true,
+        )
+        .expect("root_b assignment starts");
+    let child_assignment = coordinator
+        .reserve_child_assignment(root_assignment.clone(), child_b.thread_id)
+        .expect("child_b assignment admitted")
+        .commit()
+        .expect("child_b assignment commits");
+    coordinator
+        .begin_or_continue_assignment(
+            child_b.thread_id,
+            Some(root_assignment.clone()),
+            "child-b-turn",
+            /*allow_new_generation*/ false,
+        )
+        .expect("child_b turn starts");
+    let grandchild_assignment = coordinator
+        .reserve_child_assignment(child_assignment.clone(), grandchild_b.thread_id)
+        .expect("grandchild_b assignment admitted")
+        .commit()
+        .expect("grandchild_b assignment commits");
+    coordinator
+        .begin_or_continue_assignment(
+            grandchild_b.thread_id,
+            Some(child_assignment.clone()),
+            "grandchild-b-turn",
+            /*allow_new_generation*/ false,
+        )
+        .expect("grandchild_b turn starts");
+    assert_eq!(
+        coordinator.classify_turn_end(
+            &root_assignment,
+            "root-b-turn",
+            TurnEndDisposition::Succeeded,
+        ),
+        Ok(AssignmentPhase::Waiting)
+    );
+
+    // A foreign control handle sharing session B's runtime exercises wake-coordinator guards too.
+    let foreign_on_b_runtime = control_b.runtime.control(root_a.session.session_id());
+
+    // First, hold completion-delivery gates (keeping the Weak-tracked states alive) to prove
+    // `inhibit_automatic_agent_completions` is not entered when ownership fails.
+    {
+        let child_delivery_state = state.completion_delivery.for_thread(child_b.thread_id);
+        let grandchild_delivery_state =
+            state.completion_delivery.for_thread(grandchild_b.thread_id);
+        let _child_gate = child_delivery_state.lock().await;
+        let _grandchild_gate = grandchild_delivery_state.lock().await;
+
+        for caller in [&control_a, &foreign_on_b_runtime] {
+            let err = timeout(
+                Duration::from_secs(2),
+                caller.close_agent(child_b.thread_id),
+            )
+            .await
+            .expect("rejected close_agent must not block on completion-delivery inhibition")
+            .expect_err("foreign close_agent must fail");
+            assert_matches!(
+                err.details(),
+                CodexErrorDetails::ThreadNotFound(id) if *id == child_b.thread_id
+            );
+        }
+    }
+
+    // Second, call again without held gates to prove wake-coordinator and spawn-edge cleanup are
+    // not executed before ownership validation.
+    for caller in [&control_a, &foreign_on_b_runtime] {
+        let err = caller
+            .close_agent(child_b.thread_id)
+            .await
+            .expect_err("foreign close_agent must fail");
+        assert_matches!(
+            err.details(),
+            CodexErrorDetails::ThreadNotFound(id) if *id == child_b.thread_id
+        );
+    }
+
+    assert!(
+        !state
+            .completion_delivery
+            .for_thread(child_b.thread_id)
+            .is_inhibited()
+    );
+    assert!(
+        !state
+            .completion_delivery
+            .for_thread(grandchild_b.thread_id)
+            .is_inhibited()
+    );
+    assert!(coordinator.is_current_open_assignment(&root_assignment));
+    assert!(coordinator.is_current_open_assignment(&child_assignment));
+    assert!(coordinator.is_current_open_assignment(&grandchild_assignment));
+    assert!(!coordinator.has_pending_reports(&root_assignment));
+    assert!(
+        control_b
+            .runtime
+            .claim_next_report_for_delivery(&root_assignment)
+            .is_none()
+    );
+    assert_eq!(
+        graph_store
+            .list_thread_spawn_children(
+                root_b_id,
+                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+            )
+            .await
+            .expect("open root_b children"),
+        vec![child_b.thread_id]
+    );
+    assert_eq!(
+        graph_store
+            .list_thread_spawn_children(
+                child_b.thread_id,
+                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+            )
+            .await
+            .expect("open child_b children"),
+        vec![grandchild_b.thread_id]
+    );
+    assert_eq!(
+        graph_store
+            .list_thread_spawn_descendants(
+                root_b_id,
+                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed),
+            )
+            .await
+            .expect("closed root_b descendants"),
+        Vec::<ThreadId>::new()
+    );
+    assert!(harness.manager.get_thread(child_b.thread_id).await.is_ok());
+    assert!(
+        harness
+            .manager
+            .get_thread(grandchild_b.thread_id)
+            .await
+            .is_ok()
+    );
+    assert!(control_b.get_agent_metadata(child_b.thread_id).is_some());
+    assert!(
+        control_b
+            .get_agent_metadata(grandchild_b.thread_id)
+            .is_some()
+    );
+
+    let _ = control_b.shutdown_live_agent(grandchild_b.thread_id).await;
+    let _ = control_b.shutdown_live_agent(child_b.thread_id).await;
+    let _ = control_b.shutdown_live_agent(root_b_id).await;
+    let _ = control_a.shutdown_live_agent(root_a_id).await;
+}
+
+#[tokio::test]
+async fn close_agent_rejects_unknown_thread_without_mutating_state() {
+    let (home, mut config) = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    let _ = config.features.enable(Feature::Sqlite);
+    config.multi_agent_v2.agent_polling = AgentPolling::Disabled;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+
+    let (root_id, root) = harness.start_thread().await;
+    let control = root
+        .session
+        .services
+        .local_agent_runtime
+        .control(root.session.session_id());
+    let state = control.runtime.upgrade().expect("manager live");
+    let graph_store = state.agent_graph_store().expect("sqlite agent graph store");
+
+    let unknown_id = ThreadId::new();
+    let unknown_descendant_id = ThreadId::new();
+    graph_store
+        .upsert_thread_spawn_edge(
+            unknown_id,
+            unknown_descendant_id,
+            codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("persist unknown open edge");
+
+    control.runtime.enable_wake_mode();
+    let coordinator = &control.runtime.wake_coordinator;
+    let root_assignment = coordinator
+        .begin_or_continue_assignment(
+            root_id,
+            /*parent*/ None,
+            "root-turn",
+            /*allow_new_generation*/ true,
+        )
+        .expect("root assignment starts");
+    let unknown_assignment = coordinator
+        .reserve_child_assignment(root_assignment.clone(), unknown_id)
+        .expect("unknown assignment admitted")
+        .commit()
+        .expect("unknown assignment commits");
+    coordinator
+        .begin_or_continue_assignment(
+            unknown_id,
+            Some(root_assignment.clone()),
+            "unknown-turn",
+            /*allow_new_generation*/ false,
+        )
+        .expect("unknown turn starts");
+    assert_eq!(
+        coordinator
+            .classify_turn_end(&root_assignment, "root-turn", TurnEndDisposition::Succeeded,),
+        Ok(AssignmentPhase::Waiting)
+    );
+
+    {
+        let unknown_delivery_state = state.completion_delivery.for_thread(unknown_id);
+        let descendant_delivery_state = state.completion_delivery.for_thread(unknown_descendant_id);
+        let _unknown_gate = unknown_delivery_state.lock().await;
+        let _descendant_gate = descendant_delivery_state.lock().await;
+        let err = timeout(Duration::from_secs(2), control.close_agent(unknown_id))
+            .await
+            .expect("rejected close_agent must not block on completion-delivery inhibition")
+            .expect_err("unknown close_agent must fail");
+        assert_matches!(
+            err.details(),
+            CodexErrorDetails::ThreadNotFound(id) if *id == unknown_id
+        );
+    }
+
+    let err = control
+        .close_agent(unknown_id)
+        .await
+        .expect_err("unknown close_agent must fail");
+    assert_matches!(
+        err.details(),
+        CodexErrorDetails::ThreadNotFound(id) if *id == unknown_id
+    );
+
+    assert!(
+        !state
+            .completion_delivery
+            .for_thread(unknown_id)
+            .is_inhibited()
+    );
+    assert!(
+        !state
+            .completion_delivery
+            .for_thread(unknown_descendant_id)
+            .is_inhibited()
+    );
+    assert!(coordinator.is_current_open_assignment(&root_assignment));
+    assert!(coordinator.is_current_open_assignment(&unknown_assignment));
+    assert!(!coordinator.has_pending_reports(&root_assignment));
+    assert!(
+        control
+            .runtime
+            .claim_next_report_for_delivery(&root_assignment)
+            .is_none()
+    );
+    assert_eq!(
+        graph_store
+            .list_thread_spawn_children(
+                unknown_id,
+                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+            )
+            .await
+            .expect("open unknown children"),
+        vec![unknown_descendant_id]
+    );
+    assert_eq!(
+        graph_store
+            .list_thread_spawn_children(
+                unknown_id,
+                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed),
+            )
+            .await
+            .expect("closed unknown children"),
+        Vec::<ThreadId>::new()
+    );
+
+    let _ = control.shutdown_live_agent(root_id).await;
+}
