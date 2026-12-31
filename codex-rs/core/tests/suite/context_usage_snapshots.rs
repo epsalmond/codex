@@ -244,7 +244,7 @@ async fn resume_preserves_captured_observation_and_provider_times(
                 history: Arc::new(history.items),
                 rollout_path: initial.session_configured.rollout_path.clone(),
                 last_activity_at: None,
-                history_revision: None,
+                history_revision: history.revision,
             }),
             initial.thread_manager.auth_manager(),
             /*parent_trace*/ None,

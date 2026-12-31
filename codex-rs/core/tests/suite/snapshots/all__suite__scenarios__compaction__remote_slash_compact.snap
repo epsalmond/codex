@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn; Before /compact) --
-00:additional_tools/developer (2; hash=bf3106ca64f66333):
-        - namespace/functions; hash=c029ca7873f54b52
+00:additional_tools/developer (2; hash=e2615d9b2ad46d51):
+        - namespace/functions; hash=d03ccec883d44780
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -97,8 +97,8 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 07)
 Settings: same as window 1
 -- request 3 (compaction; Repeated /compact after resume) --
-00:additional_tools/developer (2; hash=bf3106ca64f66333):
-        - namespace/functions; hash=c029ca7873f54b52
+00:additional_tools/developer (2; hash=e2615d9b2ad46d51):
+        - namespace/functions; hash=d03ccec883d44780
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async
@@ -176,8 +176,8 @@ Settings: same as window 1
 ## Window 3 (after request 3: input diverged at item 02)
 Settings: same as window 1
 -- request 4 (turn; First turn after /compact) --
-00:additional_tools/developer (2; hash=bf3106ca64f66333):
-        - namespace/functions; hash=c029ca7873f54b52
+00:additional_tools/developer (2; hash=e2615d9b2ad46d51):
+        - namespace/functions; hash=d03ccec883d44780
           - custom/exec
           - function/exec_terminate
           - function/request_user_input_async

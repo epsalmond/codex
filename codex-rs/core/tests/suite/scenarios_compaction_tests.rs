@@ -152,6 +152,10 @@ async fn interrupt_during_remote_compaction_preserves_summary_on_resume() -> Res
                 .features
                 .disable(Feature::EnableRequestCompression)
                 .unwrap();
+            // Scripted child completes its turn with a plain assistant message rather than
+            // report_to_parent, and must not trigger wake-on-report turns on the idle root.
+            config.multi_agent_v2.typed_reports = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             config.multi_agent_v2.interrupt_at_item_boundary = true;
         })
         .build_with_auto_env(&config_server)

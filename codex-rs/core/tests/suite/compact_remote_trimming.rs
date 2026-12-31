@@ -1,6 +1,7 @@
 //! Checks request-history trimming at the streamed remote compaction boundary.
 
 use super::*;
+use codex_protocol::context_usage::ContextTokenBasis;
 use core_test_support::apps_test_server::configure_search_capable_model;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
@@ -132,7 +133,13 @@ async fn remote_compact_v2_token_estimate_ignores_message_bookkeeping_and_json_e
         codex.submit(Op::Compact).await?;
         wait_for_turn_complete(&codex).await;
 
-        estimates.push(codex.token_usage_info().await.context("token usage")?);
+        let snapshot = codex
+            .context_usage_snapshot()
+            .await
+            .context("context usage")?;
+        assert_eq!(snapshot.basis, ContextTokenBasis::Estimate);
+        assert!(snapshot.active_tokens > 0);
+        estimates.push(snapshot.active_tokens);
         assert_eq!(
             mock.single_request()
                 .input()
@@ -212,7 +219,7 @@ async fn remote_compact_v2_trim_estimate_uses_session_base_instructions(
 
     let short_instructions = "session base instructions";
     let medium_instructions = format!("{short_instructions} {}", "x".repeat(16_000));
-    let long_instructions = format!("{short_instructions} {}", "x".repeat(40_000));
+    let long_instructions = format!("{short_instructions} {}", "x".repeat(48_000));
     let trailing_output = "x".repeat(12_000);
     for (instructions, expected_output) in [
         (short_instructions, trailing_output.as_str()),
@@ -231,7 +238,9 @@ async fn remote_compact_v2_trim_estimate_uses_session_base_instructions(
                 .with_config({
                     let instructions = instructions.to_string();
                     move |config| {
-                        config.model_context_window = Some(12_000);
+                        // Allow headroom for fork default MultiAgentV2 + context-settings
+                        // tool declarations while still catching double-counted instructions.
+                        config.model_context_window = Some(16_000);
                         config.base_instructions = Some(instructions);
                         if incremental_tools {
                             config
