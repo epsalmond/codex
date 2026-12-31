@@ -2219,6 +2219,9 @@ pub(crate) enum AppEvent {
 
     Provider(crate::app::provider::Event),
 
+    /// Inspect or update automatic context settings for the current thread via app-server v2.
+    ContextSettings(crate::app::context_settings::Event),
+
     /// Open an existing editor above the configuration panel.
     OpenConfigEditor(crate::config_panel::ConfigEditorHandoff),
 

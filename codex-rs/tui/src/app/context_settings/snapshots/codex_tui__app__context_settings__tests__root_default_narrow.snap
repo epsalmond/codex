@@ -1,0 +1,32 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&view, 50)"
+---
+
+  Context settings
+  Timing: active on rev 1 (published rev 1) ·
+  edits apply at next uncaptured request
+  Model: gpt-5.6-sol (openai) · window 272K
+  raw / 258K usable
+  Limits: Shake 160K (raw) · Compact 245K
+  (total) · Usable admission 258K
+  Child defaults: 272K for spawned descendants
+  (does not cap root)
+  Captured usage: 80K · usage + estimate · gpt-
+  5.6-sol · observed 15s ago · provider 20s ago
+  · watermark 42 items sealed · last shaken
+  170K→80K (2m ago)
+
+› 1. Auto-shake threshold      160K (default)
+  2. Auto-shake cold resume    On (default)
+  3. Auto-shake min elidable   30% (default)
+  4. Auto-shake min savings    4K (default)
+  5. Compaction threshold      Model default
+  6. Compaction scope          Total (default)
+  7. Post-turn compaction      Off (0%) (default)
+  8. Child reduction cap       On (default)
+  9. Child reduction thresho…  272K (default)
+     Reset to defaults         At baseline
+
+  Raw-window auto-shake trigger before compaction
+  enter select · esc back

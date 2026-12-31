@@ -109,6 +109,7 @@ impl ChatWidget {
             InputResult::Command(cmd) | InputResult::CommandWithArgs(cmd, ..)
                 if matches!(cmd,
                     SlashCommand::Keymap | SlashCommand::Theme | SlashCommand::Config
+                    | SlashCommand::Context
                     | SlashCommand::Tui | SlashCommand::Experimental
                     | SlashCommand::Memories | SlashCommand::Pets
                 )
@@ -124,6 +125,7 @@ impl ChatWidget {
                 | SlashCommand::Keymap
                 | SlashCommand::Memories
                 | SlashCommand::Config
+                | SlashCommand::Context
                 | SlashCommand::Title
                 | SlashCommand::Status
                 | SlashCommand::Statusline

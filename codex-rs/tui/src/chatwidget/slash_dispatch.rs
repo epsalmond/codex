@@ -448,6 +448,7 @@ impl ChatWidget {
                 self.app_event_tx.compact();
             }
             SlashCommand::Shake => self.handle_shake_slash_command(""),
+            SlashCommand::Context => self.open_context_settings(),
             SlashCommand::Recap => {
                 let Some(thread_id) = self.thread_id else {
                     self.add_error_message(
@@ -1527,6 +1528,7 @@ impl ChatWidget {
             | SlashCommand::Title
             | SlashCommand::Statusline
             | SlashCommand::Config
+            | SlashCommand::Context
             | SlashCommand::Theme
             | SlashCommand::Tui
             | SlashCommand::Pets => QueueDrain::Stop,
@@ -1577,7 +1579,8 @@ impl ChatWidget {
                     "  elide     (default) replace tool-call outputs and large fenced/XML blocks with placeholders; elided regions are saved as recoverable artifacts\n",
                     "  images    strip every image block from messages and tool outputs; no recovery artifacts\n",
                     "  thinking  drop every reasoning block from history; no recovery artifacts\n",
-                    "Modes run one at a time; run /shake more than once to combine them. Every mode shows a preview before anything is changed.",
+                    "Modes run one at a time; run /shake more than once to combine them. Every mode shows a preview before anything is changed.\n",
+                    "Use /context to inspect or tune automatic Shake, compaction, and child context limits.",
                 )
                 .to_string(),
                 /*hint*/ None,

@@ -1,0 +1,26 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&view, 120)"
+---
+
+  Context settings · /root/worker
+  Timing: active on rev 1 (published rev 1) · edits apply at next uncaptured request
+  Model: gpt-5.6-sol (openai) · window 272K raw / 258K usable
+  Limits: Shake 160K (capped at 120K) · Compact 245K (total) · Usable admission 258K
+  Child policy: active cap 120K full request (inherited default 200K; separate from compaction body scope)
+  Captured usage: 80K · usage + estimate · gpt-5.6-sol · observed 15s ago · provider 20s ago · watermark 42 items
+  sealed · last shaken 170K→80K (2m ago)
+
+  1. Auto-shake threshold       160K (default)      Raw-window auto-shake trigger before compaction
+  2. Auto-shake cold resume     On (default)        Shake once after prompt-cache TTL expires (suppressed when threshol…
+  3. Auto-shake min elidable    30% (default)       Minimum removable context share (0–100%) to auto-shake
+  4. Auto-shake min savings     4K (default)        Minimum freed tokens (≥ 0) required to auto-shake
+  5. Compaction threshold       Model default       Automatic compaction limit (no Off; 90% cap in Total scope)
+  6. Compaction scope           Total (default)     Count full prompt (Total) or body after prefix (distinct from usabl…
+  7. Post-turn compaction       Off (0%) (default)  Compact after turn completion at % of usable model window (0 = off)
+  8. Child reduction cap        On (default)        Enforce child cap on this thread's complete prepared request
+› 9. Child reduction threshold  120K (override)     Override (baseline 200K) · Full-request token cap for this child (b…
+      Reset to defaults         1 override          Clear this thread's overrides and restore configured or inherited b…
+
+  Tunes future requests only; does not run /shake or /compact or rewrite config.toml.
+  enter select · esc back

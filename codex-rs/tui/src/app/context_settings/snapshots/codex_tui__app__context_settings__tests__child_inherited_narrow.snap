@@ -1,0 +1,34 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&view, 50)"
+---
+
+  Context settings · /root/worker
+  Timing: active on rev 1 (published rev 1) ·
+  edits apply at next uncaptured request
+  Model: gpt-5.6-sol (openai) · window 272K
+  raw / 258K usable
+  Limits: Shake 160K (capped at 120K) · Compact
+  245K (total) · Usable admission 258K
+  Child policy: active cap 120K full request
+  (inherited default 200K; separate from
+  compaction body scope)
+  Captured usage: 80K · usage + estimate · gpt-
+  5.6-sol · observed 15s ago · provider 20s ago
+  · watermark 42 items sealed · last shaken
+  170K→80K (2m ago)
+
+  1. Auto-shake threshold      160K (default)
+  2. Auto-shake cold resume    On (default)
+  3. Auto-shake min elidable   30% (default)
+  4. Auto-shake min savings    4K (default)
+  5. Compaction threshold      Model default
+  6. Compaction scope          Total (default)
+  7. Post-turn compaction      Off (0%) (default)
+  8. Child reduction cap       On (default)
+› 9. Child reduction thresho…  120K (override)
+      Reset to defaults        1 override
+
+  Override (baseline 200K) · Full-request token
+  cap for this child (bounded by usable window)
+  enter select · esc back

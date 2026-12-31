@@ -414,6 +414,7 @@ mod tests {
                 SlashCommand::Ide,
                 SlashCommand::Rename,
                 SlashCommand::Archive,
+                SlashCommand::Context,
                 SlashCommand::Agents,
                 SlashCommand::Dot,
                 SlashCommand::Copy,

@@ -1,0 +1,13 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&err_view, 100)"
+---
+
+  Context settings · /root/worker
+  multi-agent v2 sub-agent 01950000-0000-7000-8000-000000000001 is not loaded; resume it through
+  its owning parent before managing context settings
+  No model turn, reload, or context maintenance was triggered.
+
+› 1. Back
+
+  enter select · esc back

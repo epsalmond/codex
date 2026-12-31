@@ -12,6 +12,23 @@ use crate::config_panel::ConfigToggle;
 use crossterm::event::KeyEvent;
 
 impl ChatWidget {
+    pub(crate) fn open_context_settings(&mut self) {
+        let Some(thread_id) = self.thread_id else {
+            self.add_info_message(
+                "Context settings are unavailable until the thread starts.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        };
+        let keymap = self.bottom_pane.list_keymap();
+        let (view, event) =
+            crate::app::context_settings::loading(thread_id, /*target_label*/ None, &keymap);
+        self.bottom_pane.show_selection_view(view);
+        self.app_event_tx
+            .send(crate::app_event::AppEvent::ContextSettings(event));
+        self.request_redraw();
+    }
+
     pub(crate) fn open_config_panel(&mut self) {
         self.bottom_pane.show_view(Box::new(ConfigPanel::new(
             &self.config_panel_tui,
@@ -33,6 +50,7 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(crate::app_event::AppEvent::Provider(event));
             }
+            ConfigEditor::ContextSettings => self.open_context_settings(),
             ConfigEditor::ReasoningSummary => {
                 let Some((backend, summary)) = self.config_panel_reasoning_summary else {
                     self.config_editor_open_failed("Reasoning summary is unavailable.".into());
@@ -236,6 +254,8 @@ impl ChatWidget {
                 .config_panel_reasoning_summary
                 .map(|(_, summary)| summary)
                 .ok_or("Reconnect or update the connected server to change this setting"),
+            context_settings_available: self.thread_id.is_some()
+                && !self.thread_stream_disconnected,
         }
     }
 
