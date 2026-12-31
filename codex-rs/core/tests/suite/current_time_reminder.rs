@@ -87,6 +87,9 @@ pub(super) fn with_sleep_clock(
 ) -> core_test_support::test_codex::TestCodexBuilder {
     builder
         .with_config(|config| {
+            // The fork omits `clock.sleep` in wake mode by default; opt into polling to script
+            // `clock.sleep` tool calls in persistent-deadline scenarios.
+            config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
             enable_current_time_reminder(config, /*interval*/ 60, CurrentTimeSource::External);
             config
                 .current_time_reminder
