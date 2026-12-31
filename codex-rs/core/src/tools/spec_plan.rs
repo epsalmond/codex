@@ -11,6 +11,7 @@ use crate::tools::effective_tool_mode;
 use crate::tools::handlers::ApplyPatchHandler;
 use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
+use crate::tools::handlers::CompactAgentHandler;
 use crate::tools::handlers::ConfigTool;
 use crate::tools::handlers::CurrentTimeHandler;
 use crate::tools::handlers::DynamicToolHandler;
@@ -32,6 +33,7 @@ use crate::tools::handlers::RequestPluginInstallHandler;
 use crate::tools::handlers::RequestUserInputAsyncHandler;
 use crate::tools::handlers::RequestUserInputHandler;
 use crate::tools::handlers::SendMessageToUserAsyncHandler;
+use crate::tools::handlers::ShakeAgentHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
@@ -2089,6 +2091,10 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                 // tool name it did not configure in the reserved `collaboration` namespace.
                 registry.register_trusted_with_exposure(Arc::new(CloseAgentsHandlerV2), exposure);
             }
+            // Top-level parent-to-descendant context maintenance tools (outside the reserved
+            // `collaboration` namespace).
+            registry.register_trusted_with_exposure(Arc::new(ShakeAgentHandler), exposure);
+            registry.register_trusted_with_exposure(Arc::new(CompactAgentHandler), exposure);
         } else {
             let agent_type_description =
                 agent_type_description(turn_context, context.default_agent_type_description);

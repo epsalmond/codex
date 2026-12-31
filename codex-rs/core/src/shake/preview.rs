@@ -13,10 +13,12 @@ use crate::context_manager::estimate_item_token_count;
 impl CodexThread {
     /// Measure a shake without changing history, usage accounting, or artifact storage.
     pub async fn preview_shake(&self, mode: ShakeMode) -> anyhow::Result<ShakePreview> {
-        anyhow::ensure!(
-            self.session.active_turn.lock().await.is_none(),
-            "Cannot preview shake while a turn is in progress."
-        );
+        if !self.uses_safe_explicit_maintenance() {
+            anyhow::ensure!(
+                self.session.active_turn.lock().await.is_none(),
+                "Cannot preview shake while a turn is in progress."
+            );
+        }
         let history = self.session.clone_history().await;
         anyhow::ensure!(
             history.shake_history_state_is_valid(),

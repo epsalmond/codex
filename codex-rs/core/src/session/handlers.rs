@@ -226,6 +226,31 @@ pub async fn shake(
     mode: codex_protocol::protocol::ShakeMode,
     expected_fingerprint: Option<String>,
 ) {
+    if sess.uses_safe_explicit_maintenance().await {
+        if let Err(err) = sess
+            .request_explicit_maintenance(
+                sub_id.clone(),
+                super::explicit_maintenance::ExplicitMaintenanceOp::Shake {
+                    mode,
+                    expected_fingerprint,
+                },
+                /*parent*/ None,
+                /*result_tx*/ None,
+            )
+            .await
+        {
+            sess.send_event_raw(Event {
+                id: sub_id,
+                msg: EventMsg::Error(ErrorEvent {
+                    misalignment: None,
+                    message: err.to_string(),
+                    codex_error_info: Some(err.to_codex_protocol_error()),
+                }),
+            })
+            .await;
+        }
+        return;
+    }
     // Rewriting history mid-turn is unsafe (the running task holds a history
     // snapshot); refuse while a turn is active, matching the legacy rollback safety rule.
     //
@@ -756,6 +781,28 @@ pub async fn reload_user_config(sess: &Arc<Session>) {
 pub(super) struct StandaloneCompaction;
 
 pub async fn compact(sess: &Arc<Session>, sub_id: String) {
+    if sess.uses_safe_explicit_maintenance().await {
+        if let Err(err) = sess
+            .request_explicit_maintenance(
+                sub_id.clone(),
+                super::explicit_maintenance::ExplicitMaintenanceOp::Compact,
+                /*parent*/ None,
+                /*result_tx*/ None,
+            )
+            .await
+        {
+            sess.send_event_raw(Event {
+                id: sub_id,
+                msg: EventMsg::Error(ErrorEvent {
+                    misalignment: None,
+                    message: err.to_string(),
+                    codex_error_info: Some(err.to_codex_protocol_error()),
+                }),
+            })
+            .await;
+        }
+        return;
+    }
     let local_reset = sess.enabled(Feature::TokenBudget);
     // Reject invalid settings before interrupting. Ordinary turn construction
     // validates again after teardown, when a Guardian refresh may have landed.
@@ -956,6 +1003,10 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
         }
     }
     super::async_compaction::shutdown(sess).await;
+    sess.cancel_pending_explicit_maintenance(
+        "Session closed or shutting down before maintenance ran.",
+    )
+    .await;
     let shell_snapshot_prewarm = sess.state.lock().await.shell_snapshot_prewarm.take();
     if let Some(shell_snapshot_prewarm) = shell_snapshot_prewarm {
         shell_snapshot_prewarm.abort();

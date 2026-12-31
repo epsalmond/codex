@@ -48,6 +48,16 @@ pub(crate) fn unloaded_agent_context_settings_error(
     ))
 }
 
+pub(crate) fn unloaded_agent_maintenance_error(
+    thread_id: ThreadId,
+    agent_path: Option<&AgentPath>,
+) -> CodexErr {
+    let label = target_label(thread_id, agent_path);
+    CodexErr::UnsupportedOperation(format!(
+        "agent `{label}` is currently unloaded; context maintenance cannot run while unloaded and will not implicitly reload or start a turn"
+    ))
+}
+
 impl LocalAgentRuntime {
     /// Verifies that `caller` belongs to this runtime and `target` is either `caller` itself
     /// or a direct/transitive open descendant in the same runtime.
@@ -228,6 +238,44 @@ impl LocalAgentRuntime {
                 thread_id,
                 agent_path,
             } => Err(unloaded_agent_context_settings_error(
+                thread_id,
+                agent_path.as_ref(),
+            )),
+        }
+    }
+
+    /// Resolves a currently loaded direct/transitive open descendant in the same runtime
+    /// for explicit Shake/Compact maintenance, rejecting self, unauthorized threads, closed
+    /// descendants, and unloaded descendants without reloading them.
+    pub(crate) async fn resolve_loaded_descendant_maintenance_target(
+        &self,
+        caller: ThreadId,
+        target: ThreadId,
+    ) -> CodexResult<(Arc<CodexThread>, AgentPath, AgentPath)> {
+        let caller_path = self
+            .registry
+            .agent_metadata_for_thread(caller)
+            .and_then(|metadata| metadata.agent_path)
+            .unwrap_or_else(AgentPath::root);
+        match self.verify_same_runtime_target(caller, target).await? {
+            OwnedAgentTarget::SelfThread { .. } => Err(CodexErr::InvalidRequest(
+                "Context maintenance tools target an owned descendant agent, not the calling thread."
+                    .to_string(),
+            )),
+            OwnedAgentTarget::LoadedDescendant { thread, agent_path } => {
+                let child_path = agent_path
+                    .or_else(|| thread.session_source.get_agent_path())
+                    .ok_or_else(|| {
+                        CodexErr::UnsupportedOperation(format!(
+                            "target agent `{target}` is missing a canonical agent path"
+                        ))
+                    })?;
+                Ok((thread, caller_path, child_path))
+            }
+            OwnedAgentTarget::UnloadedDescendant {
+                thread_id,
+                agent_path,
+            } => Err(unloaded_agent_maintenance_error(
                 thread_id,
                 agent_path.as_ref(),
             )),

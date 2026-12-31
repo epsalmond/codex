@@ -875,6 +875,12 @@ pub(crate) async fn run_turn(
                         continue;
                     }
                     last_agent_message = Some(report.message.clone());
+                    sess.execute_explicit_maintenance_at_turn_end(
+                        &step_context,
+                        &mut client_session,
+                        &cancellation_token,
+                    )
+                    .await;
                     break;
                 }
                 let AssistantMessages {
@@ -905,6 +911,12 @@ pub(crate) async fn run_turn(
                     continue;
                 }
                 if next.is_finished() {
+                    sess.execute_explicit_maintenance_at_turn_end(
+                        &step_context,
+                        &mut client_session,
+                        &cancellation_token,
+                    )
+                    .await;
                     return completion_hooks
                         .finish(&sess, &step_context, stop_hook_active, work.take_answer())
                         .await;
@@ -1098,11 +1110,23 @@ pub(crate) async fn run_turn(
                         .await;
                     let after_stop = work.after_stop_hook()?;
                     if after_stop.is_finished() {
+                        sess.execute_explicit_maintenance_at_turn_end(
+                            &step_context,
+                            &mut client_session,
+                            &cancellation_token,
+                        )
+                        .await;
                         return completion_hooks
                             .finish(&sess, &step_context, stop_hook_active, work.take_answer())
                             .await;
                     }
                     if after_stop.should_return(&stop_outcome) {
+                        sess.execute_explicit_maintenance_at_turn_end(
+                            &step_context,
+                            &mut client_session,
+                            &cancellation_token,
+                        )
+                        .await;
                         return Ok(work.take_answer());
                     }
                     if matches!(
@@ -1145,11 +1169,29 @@ pub(crate) async fn run_turn(
                         }
                     }
                     if stop_outcome.should_stop {
+                        sess.execute_explicit_maintenance_at_turn_end(
+                            &step_context,
+                            &mut client_session,
+                            &cancellation_token,
+                        )
+                        .await;
                         break;
                     }
                     if completion_hooks.run_after_agent(&sess, &turn_context).await {
+                        sess.execute_explicit_maintenance_at_turn_end(
+                            &step_context,
+                            &mut client_session,
+                            &cancellation_token,
+                        )
+                        .await;
                         return Ok(None);
                     }
+                    sess.execute_explicit_maintenance_at_turn_end(
+                        &step_context,
+                        &mut client_session,
+                        &cancellation_token,
+                    )
+                    .await;
                     // Token-budget resets do not summarize, so preserve their existing rollover
                     // policy. Keep summarizing compaction in this task to serialize history updates.
                     let post_turn_settings = turn_context.next_step_settings.load_full();
@@ -2712,10 +2754,12 @@ async fn run_sampling_request(
             ..
         } = input;
         if !history.shake_history_state_is_valid() {
-            return Err(CodexErr::Stream(
+            let err = CodexErr::Stream(
                 "Shake sealed history state is invalid; refusing to dispatch a Responses request"
                     .to_string(),
-            ));
+            );
+            admission.finalize_aborted_explicit(&sess, &err).await;
+            return Err(err);
         }
         let mut prefix_execution_calls = executed_tool_calls_by_output.clone();
         let history_snapshot = history.clone();
@@ -2745,9 +2789,11 @@ async fn run_sampling_request(
                 &shake_history_state,
                 history_snapshot.annotated_items(),
             ) {
-                return Err(CodexErr::Stream(
+                let err = CodexErr::Stream(
                     "Shake sealed history prefix changed unexpectedly".to_string(),
-                ));
+                );
+                admission.finalize_aborted_explicit(&sess, &err).await;
+                return Err(err);
             }
             let Some(mut prefix_input) = history_snapshot
                 .for_prompt_prefix(
@@ -2757,9 +2803,11 @@ async fn run_sampling_request(
                 )
                 .await
             else {
-                return Err(CodexErr::Stream(
+                let err = CodexErr::Stream(
                     "Shake sealed history prefix could not be rebuilt".to_string(),
-                ));
+                );
+                admission.finalize_aborted_explicit(&sess, &err).await;
+                return Err(err);
             };
             sess.services
                 .executed_tool_calls
@@ -2787,9 +2835,16 @@ async fn run_sampling_request(
                 input_modalities: step_context.settings.model_info.input_modalities.clone(),
             }));
         }
-        let context = sess
+        let context = match sess
             .observe_prepared_context(&step_context, &prompt, &responses_metadata)
-            .await?;
+            .await
+        {
+            Ok(context) => context,
+            Err(err) => {
+                admission.finalize_aborted_explicit(&sess, &err).await;
+                return Err(err);
+            }
+        };
         match admission
             .check(
                 &sess,

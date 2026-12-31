@@ -7,6 +7,7 @@ use super::app_server_event_targets::server_notification_thread_target;
 use super::*;
 
 pub(super) const AGENT_PICKER_CLOSE_CONFIRM_VIEW_ID: &str = "agent-picker-close-confirm";
+pub(super) const AGENT_PICKER_SHAKE_CONFIRM_VIEW_ID: &str = "agent-picker-shake-confirm";
 
 impl App {
     fn refresh_agent_picker_threads_for_scope(
@@ -110,6 +111,205 @@ impl App {
             self.chat_widget
                 .add_error_message(format!("Failed to stop {label}: {error:#}"));
             self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
+        }
+    }
+
+    pub(super) async fn compact_agent_picker_thread(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
+            return;
+        };
+        if thread_id == scope_root
+            || !self.thread_in_conversation_scope(thread_id, Some(scope_root))
+        {
+            return;
+        }
+        let label = self.thread_label(thread_id);
+        let Some(entry) = self.agents().get(&thread_id) else {
+            self.chat_widget.add_info_message(
+                "Selected subagent is no longer available.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        };
+        if entry.is_closed {
+            self.chat_widget
+                .add_info_message(format!("{label} is already closed."), /*hint*/ None);
+            return;
+        }
+        let is_running = entry.is_running;
+        match app_server.thread_compact_start(thread_id).await {
+            Ok(()) => {
+                let message = if is_running {
+                    format!("Queued compaction for {label} at its next safe boundary.")
+                } else {
+                    format!("Started compaction for {label}.")
+                };
+                self.chat_widget.add_info_message(message, /*hint*/ None);
+                self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
+            }
+            Err(error) => {
+                self.chat_widget
+                    .add_error_message(format!("Failed to compact {label}: {error:#}"));
+                self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
+            }
+        }
+    }
+
+    pub(super) async fn shake_agent_picker_thread(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+    ) {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
+            return;
+        };
+        if thread_id == scope_root
+            || !self.thread_in_conversation_scope(thread_id, Some(scope_root))
+        {
+            return;
+        }
+        let label = self.thread_label(thread_id);
+        let Some(entry) = self.agents().get(&thread_id) else {
+            self.chat_widget.add_info_message(
+                "Selected subagent is no longer available.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        };
+        if entry.is_closed {
+            self.chat_widget
+                .add_info_message(format!("{label} is already closed."), /*hint*/ None);
+            return;
+        }
+        let is_running = entry.is_running;
+        let mode = codex_protocol::protocol::ShakeMode::Elide;
+        let response = match app_server.thread_shake_preview(thread_id, mode).await {
+            Ok(response) => response,
+            Err(error) => {
+                self.chat_widget
+                    .add_error_message(format!("Failed to preview shake for {label}: {error:#}"));
+                self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
+                return;
+            }
+        };
+        let preview = response.preview;
+        if let Some(reason) = preview.unavailable_reason {
+            self.chat_widget
+                .add_info_message(format!("{label}: {reason}"), /*hint*/ None);
+            return;
+        }
+        if preview.tool_outputs == 0
+            && preview.text_blocks == 0
+            && preview.images == 0
+            && preview.thinking_blocks == 0
+        {
+            self.chat_widget
+                .add_info_message(format!("Nothing to shake for {label}."), /*hint*/ None);
+            return;
+        }
+        let freed = preview
+            .tokens_before
+            .saturating_sub(preview.tokens_after)
+            .max(0);
+        let percent = if preview.tokens_before > 0 {
+            100.0 * freed as f64 / preview.tokens_before as f64
+        } else {
+            0.0
+        };
+        let timing = if is_running {
+            " Runs at the next safe boundary without interrupting the active turn."
+        } else {
+            ""
+        };
+        let subtitle = format!(
+            "Frees ~{} of {} ({percent:.0}%), {} tool outputs + {} text blocks recoverable.{timing}",
+            format_compact_shake_tokens(freed),
+            format_compact_shake_tokens(preview.tokens_before),
+            preview.tool_outputs,
+            preview.text_blocks,
+        );
+        let fingerprint = preview.fingerprint;
+        self.chat_widget.show_selection_view(SelectionViewParams {
+            view_id: Some(AGENT_PICKER_SHAKE_CONFIRM_VIEW_ID),
+            title: Some(format!("Shake {label} ({})?", mode.as_str())),
+            subtitle: Some(subtitle),
+            items: vec![
+                SelectionItem {
+                    name: format!("Shake {label}"),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(AppEvent::ConfirmShakeAgentThread {
+                            thread_id,
+                            mode,
+                            expected_fingerprint: fingerprint.clone(),
+                        });
+                    })],
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+                SelectionItem {
+                    name: "Cancel".to_string(),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+            ],
+            ..SelectionViewParams::confirmation()
+        });
+    }
+
+    pub(super) async fn confirm_shake_agent_picker_thread(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+        mode: codex_protocol::protocol::ShakeMode,
+        expected_fingerprint: String,
+    ) {
+        let Some(scope_root) = self.current_conversation_root_thread_id() else {
+            return;
+        };
+        if thread_id == scope_root
+            || !self.thread_in_conversation_scope(thread_id, Some(scope_root))
+        {
+            return;
+        }
+        let label = self.thread_label(thread_id);
+        let Some(entry) = self.agents().get(&thread_id) else {
+            self.chat_widget.add_info_message(
+                "Selected subagent is no longer available.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        };
+        if entry.is_closed {
+            self.chat_widget
+                .add_info_message(format!("{label} is already closed."), /*hint*/ None);
+            return;
+        }
+        let is_running = entry.is_running;
+        match app_server
+            .thread_shake_start(thread_id, mode, expected_fingerprint)
+            .await
+        {
+            Ok(()) => {
+                let message = if is_running {
+                    format!(
+                        "Queued shake ({}) for {label} at its next safe boundary.",
+                        mode.as_str()
+                    )
+                } else {
+                    format!("Started shake ({}) for {label}.", mode.as_str())
+                };
+                self.chat_widget.add_info_message(message, /*hint*/ None);
+                self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
+            }
+            Err(error) => {
+                self.chat_widget
+                    .add_error_message(format!("Failed to shake {label}: {error:#}"));
+                self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
+            }
         }
     }
 
@@ -494,5 +694,16 @@ impl App {
         {
             self.refresh_agent_picker_threads(app_server, primary_thread_id);
         }
+    }
+}
+
+fn format_compact_shake_tokens(tokens: i64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else {
+        format!(
+            "{}k",
+            codex_protocol::num_format::format_with_separators((tokens + 500) / 1_000)
+        )
     }
 }

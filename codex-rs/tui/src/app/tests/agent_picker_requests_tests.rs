@@ -994,3 +994,127 @@ async fn close_agent_confirms_active_subtree_and_closes_idle_immediately() -> Re
     proxy.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_picker_compact_and_shake_dispatch_maintenance_rpcs_with_truthful_feedback()
+-> Result<()> {
+    let (mut app, mut rx, _op_rx) = make_test_app_with_channels().await;
+    let codex_home = tempdir()?;
+    app.config.codex_home = codex_home.path().to_path_buf().abs();
+    app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
+    let (mut app_server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.start_fresh_session(
+        &mut tui,
+        &mut app_server,
+        FreshSessionStart::PreserveCurrentView(None),
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    let root = app.chat_widget.thread_id().expect("root thread started");
+    app.bind_task_root(root);
+
+    let child = ThreadId::from_string(
+        &create_fake_parented_rollout_with_source(
+            &app.config.codex_home,
+            "2026-10-03T04-00-00",
+            "2026-10-03T04:00:00Z",
+            "worker",
+            Some(&app.config.model_provider_id),
+            /*git_info*/ None,
+            RolloutSessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: root,
+                depth: 1,
+                agent_path: Some(codex_protocol::AgentPath::try_from("/root/worker").unwrap()),
+                agent_nickname: Some("Worker".into()),
+                agent_role: Some("worker".into()),
+            }),
+            root.into(),
+            root,
+        )
+        .expect("child rollout"),
+    )
+    .expect("child thread id");
+
+    app_server
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            child,
+            app.resume_model_settings(&app.config),
+        )
+        .await?;
+    app.upsert_agent_picker_thread(
+        child,
+        Some("Worker".into()),
+        Some("worker".into()),
+        /*is_closed*/ false,
+    );
+    app.agents_mut().set_parent_thread(child, root);
+    while rx.try_recv().is_ok() {}
+
+    // 1. Shake dispatches `thread/shake/preview` using the `/shake` default `elide` mode.
+    Box::pin(app.handle_event(&mut tui, &mut app_server, AppEvent::ShakeAgentThread(child)))
+        .await?;
+    assert_eq!(
+        recorded_params(&requests, "thread/shake/preview"),
+        vec![serde_json::json!({
+            "threadId": child.to_string(),
+            "mode": "elide",
+        })]
+    );
+
+    // 2. Confirmed Shake dispatches `thread/shake/start` with mode and expectedFingerprint.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::ConfirmShakeAgentThread {
+            thread_id: child,
+            mode: codex_protocol::protocol::ShakeMode::Elide,
+            expected_fingerprint: "deadbeef".to_string(),
+        },
+    ))
+    .await?;
+    assert_eq!(
+        recorded_params(&requests, "thread/shake/start"),
+        vec![serde_json::json!({
+            "threadId": child.to_string(),
+            "mode": "elide",
+            "expectedFingerprint": "deadbeef",
+        })]
+    );
+
+    // 3. Compact dispatches `thread/compact/start` for the selected child (never root).
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CompactAgentThread(root),
+    ))
+    .await?;
+    assert!(
+        recorded_params(&requests, "thread/compact/start").is_empty(),
+        "root row must not dispatch subagent compact"
+    );
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CompactAgentThread(child),
+    ))
+    .await?;
+    assert_eq!(
+        recorded_params(&requests, "thread/compact/start"),
+        vec![serde_json::json!({
+            "threadId": child.to_string(),
+        })]
+    );
+
+    app_server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}

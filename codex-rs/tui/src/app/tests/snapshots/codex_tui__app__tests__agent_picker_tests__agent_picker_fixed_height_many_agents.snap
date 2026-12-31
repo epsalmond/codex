@@ -12,7 +12,6 @@ expression: "snapshot.expect(\"snapshot captured\")"
 
 
 
-
   Subagents
   Select an agent to watch. ⌥← previous, ⌥→ next.
 
@@ -33,4 +32,5 @@ expression: "snapshot.expect(\"snapshot captured\")"
     • agent-job -- cargo test -p crate-29-2 · finished, awaiting delivery
     • agent-job -- cargo test -p crate-29-3 · finished, awaiting delivery
     … +8 more jobs
-  enter select · / search · x close agent · c close idle · q hide inactive locally · esc back
+  enter select · / search · m compact · h shake · x close agent · c close idle · q hide inactive
+  locally · esc back

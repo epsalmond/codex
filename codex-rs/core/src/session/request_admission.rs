@@ -14,6 +14,12 @@ use codex_protocol::protocol::SessionSource;
 use tokio_util::sync::CancellationToken;
 
 use super::context_reduction_telemetry::PreparedContext;
+use super::explicit_maintenance::ExplicitMaintenanceHandle;
+use super::explicit_maintenance::ExplicitMaintenanceOp;
+use super::explicit_maintenance::ExplicitMaintenanceStatus;
+use super::explicit_maintenance::shake_outcome_status_and_summary;
+use super::handlers::ShakeTrigger;
+use super::handlers::apply_shake;
 use super::mid_turn_reduction::record_reduction;
 use super::session::Session;
 use super::step_context::StepContext;
@@ -22,6 +28,7 @@ use super::turn::run_inline_compact;
 use crate::agent::types::ContextReductionOutcome;
 use crate::client::ModelClientSession;
 use crate::compact_invocation::CompactionInvocation;
+use crate::shake::ShakeOutcome;
 
 /// A bounded marker based on post-reduction content, rather than turn IDs or generations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +48,14 @@ pub(super) enum Admission {
 pub(super) struct ChildRequestAdmission {
     attempt: Option<ReductionAttempt>,
     default_shake_checked: bool,
+    pending_explicit: Option<PendingExplicitMeasurement>,
+}
+
+struct PendingExplicitMeasurement {
+    handle: ExplicitMaintenanceHandle,
+    before_tokens: i64,
+    outcome: ContextReductionOutcome,
+    summary: String,
 }
 
 pub(crate) struct ReductionAttempt {
@@ -49,6 +64,33 @@ pub(crate) struct ReductionAttempt {
 }
 
 impl ChildRequestAdmission {
+    pub(super) async fn finalize_aborted_explicit(
+        &mut self,
+        sess: &Arc<Session>,
+        err: &codex_protocol::error::CodexErr,
+    ) {
+        let Some(pending) = self.pending_explicit.take() else {
+            return;
+        };
+        super::mid_turn_reduction::record_reduction_error(sess, pending.before_tokens, err).await;
+        let status = if crate::tasks::ends_turn_as_interrupted(err) {
+            ExplicitMaintenanceStatus::Cancelled
+        } else {
+            ExplicitMaintenanceStatus::Failed
+        };
+        pending
+            .handle
+            .finish(
+                sess,
+                status,
+                Some(pending.before_tokens),
+                /*tokens_after*/ None,
+                Some(format!("Context rebuild failed after maintenance: {err}")),
+                /*clear_in_flight*/ true,
+            )
+            .await;
+    }
+
     // Returning to run_turn would drop the Code Mode dispatcher and attachment retention map.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn check(
@@ -68,6 +110,24 @@ impl ChildRequestAdmission {
         }
         if cancellation.is_cancelled() {
             let err = codex_protocol::error::CodexErr::TurnAborted;
+            self.finalize_aborted_explicit(sess, &err).await;
+            if let Some(request) = sess
+                .claim_pending_explicit_maintenance_for_turn(&turn.sub_id)
+                .await
+            {
+                super::mid_turn_reduction::record_reduction_error(sess, context.active, &err).await;
+                request
+                    .handle
+                    .finish(
+                        sess,
+                        ExplicitMaintenanceStatus::Cancelled,
+                        Some(context.active),
+                        /*tokens_after*/ None,
+                        Some("Turn was cancelled before maintenance ran.".to_string()),
+                        /*clear_in_flight*/ true,
+                    )
+                    .await;
+            }
             if let Some(attempt) = self.attempt.take() {
                 super::mid_turn_reduction::record_reduction_error(
                     sess,
@@ -77,6 +137,172 @@ impl ChildRequestAdmission {
                 .await;
             }
             return Err(err);
+        }
+        if let Some(pending) = self.pending_explicit.take() {
+            record_reduction(sess, pending.outcome, pending.before_tokens, context.active).await;
+            pending
+                .handle
+                .finish(
+                    sess,
+                    ExplicitMaintenanceStatus::Applied,
+                    Some(pending.before_tokens),
+                    Some(context.active),
+                    Some(pending.summary),
+                    /*clear_in_flight*/ true,
+                )
+                .await;
+        }
+        if let Some(request) = sess
+            .claim_pending_explicit_maintenance_for_turn(&turn.sub_id)
+            .await
+        {
+            match request.op {
+                ExplicitMaintenanceOp::Shake {
+                    mode,
+                    expected_fingerprint,
+                } => {
+                    let history_before = sess.clone_history().await;
+                    let outcome =
+                        apply_shake(sess, turn, mode, expected_fingerprint, ShakeTrigger::Manual)
+                            .await;
+                    match &outcome {
+                        ShakeOutcome::Applied(result) => {
+                            sess.state.lock().await.insufficient_child_context = None;
+                            self.pending_explicit = Some(PendingExplicitMeasurement {
+                                handle: request.handle,
+                                before_tokens: context.active,
+                                outcome: ContextReductionOutcome::Shaken,
+                                summary: result.summary_line(mode),
+                            });
+                            return Ok(Admission::Rebuild);
+                        }
+                        ShakeOutcome::Noop => {
+                            request
+                                .handle
+                                .finish(
+                                    sess,
+                                    ExplicitMaintenanceStatus::Noop,
+                                    Some(context.active),
+                                    Some(context.active),
+                                    Some("Nothing to shake.".to_string()),
+                                    /*clear_in_flight*/ true,
+                                )
+                                .await;
+                            if sess.clone_history().await.shake_history_state()
+                                != history_before.shake_history_state()
+                            {
+                                return Ok(Admission::Rebuild);
+                            }
+                        }
+                        ShakeOutcome::Skipped(_) | ShakeOutcome::Stale => {
+                            let (status, summary) =
+                                shake_outcome_status_and_summary(mode, &outcome);
+                            request
+                                .handle
+                                .finish(
+                                    sess,
+                                    status,
+                                    Some(context.active),
+                                    /*tokens_after*/ None,
+                                    Some(summary),
+                                    /*clear_in_flight*/ true,
+                                )
+                                .await;
+                        }
+                        ShakeOutcome::Failed(_) => {
+                            let (status, summary) =
+                                shake_outcome_status_and_summary(mode, &outcome);
+                            let err =
+                                codex_protocol::error::CodexErr::InvalidRequest(summary.clone());
+                            super::mid_turn_reduction::record_reduction_error(
+                                sess,
+                                context.active,
+                                &err,
+                            )
+                            .await;
+                            request
+                                .handle
+                                .finish(
+                                    sess,
+                                    status,
+                                    Some(context.active),
+                                    /*tokens_after*/ None,
+                                    Some(summary),
+                                    /*clear_in_flight*/ true,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                ExplicitMaintenanceOp::Compact => {
+                    let compact = run_inline_compact(
+                        sess,
+                        Arc::clone(step),
+                        Arc::clone(step),
+                        client,
+                        CompactionInvocation::manual(CompactionPhase::MidTurn),
+                        /*candidate*/ None,
+                        crate::compact_remote_v2::CompactionFallback::Foreground,
+                    )
+                    .or_cancel(cancellation)
+                    .await
+                    .unwrap_or(Err(codex_protocol::error::CodexErr::TurnAborted));
+                    match compact {
+                        Ok(true) => {
+                            sess.state.lock().await.insufficient_child_context = None;
+                            self.pending_explicit = Some(PendingExplicitMeasurement {
+                                handle: request.handle,
+                                before_tokens: context.active,
+                                outcome: ContextReductionOutcome::Compacted,
+                                summary: "Compacted context.".to_string(),
+                            });
+                            return Ok(Admission::Rebuild);
+                        }
+                        Ok(false) => {
+                            request
+                                .handle
+                                .finish(
+                                    sess,
+                                    ExplicitMaintenanceStatus::Skipped,
+                                    Some(context.active),
+                                    /*tokens_after*/ None,
+                                    Some("Compaction was skipped for this thread.".to_string()),
+                                    /*clear_in_flight*/ true,
+                                )
+                                .await;
+                        }
+                        Err(err) => {
+                            super::mid_turn_reduction::record_reduction_error(
+                                sess,
+                                context.active,
+                                &err,
+                            )
+                            .await;
+                            let interrupted = crate::tasks::ends_turn_as_interrupted(&err)
+                                || cancellation.is_cancelled();
+                            let status = if interrupted {
+                                ExplicitMaintenanceStatus::Cancelled
+                            } else {
+                                ExplicitMaintenanceStatus::Failed
+                            };
+                            request
+                                .handle
+                                .finish(
+                                    sess,
+                                    status,
+                                    Some(context.active),
+                                    /*tokens_after*/ None,
+                                    Some(format!("Compaction failed: {err}")),
+                                    /*clear_in_flight*/ true,
+                                )
+                                .await;
+                            if interrupted {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Consumed by the first admission after the compaction, whether or not it applies.
         let budget_compacted = crate::guardian::is_basic_session_source(&turn.session_source)

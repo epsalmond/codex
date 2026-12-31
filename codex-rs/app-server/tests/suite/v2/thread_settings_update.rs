@@ -1436,7 +1436,7 @@ async fn operator_v2_rpc_manages_loaded_v2_child_context_settings_while_blocking
         assert_eq!(err.error.message, DIRECT_INPUT_ERROR);
     }
 
-    // Ordinary direct user input, revert/rollback, and manual shake preview remain blocked.
+    // Ordinary direct user input and revert/rollback remain blocked on V2 children.
     let turn_req = mcp
         .send_turn_start_request(TurnStartParams {
             thread_id: child_thread_id.clone(),
@@ -1472,22 +1472,17 @@ async fn operator_v2_rpc_manages_loaded_v2_child_context_settings_while_blocking
     assert_eq!(revert_err.error.code, INVALID_REQUEST_ERROR_CODE);
     assert_eq!(revert_err.error.message, DIRECT_INPUT_ERROR);
 
-    let shake_req = mcp
-        .send_raw_request(
-            "thread/shake/preview",
-            Some(serde_json::to_value(ThreadShakePreviewParams {
+    // Read-only shake preview is admitted on the narrow maintenance route with zero model calls.
+    let shake_preview: codex_app_server_protocol::ThreadShakePreviewResponse = mcp
+        .request(|request_id| ClientRequest::ThreadShakePreview {
+            request_id,
+            params: ThreadShakePreviewParams {
                 thread_id: child_thread_id.clone(),
                 mode: "elide".to_string(),
-            })?),
-        )
+            },
+        })
         .await?;
-    let shake_err = timeout(
-        DEFAULT_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(shake_req)),
-    )
-    .await??;
-    assert_eq!(shake_err.error.code, INVALID_REQUEST_ERROR_CODE);
-    assert_eq!(shake_err.error.message, DIRECT_INPUT_ERROR);
+    assert!(!shake_preview.preview.fingerprint.is_empty());
 
     // Narrow reset succeeds and restores the child's inherited 120k baseline.
     send_thread_settings_update(

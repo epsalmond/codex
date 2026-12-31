@@ -4215,6 +4215,8 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
             "list_agent_models",
             "agents",
             "close_agents",
+            "shake_agent",
+            "compact_agent",
             // Hosted Responses tool.
             "web_search",
         ]
@@ -4680,6 +4682,8 @@ async fn hosted_web_search_and_standalone_image_generation_follow_runtime_gates(
             "list_agent_models",
             MULTI_AGENT_V2_NAMESPACE,
             "close_agents",
+            "shake_agent",
+            "compact_agent",
             // Hosted Responses tools.
             "web_search",
         ]

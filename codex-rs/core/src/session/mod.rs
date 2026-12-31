@@ -266,6 +266,7 @@ pub(crate) use file_audio::FileAudioDurations;
 mod approved_plan;
 mod code_mode_warning;
 mod context_reduction_telemetry;
+pub(crate) mod explicit_maintenance;
 mod request_admission;
 pub(crate) use request_admission::InsufficientContext;
 pub(crate) use request_admission::ReductionAttempt;
@@ -3494,6 +3495,15 @@ impl Session {
                 .terminal_wake_assignment_for_turn(self.thread_id, &turn_context.sub_id)
                 .is_some();
         if !is_final(&status) && !interrupted_wake_attempt {
+            return;
+        }
+        // Standalone explicit maintenance never publishes a terminal child assignment report,
+        // regardless of whether it succeeded, errored, or was interrupted.
+        if turn_context
+            .extension_data
+            .get::<explicit_maintenance::ExplicitMaintenanceTurn>()
+            .is_some()
+        {
             return;
         }
         // A standalone compaction completes a turn without answering the parent.

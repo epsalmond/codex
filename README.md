@@ -175,11 +175,15 @@ push build.
   multi-agent collaboration enabled) inspect and tune its own — or a loaded
   direct/transitive open descendant's (via optional `target`) — automatic
   Shake, compaction, post-turn compaction, and child-reduction thresholds via
-  `get_context_settings` and `update_context_settings`, and let operator v2
-  clients read and update loaded multi-agent v2 sub-agent context settings,
-  applying at the next uncaptured request boundary without launching a model
-  or running maintenance. See
-  [thread context selections](codex-rs/docs/shake.md#thread-context-selections).
+  `get_context_settings` and `update_context_settings`, let parents trigger
+  safe-boundary Shake (`shake_agent`, with optional read-only `preview: true`)
+  and compaction (`compact_agent`) on loaded open descendants without
+  interrupting active work (delivering correlated results via queue-only
+  inter-agent messages), and let operators trigger child maintenance from v2
+  RPCs or the `/subagents` picker (`m` compact, `h` shake, rebindable under
+  `[tui.keymap.subagents]`). See
+  [thread context selections](codex-rs/docs/shake.md#thread-context-selections)
+  and [explicit child Shake and Compact](codex-rs/docs/shake.md#explicit-child-shake-and-compact).
 - **Wake mode** lets an agent wait for its subagents without polling: each
   child report starts a new turn on its parent. This covers interactive roots,
   `codex-shake exec` roots, and MultiAgentV2 child agents at every depth; exec

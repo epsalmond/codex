@@ -474,8 +474,12 @@ impl Session {
                 .await;
         }
 
+        let is_explicit_maintenance = turn_context
+            .extension_data
+            .get::<crate::session::explicit_maintenance::ExplicitMaintenanceTurn>()
+            .is_some();
         let host_admission = self.host_turn_admission();
-        let agent_execution_guard = if host_admission.is_none() {
+        let agent_execution_guard = if host_admission.is_none() && !is_explicit_maintenance {
             self.services
                 .agent_control
                 .admit_turn(
@@ -500,7 +504,9 @@ impl Session {
         }
         let turn_state = Arc::clone(&reservation.turn_state);
         let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
-        let mail_start_options = if hosted {
+        let mail_start_options = if is_explicit_maintenance {
+            TurnStartOptions::default()
+        } else if hosted {
             let (_, options, _) = self.input_queue.preview_deliverable_mail().await;
             if reservation.mail_start_options.parent_turn_id.is_some()
                 || reservation.mail_start_options.root_turn_id.is_some()
@@ -595,7 +601,7 @@ impl Session {
             })
             .map(|reporting| reporting.handoffs.token());
         debug_assert!(turn.task.is_none());
-        if !hosted {
+        if !hosted && !is_explicit_maintenance {
             self.input_queue
                 .attach_mailbox_at_task_registration(turn)
                 .await;
@@ -609,7 +615,7 @@ impl Session {
         .await;
         self.bind_realtime_handoffs_to_turn(&input, &turn_context.sub_id)
             .await;
-        if hosted {
+        if hosted && !is_explicit_maintenance {
             // A replacement, shutdown, or cancelled start can still recover queued mail
             // until this point. Removing it and installing the task have no intervening await.
             self.input_queue
@@ -743,6 +749,11 @@ impl Session {
         reservation: &TurnReservation,
         input: Vec<TurnInput>,
     ) -> TaskStartOutcome {
+        self.cancel_pending_explicit_maintenance_for_turn(
+            &turn_context.sub_id,
+            "Reserved turn did not start before maintenance ran.",
+        )
+        .await;
         self.requeue_reserved_mail(reservation).await;
         self.abandon_root_turn_lifecycle(&turn_context.sub_id);
         if reservation.return_input_if_lost {
@@ -1206,6 +1217,12 @@ impl Session {
         let mut aborted_turn = false;
         let mut active_turn_to_clear = None;
         if let Some(mut active_turn) = active {
+            let aborted_turn_id = active_turn
+                .task
+                .as_ref()
+                .map(|task| task.turn_context.sub_id.clone())
+                .or_else(|| active_turn.turn_id.clone())
+                .or_else(|| active_turn.reserved_turn_id.clone());
             let task = active_turn.task.take();
             aborted_turn = task.is_some();
             if let Some(task) = task {
@@ -1216,6 +1233,13 @@ impl Session {
                     /*error*/ None,
                     /*record_interrupted_turn_marker*/ true,
                     std::future::ready(()),
+                )
+                .await;
+            }
+            if let Some(turn_id) = aborted_turn_id.as_deref() {
+                self.cancel_pending_explicit_maintenance_for_turn(
+                    turn_id,
+                    "Target turn was interrupted before maintenance ran.",
                 )
                 .await;
             }
@@ -1324,6 +1348,12 @@ impl Session {
         record_interrupted_turn_marker: bool,
         publication: impl Future<Output = ()>,
     ) {
+        let aborted_turn_id = active_turn
+            .task
+            .as_ref()
+            .map(|task| task.turn_context.sub_id.clone())
+            .or_else(|| active_turn.turn_id.clone())
+            .or_else(|| active_turn.reserved_turn_id.clone());
         let task = active_turn.task.take();
         if let Some(task) = task {
             self.handle_task_abort(
@@ -1337,6 +1367,13 @@ impl Session {
             .await;
         } else {
             publication.await;
+        }
+        if let Some(turn_id) = aborted_turn_id.as_deref() {
+            self.cancel_pending_explicit_maintenance_for_turn(
+                turn_id,
+                "Target turn was interrupted before maintenance ran.",
+            )
+            .await;
         }
         // Let interrupted tasks observe cancellation before dropping pending approvals, or an
         // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
@@ -1786,7 +1823,18 @@ impl Session {
             self.send_event(turn_context.as_ref(), event.clone()).await;
         }
 
-        let cleared_active_turn = self.clear_taskless_turn(&turn_state).await;
+        let close_after_final = turn_context
+            .extension_data
+            .get::<crate::session::typed_reports::CloseAfterFinalReport>()
+            .is_some()
+            && self.input_queue.trigger_turn_mailbox_count().await == 0;
+        let (cleared_active_turn, maintenance_handoff) = self
+            .clear_taskless_turn_or_handoff_maintenance(
+                turn_context.as_ref(),
+                &turn_state,
+                stopped || sampling_interrupted || close_after_final,
+            )
+            .await;
         drop(slot_released);
         if private_guardian_completion {
             // The parent can request another review as soon as it receives this event.
@@ -1807,15 +1855,13 @@ impl Session {
             warn!("failed to flush rollout after emitting terminal turn event: {err}");
         }
         crate::thread_manager::FiniteWorkHold::release_turn(&turn_context);
+        if let Some(handoff) = maintenance_handoff {
+            self.launch_handed_off_idle_maintenance(handoff).await;
+        }
         if cleared_active_turn && !sampling_interrupted {
             if stopped {
                 self.maybe_start_turn_after_stop().await;
-            } else if turn_context
-                .extension_data
-                .get::<crate::session::typed_reports::CloseAfterFinalReport>()
-                .is_some()
-                && self.input_queue.trigger_turn_mailbox_count().await == 0
-            {
+            } else if close_after_final {
                 // A follow-up queued before the final report keeps the agent for one more turn.
                 self.close_after_final_report();
             } else {
