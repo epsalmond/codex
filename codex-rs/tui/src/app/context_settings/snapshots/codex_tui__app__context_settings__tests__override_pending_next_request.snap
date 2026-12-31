@@ -1,0 +1,27 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&view, 120)"
+---
+
+  Context settings
+  Set compaction scope to Body after prefix · pending next uncaptured request (rev 2, in-flight rev 1)
+  Timing: pending next uncaptured request (published rev 2, in-flight rev 1 keeps prior settings)
+  Model: gpt-5.6-sol (openai) · window 272K raw / 258K usable
+  Limits: Shake 50% (136K raw) · Compact 180K (body after prefix) · Usable admission 258K
+  Child defaults: 272K for spawned descendants (does not cap root)
+  Captured usage: 80K · usage + estimate · gpt-5.6-sol · observed 15s ago · provider 20s ago · watermark 42 items
+  sealed · last shaken 170K→80K (2m ago)
+
+  1. Auto-shake threshold       50% (override)                Override (baseline 160K) · Raw-window auto-shake trigger …
+  2. Auto-shake cold resume     On (default)                  Shake once after prompt-cache TTL expires (suppressed whe…
+  3. Auto-shake min elidable    30% (default)                 Minimum removable context share (0–100%) to auto-shake
+  4. Auto-shake min savings     4K (default)                  Minimum freed tokens (≥ 0) required to auto-shake
+  5. Compaction threshold       180K (override)               Override (baseline Model default) · Automatic compaction …
+› 6. Compaction scope           Body after prefix (override)  Override (baseline Total) · Count full prompt (Total) or …
+  7. Post-turn compaction       75% (override)                Override (baseline Off (0%)) · Compact after turn complet…
+  8. Child reduction cap        On (default)                  Default reduction cap for spawned descendants (does not c…
+  9. Child reduction threshold  272K (default)                Default token cap inherited by new descendants (does not …
+      Reset to defaults         4 overrides                   Clear this thread's overrides and restore configured or i…
+
+  Tunes future requests only; does not run /shake or /compact or rewrite config.toml.
+  enter select · esc back

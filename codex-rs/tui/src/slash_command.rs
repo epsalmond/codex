@@ -40,6 +40,7 @@ pub enum SlashCommand {
     Init,
     Compact,
     Shake,
+    Context,
     Config,
     Recap,
     Plan,
@@ -104,6 +105,9 @@ impl SlashCommand {
             SlashCommand::Compact => "summarize conversation to prevent hitting the context limit",
             SlashCommand::Shake => {
                 "reclaim context by eliding tool outputs, images, or thinking blocks"
+            }
+            SlashCommand::Context => {
+                "inspect and tune automatic context, Shake, and compaction settings"
             }
             SlashCommand::Recap => "summarize the current conversation now",
             SlashCommand::Review => "review my current changes and find issues",
@@ -225,6 +229,7 @@ impl SlashCommand {
                 | SlashCommand::Diff
                 | SlashCommand::Mention
                 | SlashCommand::Status
+                | SlashCommand::Context
                 | SlashCommand::Daemon
                 | SlashCommand::Rc
                 | SlashCommand::Warnings
@@ -340,7 +345,10 @@ impl SlashCommand {
             SlashCommand::TestApproval => true,
             SlashCommand::Dot => true,
             SlashCommand::Agents | SlashCommand::MultiAgents => true,
-            SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => true,
+            SlashCommand::Config
+            | SlashCommand::Context
+            | SlashCommand::Theme
+            | SlashCommand::Pets => true,
         }
     }
 
@@ -396,6 +404,15 @@ mod tests {
         assert!(SlashCommand::Raw.available_in_side_conversation());
         assert!(SlashCommand::Raw.supports_inline_args());
         assert!(SlashCommand::App.available_during_task());
+    }
+
+    #[test]
+    fn context_command_is_available_during_task_and_side_conversations() {
+        assert_eq!(SlashCommand::Context.command(), "context");
+        assert_eq!(SlashCommand::from_str("context"), Ok(SlashCommand::Context));
+        assert!(SlashCommand::Context.available_during_task());
+        assert!(SlashCommand::Context.available_in_side_conversation());
+        assert!(!SlashCommand::Context.supports_inline_args());
     }
 
     #[test]

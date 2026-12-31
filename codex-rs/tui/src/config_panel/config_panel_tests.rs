@@ -30,6 +30,7 @@ const STATUS: ConfigPanelStatus = ConfigPanelStatus {
     right_click_paste: Ok(false),
     custom_notification_filters: false,
     reasoning_summary: Ok(None),
+    context_settings_available: true,
 };
 
 fn panel() -> (ConfigPanel, UnboundedReceiver<AppEvent>) {
@@ -619,4 +620,31 @@ fn editor_handoff_blocks_input_until_acknowledged() {
         rx.try_recv().expect("reopened editor event"),
         AppEvent::OpenConfigEditor(handoff) if handoff.editor == ConfigEditor::TerminalTitle
     ));
+}
+
+#[test]
+fn context_settings_entry_opens_when_available_and_disables_when_unavailable() {
+    let (mut panel, mut rx) = panel();
+    panel.handle_key_event(KeyCode::Char('/').into());
+    assert!(panel.handle_paste("context settings".to_string()));
+    panel.handle_key_event(KeyCode::Enter.into());
+    assert!(matches!(
+        rx.try_recv().expect("open context settings editor"),
+        AppEvent::OpenConfigEditor(handoff) if handoff.editor == ConfigEditor::ContextSettings
+    ));
+
+    let (tx, mut rx) = unbounded_channel();
+    let mut unavailable = ConfigPanel::new(
+        &Tui::default(),
+        AppEventSender::new(tx),
+        RuntimeKeymap::default_list(),
+        ConfigPanelStatus {
+            context_settings_available: false,
+            ..STATUS
+        },
+    );
+    unavailable.handle_key_event(KeyCode::Char('/').into());
+    assert!(unavailable.handle_paste("context settings".to_string()));
+    unavailable.handle_key_event(KeyCode::Enter.into());
+    assert!(rx.try_recv().is_err());
 }

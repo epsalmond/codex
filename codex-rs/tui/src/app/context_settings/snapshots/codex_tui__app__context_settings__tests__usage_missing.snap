@@ -1,0 +1,25 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&view, 120)"
+---
+
+  Context settings
+  Timing: rev 0 (no request captured yet) · edits apply at next uncaptured request
+  Model: gpt-5.6-sol (openai) · window 272K raw / 258K usable
+  Limits: Shake 160K (raw) · Compact 245K (total) · Usable admission 258K
+  Child defaults: 272K for spawned descendants (does not cap root)
+  Captured usage: none (no request captured yet; inspecting does not run a model)
+
+› 1. Auto-shake threshold       160K (default)      Raw-window auto-shake trigger before compaction
+  2. Auto-shake cold resume     On (default)        Shake once after prompt-cache TTL expires (suppressed when threshol…
+  3. Auto-shake min elidable    30% (default)       Minimum removable context share (0–100%) to auto-shake
+  4. Auto-shake min savings     4K (default)        Minimum freed tokens (≥ 0) required to auto-shake
+  5. Compaction threshold       Model default       Automatic compaction limit (no Off; 90% cap in Total scope)
+  6. Compaction scope           Total (default)     Count full prompt (Total) or body after prefix (distinct from usabl…
+  7. Post-turn compaction       Off (0%) (default)  Compact after turn completion at % of usable model window (0 = off)
+  8. Child reduction cap        On (default)        Default reduction cap for spawned descendants (does not cap root)
+  9. Child reduction threshold  272K (default)      Default token cap inherited by new descendants (does not cap root)
+     Reset to defaults          At baseline         No thread overrides active; already using configured or inherited b…
+
+  Tunes future requests only; does not run /shake or /compact or rewrite config.toml.
+  enter select · esc back

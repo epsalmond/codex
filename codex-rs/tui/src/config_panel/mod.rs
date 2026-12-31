@@ -63,6 +63,7 @@ pub(crate) enum ConfigEditor {
     Keyboard,
     ModelProviders,
     ReasoningSummary,
+    ContextSettings,
     MouseScrollSpeed,
     SessionPickerLayout,
     ResumeDirectory,
@@ -96,6 +97,7 @@ pub(crate) struct ConfigPanelStatus {
     pub(crate) right_click_paste: Result<bool, &'static str>,
     pub(crate) custom_notification_filters: bool,
     pub(crate) reasoning_summary: Result<Option<ReasoningSummary>, &'static str>,
+    pub(crate) context_settings_available: bool,
 }
 
 /// State shared by the panel that queued an editor and the event that will open it.
@@ -162,6 +164,15 @@ impl ConfigEditor {
                 Ok(summary) => reasoning_summary_label(summary).into(),
                 Err(reason) => return ConfigSettingValue::Unavailable { reason },
             },
+            Self::ContextSettings => {
+                if status.context_settings_available {
+                    "Inspect".to_string()
+                } else {
+                    return ConfigSettingValue::Unavailable {
+                        reason: "Open a connected thread to manage context settings",
+                    };
+                }
+            }
             Self::Theme => tui.theme.clone().unwrap_or_else(|| "Automatic".to_string()),
             Self::MouseScrollSpeed => format!("{}×", tui.mouse_scroll_speed.unwrap_or(1.0)),
             Self::SessionPickerLayout => match tui.session_picker_view.unwrap_or_default() {
@@ -452,6 +463,13 @@ fn settings(tui: &Tui, status: ConfigPanelStatus) -> Vec<ConfigSetting> {
             description: "Choose the reasoning summary style for new chats on the connected server",
             keywords: "model thinking concise detailed none auto",
             value: ConfigEditor::ReasoningSummary.value(tui, status),
+        },
+        ConfigSetting {
+            section: ConfigSection::Sessions,
+            label: "Context settings",
+            description: "Inspect and tune automatic Shake, compaction, and child limits for this thread (/context)",
+            keywords: "context shake compaction auto-shake threshold window child subagent /context",
+            value: ConfigEditor::ContextSettings.value(tui, status),
         },
         ConfigSetting {
             section: ConfigSection::TextSelection,

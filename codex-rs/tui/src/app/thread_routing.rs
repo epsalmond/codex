@@ -1397,6 +1397,15 @@ impl App {
         if let ServerNotification::ThreadSettingsUpdated(notification) = &mut notification {
             if focused && self.chat_widget.thread_id() == Some(thread_id) {
                 self.reconcile_model_trial(&mut notification.thread_settings);
+                if notification.thread_settings.context_settings.is_some()
+                    && self
+                        .chat_widget
+                        .active_view_is(super::context_settings::MAIN_VIEW_ID)
+                {
+                    self.app_event_tx.send(AppEvent::ContextSettings(
+                        super::context_settings::Event::RefreshActive { thread_id },
+                    ));
+                }
             }
             self.apply_thread_settings_to_cached_session(thread_id, &notification.thread_settings)
                 .await;
