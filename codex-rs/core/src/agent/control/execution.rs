@@ -88,11 +88,12 @@ impl AgentExecutionLimiter {
     pub(super) fn initialize(&self, max_threads: usize) {
         let max_threads = *self.max_threads.get_or_init(|| max_threads);
         self.permits.get_or_init(|| {
+            let permits = max_threads.min(Semaphore::MAX_PERMITS);
             *self
                 .capacity
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = max_threads;
-            Arc::new(Semaphore::new(max_threads))
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = permits;
+            Arc::new(Semaphore::new(permits))
         });
     }
 

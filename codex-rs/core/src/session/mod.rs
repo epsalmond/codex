@@ -3354,13 +3354,17 @@ impl Session {
             && matches!(&legacy_source, EventMsg::TurnComplete(_)))
         .then_some(AgentStatus::Waiting);
         let has_wake_assignment = turn_context.agent_assignment.get().is_some();
-        if has_wake_assignment {
+        let deferred_host_report = if has_wake_assignment {
             // Publish and enqueue terminal reports before the child status event can release a
             // parent's wait_agent call. The coordinator already classified this turn in
             // tasks/mod.rs, so this cannot report a turn that is still waiting on descendants.
+            // Run any external host reporter callback after the terminal event is delivered so
+            // hosts that wait for `TurnComplete` before releasing the callback cannot deadlock.
             self.maybe_publish_terminal_agent_result(turn_context, &legacy_source)
-                .await;
-        }
+                .await
+        } else {
+            None
+        };
         let timing = &turn_context.turn_timing_state;
         if let Some(matched) =
             timing.match_published_assistant_text(&turn_context.sub_id, &legacy_source)
@@ -3386,9 +3390,14 @@ impl Session {
             ))
             .await;
         }
-        if !has_wake_assignment {
+        let host_report = if has_wake_assignment {
+            deferred_host_report
+        } else {
             self.maybe_publish_terminal_agent_result(turn_context, &legacy_source)
-                .await;
+                .await
+        };
+        if let Some((reporter, outcome)) = host_report {
+            reporter.report(outcome).await;
         }
         self.maybe_mirror_event_text_to_realtime(&legacy_source)
             .await;
@@ -3414,18 +3423,26 @@ impl Session {
         turn_context: &TurnContext,
         msg: &EventMsg,
     ) {
-        self.maybe_publish_terminal_agent_result(turn_context, msg)
-            .await;
+        if let Some((reporter, outcome)) = self
+            .maybe_publish_terminal_agent_result(turn_context, msg)
+            .await
+        {
+            reporter.report(outcome).await;
+        }
     }
 
-    /// Classifies terminal results for native parent delivery and opted-in hosts.
+    /// Classifies terminal results for native parent delivery and returns any opted-in host
+    /// reporter callback to run after the terminal event is delivered.
     async fn maybe_publish_terminal_agent_result(
         &self,
         turn_context: &TurnContext,
         msg: &EventMsg,
-    ) {
+    ) -> Option<(
+        Arc<dyn crate::agent::host::AgentTurnOutcomeReporter>,
+        AgentTurnOutcome,
+    )> {
         if !matches!(msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)) {
-            return;
+            return None;
         }
 
         let notify_native_parent = turn_context.multi_agent_version.uses_v2_runtime()
@@ -3442,9 +3459,10 @@ impl Session {
         let reporter = self
             .outcome_reporting
             .as_ref()
-            .and_then(|reporting| reporting.reporter.as_ref());
+            .and_then(|reporting| reporting.reporter.as_ref())
+            .cloned();
         if !notify_native_parent && reporter.is_none() {
-            return;
+            return None;
         }
 
         let terminal_error_message = {
@@ -3475,10 +3493,7 @@ impl Session {
                     error_info = error.codex_error_info.clone();
                     AgentStatus::Errored(error.message.clone())
                 } else {
-                    let Some(status) = agent_status_from_event(msg) else {
-                        return;
-                    };
-                    status
+                    agent_status_from_event(msg)?
                 }
             }
         };
@@ -3494,7 +3509,7 @@ impl Session {
                 .terminal_wake_assignment_for_turn(self.thread_id, &turn_context.sub_id)
                 .is_some();
         if !is_final(&status) && !interrupted_wake_attempt {
-            return;
+            return None;
         }
         // A standalone compaction completes a turn without answering the parent.
         if matches!(status, AgentStatus::Completed(_))
@@ -3503,7 +3518,7 @@ impl Session {
                 .get::<StandaloneCompaction>()
                 .is_some()
         {
-            return;
+            return None;
         }
 
         let typed_reports = typed_reports::typed_report_agent_path(turn_context).is_some();
@@ -3553,9 +3568,6 @@ impl Session {
         } else {
             Some(outcome)
         };
-        if let Some((reporter, outcome)) = reporter.zip(host_outcome) {
-            reporter.report(outcome).await;
-        }
         // A task agent closes once its final report, explicit or implicit, is accepted, whether
         // or not it reached the parent: an undeliverable report cannot reach it later either.
         if notify_native_parent
@@ -3568,6 +3580,7 @@ impl Session {
                 .extension_data
                 .insert(typed_reports::CloseAfterFinalReport);
         }
+        reporter.zip(host_outcome)
     }
 
     /// Lifetime recorded when this process spawned the agent. An agent restored from disk, as
