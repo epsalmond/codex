@@ -2314,8 +2314,19 @@ async fn includes_user_instructions_message_in_request() {
         "expected permissions message to mention sandbox_mode, got {developer_texts:?}"
     );
 
-    assert_message_role(&request_body["input"][2], "user");
-    let user_context_texts = message_input_texts(&request_body["input"][2]);
+    let input = request_body["input"].as_array().expect("input array");
+    let contextual_user_index = input
+        .iter()
+        .position(|item| item.get("role").and_then(|role| role.as_str()) == Some("user"))
+        .expect("contextual user message");
+    assert!(
+        input[..contextual_user_index]
+            .iter()
+            .all(|item| item.get("role").and_then(|role| role.as_str()) == Some("developer")),
+        "expected only developer prefix messages before contextual user message"
+    );
+    assert_message_role(&input[contextual_user_index], "user");
+    let user_context_texts = message_input_texts(&input[contextual_user_index]);
     assert!(
         user_context_texts
             .iter()
@@ -3545,8 +3556,19 @@ async fn includes_developer_instructions_message_in_request() {
         "expected developer instructions in a developer message, got {developer_texts:?}"
     );
 
-    assert_message_role(&request_body["input"][2], "user");
-    let user_context_texts = message_input_texts(&request_body["input"][2]);
+    let input = request_body["input"].as_array().expect("input array");
+    let contextual_user_index = input
+        .iter()
+        .position(|item| item.get("role").and_then(|role| role.as_str()) == Some("user"))
+        .expect("contextual user message");
+    assert!(
+        input[..contextual_user_index]
+            .iter()
+            .all(|item| item.get("role").and_then(|role| role.as_str()) == Some("developer")),
+        "expected only developer prefix messages before contextual user message"
+    );
+    assert_message_role(&input[contextual_user_index], "user");
+    let user_context_texts = message_input_texts(&input[contextual_user_index]);
     assert!(
         user_context_texts
             .iter()
@@ -3908,8 +3930,22 @@ async fn token_count_includes_rate_limits_snapshot() {
         EventMsg::TokenCount(ev) => ev,
         _ => unreachable!(),
     };
-    // Assert full JSON for the final token count event (usage + rate limits)
-    let final_json = serde_json::to_value(&final_payload).unwrap();
+    // Assert full JSON for the final token count event (usage + rate limits + context usage)
+    let mut final_json = serde_json::to_value(&final_payload).unwrap();
+    let context_usage = final_json
+        .as_object_mut()
+        .expect("token count object")
+        .remove("context_usage")
+        .expect("context_usage field");
+    assert_eq!(context_usage["basis"], json!("usage"));
+    assert_eq!(context_usage["model_window_tokens"], json!(258400));
+    assert!(
+        context_usage["active_tokens"]
+            .as_i64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(context_usage["observed_at"].as_i64().is_some());
+    assert!(context_usage["provider_usage_at"].as_i64().is_some());
     pretty_assertions::assert_eq!(
         final_json,
         json!({
@@ -4055,7 +4091,25 @@ async fn usage_limit_error_emits_rate_limit_event() -> anyhow::Result<()> {
         unreachable!();
     };
 
-    let event_json = serde_json::to_value(&event).expect("serialize token count event");
+    let mut event_json = serde_json::to_value(&event).expect("serialize token count event");
+    let context_usage = event_json
+        .as_object_mut()
+        .expect("token count object")
+        .remove("context_usage")
+        .expect("context_usage field");
+    assert_eq!(context_usage["basis"], json!("estimate"));
+    assert_eq!(context_usage["model_window_tokens"], json!(258400));
+    assert!(
+        context_usage["active_tokens"]
+            .as_i64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(context_usage["observed_at"].as_i64().is_some());
+    assert!(
+        context_usage
+            .get("provider_usage_at")
+            .is_none_or(serde_json::Value::is_null)
+    );
     pretty_assertions::assert_eq!(
         event_json,
         json!({
