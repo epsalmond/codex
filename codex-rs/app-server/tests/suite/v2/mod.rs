@@ -161,6 +161,7 @@ mod thread_agent_close;
 mod thread_agent_message_send;
 mod thread_archive;
 mod thread_attachments;
+mod thread_child_maintenance;
 mod thread_delete;
 mod thread_environments;
 mod thread_fork;

@@ -253,12 +253,33 @@ async fn interrupt_during_extension_setup_preserves_prompt_on_resume() -> Result
         .await?;
     let follow_up = "Just explain the cause";
     resumed.submit_text_turn(follow_up).await?;
-    let messages = response.single_request().message_input_texts("user");
+    let request = response.single_request();
     let expected = [prompt, "<turn_aborted>", follow_up];
-    let history = messages
-        .iter()
-        .filter_map(|text| text.lines().next())
-        .filter(|line| expected.contains(line))
+    // V2 records `<turn_aborted>` as a developer message rather than a contextual user message.
+    let history = request
+        .input()
+        .into_iter()
+        .filter(|item| {
+            matches!(
+                item.get("role").and_then(serde_json::Value::as_str),
+                Some("user" | "developer")
+            )
+        })
+        .flat_map(|item| {
+            item.get("content")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|content| {
+                    content
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|text| text.lines().next().map(str::to_owned))
+        .filter(|line| expected.contains(&line.as_str()))
         .collect::<Vec<_>>();
     assert_eq!(history, expected);
     Ok(())

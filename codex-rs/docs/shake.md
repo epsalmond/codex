@@ -724,8 +724,9 @@ descendant — through the built-in tools (`get_context_settings` and
 disabled. Operator clients share the same backend through app-server v2
 (`thread/contextSettings/read`, `thread/settings/update`'s `contextSettings`
 field, and `ThreadSettings.contextSettings` on `thread/settings/updated`),
-including owner-configured loaded multi-agent v2 sub-agents. The `/context`
-TUI screen (#131) builds on this backend in a later stage. Neither inspection
+including owner-configured loaded multi-agent v2 sub-agents. In the TUI,
+`/context` — also reachable from `/config` → `Sessions` → `Context settings` —
+uses those same v2 RPCs with no separate UI policy store. Neither inspection
 nor tuning launches a model, starts a delegated task/turn, or runs Shake or
 compaction. An accepted write updates only the targeted thread's defaults and
 next uncaptured request boundary without clearing `last_started_turn_id`,
@@ -874,18 +875,118 @@ from subscriptions):
   on `thread/settings/updated` without starting a turn.
 - For multi-agent v2 sub-agents, only narrow context-settings-only
   `thread/settings/update` requests (`contextSettings` alone, with every other
-  override field omitted) and `thread/contextSettings/read` are admitted.
+  override field omitted), `thread/contextSettings/read`, and explicit
+  safe-boundary context maintenance (`thread/shake/preview`,
+  `thread/shake/start`, and `thread/compact/start`) are admitted.
   Ordinary direct user input (`turn/start`, `turn/steer`, queue/goal routes),
-  revert (`thread/revert`), shell execution, manual `/shake` preview/start,
-  and non-context-settings `thread/settings/update` mutations (such as `model`,
-  `cwd`, `sandboxPolicy`, `approvalPolicy`, `permissions`, `environments`, or
-  mixed updates) remain rejected with
-  `direct app-server input is not allowed for multi-agent v2 sub-agents`.
+  revert (`thread/revert`), shell execution, and non-context-settings
+  `thread/settings/update` mutations (such as `model`, `cwd`, `sandboxPolicy`,
+  `approvalPolicy`, `permissions`, `environments`, or mixed updates) remain
+  rejected with `direct app-server input is not allowed for multi-agent v2 sub-agents`.
 - Unloaded multi-agent v2 sub-agents are never silently restored from caller
-  configuration on these routes; both `thread/contextSettings/read` and narrow
-  `thread/settings/update` fail explicitly and instruct the caller to resume
-  the sub-agent through its owning parent first. Closed sub-agents fail as
-  closed.
+  configuration on these routes; context-settings and maintenance RPCs fail
+  explicitly and instruct the caller to resume the sub-agent through its owning
+  parent first. Closed sub-agents fail as closed.
+
+### Explicit child Shake and Compact
+
+Parents and operators can request surgical Shake or context compaction for an
+open, loaded MultiAgentV2 child — including while the child is active — without
+interrupting or replacing its ongoing assignment:
+
+- **Parent-agent tools** (`shake_agent`, `compact_agent`):
+  - `shake_agent` accepts `{"target": "<path-or-id>", "mode": "elide"|"images"|"thinking", "preview": false|true, "expected_fingerprint": "<sha1>"}` (`mode` defaults to `"elide"`).
+  - `compact_agent` accepts `{"target": "<path-or-id>"}`.
+  - Caller identity is derived strictly from the trusted `ToolInvocation.session`,
+    and `target` is verified via `codex-rs/core/src/agent/control/ancestry.rs`
+    (same-runtime direct/transitive open descendant only; self, siblings,
+    ancestors, unrelated trees, closed agents, and unloaded agents are rejected
+    without reloading).
+  - When `preview: true`, `shake_agent` measures a copy of the child's current
+    history with no artifact writes or model requests and returns a fingerprint
+    that can be passed as `expected_fingerprint` on confirmation.
+  - Non-preview calls return synchronously with `{request_id, target, operation, mode?, accepted: true, state: "queued_for_active_turn"|"admitted_idle", note}` without waiting on the child.
+  - Later completion is delivered back to the parent as a bounded correlated
+    `context_maintenance_result` JSON payload over the existing attributed
+    queue-only inter-agent path (`trigger_turn: false`, `AgentCommunicationKind::Message`),
+    separate from terminal assignment/report publication and without creating an
+    implicit new task or polling loop. If the parent is closed or delivery is
+    unavailable, mailbox/session lifecycle drops delivery cleanly with no durable
+    operation ledger.
+- **Operator v2 RPCs and `/subagents` picker**:
+  - `thread/shake/preview`, `thread/shake/start`, and `thread/compact/start`
+    route MultiAgentV2 sub-agents through the same safe-boundary backend while
+    keeping direct user input, revert, shell, and non-context settings blocked.
+  - In the TUI `/subagents` picker, `m` triggers `compact` and `h` previews and
+    confirms `shake` (using `/shake`'s default `elide` mode and preview
+    fingerprint) for the selected open subagent, rebindable under
+    `[tui.keymap.subagents]`. API success reports queued/started state rather
+    than claiming immediate completion.
+- **Safe-boundary timing, preservation, and truthful outcomes**:
+  - Active children consume queued maintenance inside `run_sampling_request`
+    (`ChildRequestAdmission`) before the next provider request — rebuilding the
+    prompt and sealed `ShakeRequestGuard` in place while retaining the running
+    Code Mode worker, `executed_tool_calls`, MCP bindings, `TurnContext`,
+    assignment identity, parent/root attribution, queued input, tool outputs,
+    and selected settings — or at the final-response / turn-end safe boundary if
+    no follow-up sample occurs.
+  - Manual Shake invokes `apply_shake` with the requested mode and
+    `MANUAL_PROTECT_TOKENS` even below automatic thresholds; explicit Compact
+    invokes `run_inline_compact` (local, remote v2, or token-budget) with
+    `CompactionTrigger::Manual` and `CompactionReason::UserRequested`.
+  - If a request arrives while a turn is finishing, turn completion hands off
+    atomically into an isolated idle maintenance task before any new assignment
+    can start; maintenance never silently targets a different future assignment.
+  - Idle maintenance reserves `active_turn` atomically without `spawn_task`,
+    leaves queued mailbox messages untouched, skips subagent slot blocking, and
+    never publishes a terminal child assignment report on any outcome.
+  - Capacity is bounded to one pending or in-flight explicit maintenance request
+    per target (duplicate/concurrent requests are rejected). Results report
+    exact status (`applied`, `noop`, `skipped`, `stale`, `cancelled`, `failed`)
+    and leave `tokens_after: null` whenever reduction did not produce a
+    trustworthy post-size; existing automatic context-limit admission remains
+    the safeguard.
+
+### Interactive `/context` inspector and `/config` entry
+
+Run `/context` directly (available while idle, during an active turn, in side
+conversations, and while viewing a spawned child thread) or open `/config` →
+`Sessions` → `Context settings` to inspect and edit the currently displayed
+thread through `thread/contextSettings/read` and narrow
+`thread/settings/update` (`contextSettings` only):
+
+- **Policy, window basis, and timing:** displays the selected model/provider,
+  resolved raw window versus usable model window, effective auto-Shake
+  threshold (raw window), compaction threshold and scope (`Total` versus
+  `Body after prefix`, explicitly distinct from full usable-window admission),
+  each field's effective value with `(default)`/`(override)` and baseline when
+  overridden, and the backend's `appliesAt` (`next_uncaptured_request`) plus
+  `published_revision` / `captured_revision` / `pending_next_request` state so
+  in-flight requests keeping prior settings are clearly distinguished from
+  edits pending the next uncaptured request.
+- **Inherited child defaults vs. child active cap:** on a root thread,
+  `/context` labels child-reduction settings as defaults for spawned
+  descendants (`does not cap root`). When you switch to a loaded open child
+  thread via `/subagents` (or `Alt+Left`/`Alt+Right`) and run `/context` (or
+  `/config` → `Sessions` → `Context settings`), the view shows that child's
+  label, inherited child default, and full-request `inherited_child_active_cap`
+  (distinct from compaction body scope). Unloaded or closed children display
+  the backend's explicit error without triggering a reload, model turn, or
+  maintenance.
+- **Captured usage freshness:** displays the existing `usage` snapshot with
+  its active token count, accounting basis (`usage + estimate` or
+  `estimate only`), original captured model (labelled `(prior model)` when it
+  differs from the current policy model), observation age, provider-usage age,
+  optional Shake seal watermark, and last reduction record. Missing or
+  unavailable timestamps/windows/models remain explicitly labelled `unknown`
+  or `none`; inspecting never prepares a request or refreshes clocks.
+- **Editing and reset (tuning ≠ maintenance):** supports editing all nine
+  thread context settings above (with presets plus custom numeric/threshold
+  entry using the same `%`/`k`/`m`/`off`/`default` rules) and **Reset to
+  defaults** (`{"type": "reset"}`) to restore configured or inherited
+  baselines. Tuning only adjusts automatic future-request thresholds — it
+  never runs manual `/shake`, triggers `/compact`, starts a turn, or rewrites
+  `config.toml`. Manual maintenance remains `/shake` and `/compact`.
 
 ### Capture freshness, safeguards, and persistence
 

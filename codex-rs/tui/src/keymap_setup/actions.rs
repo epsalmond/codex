@@ -317,6 +317,8 @@ define_keymap_actions! {
     subagents "Subagents" {
         stop => "Hard-stop the selected active subagent turn.",
         stop_cooperative => "Ask the selected active subagent to wrap up and report.",
+        compact => "Compact the selected subagent's context at a safe boundary.",
+        shake => "Shake the selected subagent's context at a safe boundary.",
         close => "Close and archive the selected subagent.",
     }
     approval "Approval" {

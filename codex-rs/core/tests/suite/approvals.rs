@@ -2658,6 +2658,10 @@ async fn spawned_subagent_execpolicy_amendment_propagates_to_parent_session() ->
         config.workspace_roots = config.permissions.workspace_roots().to_vec();
         config
             .features
+            .disable(Feature::MultiAgentV2)
+            .expect("test config should allow feature update");
+        config
+            .features
             .enable(Feature::Collab)
             .expect("test config should allow feature update");
     });

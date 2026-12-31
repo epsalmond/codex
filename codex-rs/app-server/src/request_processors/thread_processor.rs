@@ -1109,8 +1109,11 @@ impl ThreadRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let mode = codex_protocol::protocol::ShakeMode::parse(&params.mode)
             .ok_or_else(|| invalid_request("mode must be one of: elide, images, thinking"))?;
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
-        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let (_, thread) = super::thread_input::load_thread_for_maintenance(
+            self.thread_manager.as_ref(),
+            &params.thread_id,
+        )
+        .await?;
         let preview = thread
             .preview_shake(mode)
             .await
@@ -3305,15 +3308,26 @@ impl ThreadRequestProcessor {
     ) -> Result<ThreadCompactStartResponse, JSONRPCErrorError> {
         let ThreadCompactStartParams { thread_id } = params;
 
-        let (_, thread) = self.load_thread(&thread_id).await?;
-        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let (_, thread) = super::thread_input::load_thread_for_maintenance(
+            self.thread_manager.as_ref(),
+            &thread_id,
+        )
+        .await?;
         self.config_manager
             .check_thread_model_provider(thread.config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
-        self.submit_core_op(request_id, thread.as_ref(), Op::Compact)
-            .await
-            .map_err(|err| internal_error(format!("failed to start compaction: {err}")))?;
+        if thread.uses_safe_explicit_maintenance() {
+            let sub_id = format!("maint-compact-{}", uuid::Uuid::now_v7());
+            thread
+                .request_explicit_maintenance(sub_id, codex_core::ExplicitMaintenanceOp::Compact)
+                .await
+                .map_err(map_explicit_maintenance_error)?;
+        } else {
+            self.submit_core_op(request_id, thread.as_ref(), Op::Compact)
+                .await
+                .map_err(|err| internal_error(format!("failed to start compaction: {err}")))?;
+        }
         Ok(ThreadCompactStartResponse {})
     }
 
@@ -3330,18 +3344,35 @@ impl ThreadRequestProcessor {
 
         let mode = codex_protocol::protocol::ShakeMode::parse(&mode)
             .ok_or_else(|| invalid_request("mode must be one of: elide, images, thinking"))?;
-        let (_, thread) = self.load_thread(&thread_id).await?;
-        ensure_direct_input_allowed(thread.as_ref()).await?;
-        self.submit_core_op(
-            request_id,
-            thread.as_ref(),
-            Op::Shake {
-                mode,
-                expected_fingerprint,
-            },
+        let (_, thread) = super::thread_input::load_thread_for_maintenance(
+            self.thread_manager.as_ref(),
+            &thread_id,
         )
-        .await
-        .map_err(|err| internal_error(format!("failed to start shake: {err}")))?;
+        .await?;
+        if thread.uses_safe_explicit_maintenance() {
+            let sub_id = format!("maint-shake-{}", uuid::Uuid::now_v7());
+            thread
+                .request_explicit_maintenance(
+                    sub_id,
+                    codex_core::ExplicitMaintenanceOp::Shake {
+                        mode,
+                        expected_fingerprint,
+                    },
+                )
+                .await
+                .map_err(map_explicit_maintenance_error)?;
+        } else {
+            self.submit_core_op(
+                request_id,
+                thread.as_ref(),
+                Op::Shake {
+                    mode,
+                    expected_fingerprint,
+                },
+            )
+            .await
+            .map_err(|err| internal_error(format!("failed to start shake: {err}")))?;
+        }
         Ok(ThreadShakeStartResponse {})
     }
 
@@ -7955,6 +7986,16 @@ fn paginate_background_terminals(
     let end = start.saturating_add(effective_limit).min(terminals.len());
     let next_cursor = (end < terminals.len()).then(|| terminals[end - 1].process_id.clone());
     Ok((terminals[start..end].to_vec(), next_cursor))
+}
+
+fn map_explicit_maintenance_error(err: codex_protocol::error::CodexErr) -> JSONRPCErrorError {
+    match err.details() {
+        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
+        | codex_protocol::error::CodexErrorDetails::UnsupportedOperation(message) => {
+            invalid_request(message.clone())
+        }
+        _ => internal_error(format!("failed to start context maintenance: {err}")),
+    }
 }
 
 #[cfg(test)]

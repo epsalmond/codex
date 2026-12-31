@@ -1,0 +1,19 @@
+---
+source: tui/src/app/context_settings/context_settings_tests.rs
+expression: "render(&sub_view, 100)"
+---
+
+  Context settings · Auto-shake threshold
+  Current: 160K (baseline: 160K) · evaluated against raw model window before compaction
+
+
+  1. Off                         Disable automatic Shake and cold-resume Shake for this thread
+  2. 30% of raw window           Shake early at 30% of resolved raw context window
+  3. 40% of raw window           Shake at 40% of resolved raw context window
+  4. 50% of raw window           Shake at 50% of resolved raw context window
+  5. 60% of raw window           Shake at 60% of resolved raw context window
+  6. 75% of raw window           Shake at 75% of resolved raw context window
+  7. 120K tokens                 Absolute raw-context token trigger at 120,000 tokens
+› 8. 160K tokens (current)       Absolute raw-context token trigger at 160,000 tokens
+↓
+  enter select · esc back

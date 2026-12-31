@@ -587,6 +587,7 @@ fn parent_owned_command_is_allowed(command: SlashCommand, args: &str) -> bool {
                 | SlashCommand::Vim
                 | SlashCommand::Keymap
                 | SlashCommand::Config
+                | SlashCommand::Context
                 | SlashCommand::ElevateSandbox
                 | SlashCommand::Experimental
                 | SlashCommand::Memories
@@ -4633,6 +4634,10 @@ impl ChatComposer {
     /// Returning `false` means the value was unchanged, so callers can skip redraw work. This
     /// field is intentionally just cached presentation state; `ChatComposer` does not infer which
     /// thread is active on its own.
+    pub(crate) fn active_agent_label(&self) -> Option<&str> {
+        self.footer.active_agent_label.as_deref()
+    }
+
     pub(crate) fn set_active_agent_label(&mut self, active_agent_label: Option<String>) -> bool {
         if self.footer.active_agent_label == active_agent_label {
             return false;

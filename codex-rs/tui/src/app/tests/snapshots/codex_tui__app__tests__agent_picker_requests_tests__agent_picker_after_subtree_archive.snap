@@ -10,5 +10,5 @@ expression: "crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_wi
   2. • missing                   checking pending work context ?
 › 3. • sibling                   checking pending work context ?
 
-  enter select · / search · x close agent · c close idle · q hide inactive
-  locally · esc back
+  enter select · / search · m compact · h shake · x close agent · c close idle ·
+  q hide inactive locally · esc back

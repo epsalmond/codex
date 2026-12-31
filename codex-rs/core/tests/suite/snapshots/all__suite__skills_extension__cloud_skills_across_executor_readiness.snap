@@ -15,10 +15,12 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (11; hash=0335ea4fbda94685):
-    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=0d38657e5736d8d2
+  tools (13; hash=c691a1e3393c988a):
+    - function/exec_command: Runs a command in a PTY, returning output or a session ID for ongoing interaction. Session IDs ar...; args=[cmd, justification, login, max_output_tokens, prefix_rule, sandbox_permissions, shell, title, tty, work_kind, workdir, yield_time_ms]; hash=b46c038365ca55bc
     - function/write_stdin: Writes characters to an existing unified exec session owned by this agent and returns recent outp...; args=[chars, max_output_tokens, session_id, yield_time_ms]; hash=bb589a88bd0ab0fa
     - function/wait_for_environment: Wait for the selected environment.; args=[environment_id]; hash=aac8552da86b3b20
+    - function/get_context_settings: Read this thread's or an owned direct/transitive open descendant's current automatic context sett...; args=[target]; hash=99349e40b9b97317
+    - function/update_context_settings: Update or reset this thread's or an owned direct/transitive open descendant's automatic context s...; args=[child_reduction_enabled, child_reduction_threshold_tokens, compaction_scope, compaction_threshold, post_turn_compaction_percent, reset, shake_cold_resume, shake_min_elidable_percent, shake_min_savings_tokens, shake_threshold, target]; hash=d11f3edda798c842
     - custom/apply_patch: The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the pat...; hash=dea9f12b0111a4ba
     - function/view_image: View a local image file from the filesystem when visual inspection is needed. Use this for images...; args=[path]; hash=1908de9c0be7118a
     - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
@@ -79,6 +81,8 @@ Settings: relative to window 1
     - removed function/exec_command
     - removed function/write_stdin
     - removed function/wait_for_environment
+    - removed function/get_context_settings
+    - removed function/update_context_settings
     - removed custom/apply_patch
     - removed function/view_image
     - removed function/list_agent_models

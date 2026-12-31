@@ -277,9 +277,11 @@ async fn prompt_tools_are_consistent_across_requests(
         "apply_patch",
         "view_image",
         "list_agent_models",
-        // Multi-agent v2 (and `close_agents`) are enabled by default in the fork.
+        // Multi-agent v2 (and `close_agents`, `shake_agent`, `compact_agent`) are enabled by default in the fork.
         "collaboration",
         "close_agents",
+        "shake_agent",
+        "compact_agent",
         "tool_search",
         "web_search",
     ]);
@@ -434,11 +436,27 @@ async fn prefixes_context_and_instructions_once_and_consistently_across_requests
     let input1 = body1["input"].as_array().expect("input array");
     assert_eq!(
         input1.len(),
-        4,
-        "expected base instructions + permissions + cached contextual user prefix + user msg"
+        6,
+        "expected base instructions + permissions + multi_agent_role + multi_agent_mode + cached contextual user prefix + user msg"
+    );
+    assert_eq!(input1[2]["role"].as_str(), Some("developer"));
+    assert!(
+        input1[2]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<multi_agent_role>")),
+        "expected multi_agent_role developer message: {:?}",
+        input1[2]
+    );
+    assert_eq!(input1[3]["role"].as_str(), Some("developer"));
+    assert!(
+        input1[3]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<multi_agent_mode>")),
+        "expected multi_agent_mode developer message: {:?}",
+        input1[3]
     );
 
-    let ui_text = input1[2]["content"][0]["text"]
+    let ui_text = input1[4]["content"][0]["text"]
         .as_str()
         .expect("ui message text");
     assert!(
@@ -447,17 +465,17 @@ async fn prefixes_context_and_instructions_once_and_consistently_across_requests
     );
 
     let cwd_str = config.cwd.to_string_lossy();
-    let env_text = input1[2]["content"][1]["text"]
+    let env_text = input1[4]["content"][1]["text"]
         .as_str()
         .expect("environment context text");
     assert_default_env_context(env_text, &cwd_str);
     assert_eq!(
-        input1[2]["content"][1]["type"].as_str(),
+        input1[4]["content"][1]["type"].as_str(),
         Some("input_text"),
         "expected environment context bundled after UI message in cached contextual message"
     );
     assert_eq_without_metadata_or_item_ids(
-        input1[3].clone(),
+        input1[5].clone(),
         text_user_input("hello 1".to_string()),
     );
 
@@ -874,7 +892,7 @@ async fn per_turn_overrides_keep_cached_prefix_and_key_constant() -> anyhow::Res
         "role": "developer",
         "content": [{
             "type": "input_text",
-            "text": "<tools>\nRemoved deferred tool namespaces:\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\nNo deferred tool namespaces remain.\n</tools>"
+            "text": "<tools>\nRemoved deferred tool namespaces:\n- message_user: Ask the user questions.\nNo deferred tool namespaces remain.\n</tools>"
         }]
     }));
     expected_body2.push(expected_user_message_2);
@@ -983,7 +1001,29 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
 
     let expected_base_instructions = body1["input"][0].clone();
     let expected_permissions_msg = body1["input"][1].clone();
-    let expected_ui_msg = body1["input"][2].clone();
+    let expected_multi_agent_role_msg = body1["input"][2].clone();
+    assert_eq!(
+        expected_multi_agent_role_msg["role"].as_str(),
+        Some("developer")
+    );
+    assert!(
+        expected_multi_agent_role_msg["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<multi_agent_role>")),
+        "expected multi_agent_role developer message: {expected_multi_agent_role_msg:?}"
+    );
+    let expected_multi_agent_mode_msg = body1["input"][3].clone();
+    assert_eq!(
+        expected_multi_agent_mode_msg["role"].as_str(),
+        Some("developer")
+    );
+    assert!(
+        expected_multi_agent_mode_msg["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<multi_agent_mode>")),
+        "expected multi_agent_mode developer message: {expected_multi_agent_mode_msg:?}"
+    );
+    let expected_ui_msg = body1["input"][4].clone();
 
     let default_cwd_lossy = default_cwd.to_string_lossy();
     let expected_env_text_1 = expected_ui_msg["content"][1]["text"]
@@ -1004,6 +1044,8 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
     let expected_input_1 = serde_json::Value::Array(vec![
         expected_base_instructions.clone(),
         expected_permissions_msg.clone(),
+        expected_multi_agent_role_msg.clone(),
+        expected_multi_agent_mode_msg.clone(),
         expected_contextual_user_msg_1.clone(),
         expected_user_message_1.clone(),
     ]);
@@ -1013,6 +1055,8 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
     let expected_input_2 = serde_json::Value::Array(vec![
         expected_base_instructions,
         expected_permissions_msg,
+        expected_multi_agent_role_msg,
+        expected_multi_agent_mode_msg,
         expected_contextual_user_msg_1,
         expected_user_message_1,
         expected_user_message_2,
@@ -1123,7 +1167,29 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
 
     let expected_base_instructions = body1["input"][0].clone();
     let expected_permissions_msg = body1["input"][1].clone();
-    let expected_ui_msg = body1["input"][2].clone();
+    let expected_multi_agent_role_msg = body1["input"][2].clone();
+    assert_eq!(
+        expected_multi_agent_role_msg["role"].as_str(),
+        Some("developer")
+    );
+    assert!(
+        expected_multi_agent_role_msg["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<multi_agent_role>")),
+        "expected multi_agent_role developer message: {expected_multi_agent_role_msg:?}"
+    );
+    let expected_multi_agent_mode_msg = body1["input"][3].clone();
+    assert_eq!(
+        expected_multi_agent_mode_msg["role"].as_str(),
+        Some("developer")
+    );
+    assert!(
+        expected_multi_agent_mode_msg["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<multi_agent_mode>")),
+        "expected multi_agent_mode developer message: {expected_multi_agent_mode_msg:?}"
+    );
+    let expected_ui_msg = body1["input"][4].clone();
 
     let expected_env_text_1 = expected_ui_msg["content"][1]["text"]
         .as_str()
@@ -1141,6 +1207,8 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
     let expected_input_1 = serde_json::Value::Array(vec![
         expected_base_instructions.clone(),
         expected_permissions_msg.clone(),
+        expected_multi_agent_role_msg.clone(),
+        expected_multi_agent_mode_msg.clone(),
         expected_contextual_user_msg_1.clone(),
         expected_user_message_1.clone(),
     ]);
@@ -1183,6 +1251,8 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
     let expected_input_2 = serde_json::Value::Array(vec![
         expected_base_instructions,
         expected_permissions_msg,
+        expected_multi_agent_role_msg,
+        expected_multi_agent_mode_msg,
         expected_contextual_user_msg_1,
         expected_user_message_1,
         expected_settings_update_msg,
@@ -1193,7 +1263,7 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
             "role": "developer",
             "content": [{
                 "type": "input_text",
-                "text": "<tools>\nRemoved deferred tool namespaces:\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\nNo deferred tool namespaces remain.\n</tools>"
+                "text": "<tools>\nRemoved deferred tool namespaces:\n- message_user: Ask the user questions.\nNo deferred tool namespaces remain.\n</tools>"
             }]
         }),
         expected_user_message_2,

@@ -208,6 +208,11 @@ impl Session {
         self.state.lock().await.last_context_snapshot = snapshot;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn last_context_reduction_for_test(&self) -> Option<ContextReductionRecord> {
+        self.state.lock().await.last_context_reduction.clone()
+    }
+
     pub(crate) async fn context_usage(&self) -> AgentContextUsage {
         let mut state = self.state.lock().await;
         if state.last_context_snapshot.is_none() {

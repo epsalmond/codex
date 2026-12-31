@@ -40,6 +40,7 @@ async fn yielded_code_mode_spawn_preserves_metadata_and_plaintext() -> Result<()
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
     let test = test_codex()
+        .keep_polling_tools()
         .with_extensions(Arc::new(extensions.build()))
         .with_model("gpt-5.6-sol")
         .with_model_info_override("gpt-5.6-sol", |model| {
@@ -58,6 +59,7 @@ async fn yielded_code_mode_spawn_preserves_metadata_and_plaintext() -> Result<()
                     .expect("enable test feature");
             }
             config.multi_agent_v2.non_code_mode_only = false;
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
         })
         .build_with_auto_env(&server)
         .await?;

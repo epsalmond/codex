@@ -587,6 +587,16 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         result: Result<codex_app_server_protocol::ThreadAgentMessageSendResponse, String>,
     },
+    /// Request context compaction for the selected subagent via `thread/compact/start`.
+    CompactAgentThread(ThreadId),
+    /// Preview surgical Shake for the selected subagent using the `/shake` default mode.
+    ShakeAgentThread(ThreadId),
+    /// Confirmed Shake execution for the selected subagent with the preview fingerprint.
+    ConfirmShakeAgentThread {
+        thread_id: ThreadId,
+        mode: codex_protocol::protocol::ShakeMode,
+        expected_fingerprint: String,
+    },
     /// Request closing a child and its descendants (prompts for confirmation if active).
     CloseAgentThread(ThreadId),
     /// Confirmed close of a child and its descendants after active-subtree confirmation.
@@ -2226,6 +2236,9 @@ pub(crate) enum AppEvent {
     PersistAgentsOverviewGrouping(codex_config::types::AgentsOverviewGrouping),
 
     Provider(crate::app::provider::Event),
+
+    /// Inspect or update automatic context settings for the current thread via app-server v2.
+    ContextSettings(crate::app::context_settings::Event),
 
     /// Open an existing editor above the configuration panel.
     OpenConfigEditor(crate::config_panel::ConfigEditorHandoff),

@@ -1065,7 +1065,7 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         .join(" ");
     assert!(
         narrow_normalized.contains(
-            "enter select · / search · w wrap up · s stop · x close agent · c close idle · q hide inactive locally · esc back"
+            "enter select · / search · w wrap up · s stop · m compact · h shake · x close agent · c close idle · q hide inactive locally · esc back"
         ),
         "{narrow_active}"
     );
@@ -1086,10 +1086,22 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         rx.try_recv(),
         Ok(AppEvent::StopAgentThread(id)) if id == running
     ));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::CompactAgentThread(id)) if id == running
+    ));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('h')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::ShakeAgentThread(id)) if id == running
+    ));
     assert_eq!(
         app.chat_widget.active_view_id(),
         Some("agent-picker"),
-        "hard stop keeps the picker open for live status updates"
+        "stop, compact, and shake keep the picker open for live status updates"
     );
 
     // Slash search types configured action keys as query text without dispatching.
@@ -1107,7 +1119,7 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Esc));
 
-    // Main, idle, and closed rows never dispatch stop/wrap-up; Main also rejects close.
+    // Main rejects all row actions; idle accepts compact/shake (not wrap-up/stop); closed rejects wrap-up/stop/compact/shake.
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Home)); // Main (idx 0)
     assert_eq!(
@@ -1119,6 +1131,10 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('h')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
     assert!(rx.try_recv().is_err());
@@ -1137,6 +1153,18 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     assert!(rx.try_recv().is_err());
     app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::CompactAgentThread(id)) if id == idle
+    ));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('h')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::ShakeAgentThread(id)) if id == idle
+    ));
+    app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Down)); // Closed (idx 3)
     assert_eq!(
         app.chat_widget
@@ -1147,6 +1175,10 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('h')));
     assert!(rx.try_recv().is_err());
 
     // Custom rebinding updates both dispatch and footer hints together; old defaults stop firing.
@@ -1232,12 +1264,14 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         Ok(AppEvent::CloseAgentThread(id)) if id == running
     ));
 
-    // Explicit unbinding omits hints and disables dispatch.
+    // Explicit unbinding omits all row-action hints and disables dispatch.
     let unbound_config: codex_config::types::TuiKeymap = toml::from_str(
         r#"
         [subagents]
         stop = []
         stop_cooperative = []
+        compact = []
+        shake = []
         close = []
         "#,
     )
@@ -1252,11 +1286,17 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
     assert!(!rendered.contains("wrap up"), "{rendered}");
     assert!(!rendered.contains("stop"), "{rendered}");
+    assert!(!rendered.contains("compact"), "{rendered}");
+    assert!(!rendered.contains("shake"), "{rendered}");
     assert!(!rendered.contains("close agent"), "{rendered}");
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('h')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
     assert!(rx.try_recv().is_err());

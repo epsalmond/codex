@@ -721,6 +721,51 @@ impl App {
                             dismiss_on_trigger: false,
                         });
                     }
+                    let can_maintain = !entry.is_closed;
+                    if !self.keymap.subagents.compact.is_empty() {
+                        row_actions.push(SelectionRowAction {
+                            id: "compact",
+                            keys: self.keymap.subagents.compact.clone(),
+                            hint: can_maintain
+                                .then(|| {
+                                    self.keymap
+                                        .subagents
+                                        .primary_hint("compact", &self.keymap.subagents.compact)
+                                })
+                                .flatten(),
+                            label: "compact",
+                            action: can_maintain.then(|| {
+                                Box::new(move |tx: &AppEventSender| {
+                                    tx.send(AppEvent::CompactAgentThread(id));
+                                })
+                                    as crate::bottom_pane::SelectionAction
+                            }),
+                            disabled_hint: None,
+                            dismiss_on_trigger: false,
+                        });
+                    }
+                    if !self.keymap.subagents.shake.is_empty() {
+                        row_actions.push(SelectionRowAction {
+                            id: "shake",
+                            keys: self.keymap.subagents.shake.clone(),
+                            hint: can_maintain
+                                .then(|| {
+                                    self.keymap
+                                        .subagents
+                                        .primary_hint("shake", &self.keymap.subagents.shake)
+                                })
+                                .flatten(),
+                            label: "shake",
+                            action: can_maintain.then(|| {
+                                Box::new(move |tx: &AppEventSender| {
+                                    tx.send(AppEvent::ShakeAgentThread(id));
+                                })
+                                    as crate::bottom_pane::SelectionAction
+                            }),
+                            disabled_hint: None,
+                            dismiss_on_trigger: false,
+                        });
+                    }
                     if !self.keymap.subagents.close.is_empty() {
                         row_actions.push(SelectionRowAction {
                             id: "close",

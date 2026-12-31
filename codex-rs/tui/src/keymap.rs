@@ -2470,8 +2470,8 @@ impl RuntimeKeymapData {
             subagents: SubagentsKeymap {
                 stop: default_bindings![plain(KeyCode::Char('s'))],
                 stop_cooperative: default_bindings![plain(KeyCode::Char('w'))],
-                compact: default_bindings![],
-                shake: default_bindings![],
+                compact: default_bindings![plain(KeyCode::Char('m'))],
+                shake: default_bindings![plain(KeyCode::Char('h'))],
                 close: default_bindings![plain(KeyCode::Char('x')), shift(KeyCode::Char('x'))],
                 chord_hints: Arc::default(),
             },
@@ -5145,8 +5145,14 @@ mod tests {
             defaults.subagents.stop_cooperative,
             vec![key_hint::plain(KeyCode::Char('w'))]
         );
-        assert!(defaults.subagents.compact.is_empty());
-        assert!(defaults.subagents.shake.is_empty());
+        assert_eq!(
+            defaults.subagents.compact,
+            vec![key_hint::plain(KeyCode::Char('m'))]
+        );
+        assert_eq!(
+            defaults.subagents.shake,
+            vec![key_hint::plain(KeyCode::Char('h'))]
+        );
         assert_eq!(
             defaults.subagents.close,
             vec![

@@ -1097,6 +1097,12 @@ async fn local_compaction_orders_active_context_before_pending_mail() -> Result<
     let provider = local_compaction_provider(&server);
     let test = test_codex()
         .with_config(move |config| {
+            // Record pending agent_message directly into history before /compact
+            // rather than queueing it in the native MAv2 mailbox.
+            config
+                .features
+                .disable(Feature::MultiAgentV2)
+                .expect("disable multi_agent_v2");
             config.model_provider = provider;
             set_test_compact_prompt(config);
         })
@@ -2435,7 +2441,6 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
         "type": "message"
       },
       {
-        "content": null,
         "encrypted_content": encrypted_content_1,
         "summary": [
           {
@@ -2535,7 +2540,6 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
         "type": "message"
       },
       {
-        "content": null,
         "encrypted_content": encrypted_content_2,
         "summary": [
           {
@@ -2635,7 +2639,6 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
         "type": "message"
       },
       {
-        "content": null,
         "encrypted_content": encrypted_content_3,
         "summary": [
           {
@@ -6814,7 +6817,9 @@ async fn snapshot_request_shape_pre_turn_compaction_context_window_exceeded() {
     ]);
     let mut responses = vec![first_turn];
     responses.extend(
-        (0..5).map(|_| {
+        // Local compaction retries by trimming one oldest item per attempt down to 1 item;
+        // default MultiAgentV2 adds 2 developer messages over upstream's 5 compaction attempts.
+        (0..7).map(|_| {
             sse_failed(
                 "compact-failed",
                 "context_length_exceeded",

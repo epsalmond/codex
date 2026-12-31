@@ -3,6 +3,7 @@
 
 use super::LocalAgentControl;
 use super::ancestry::unloaded_agent_context_settings_error;
+use super::ancestry::unloaded_agent_maintenance_error;
 use super::spawn::SpawnInitialInput;
 use super::work_lifecycle::WorkObservation;
 use crate::agent::api::AgentConfigUpdate;
@@ -10,6 +11,8 @@ use crate::agent::api::AgentContextSettingsReadback;
 use crate::agent::api::AgentControl;
 use crate::agent::api::AgentInfo;
 use crate::agent::api::AgentInput;
+use crate::agent::api::AgentMaintenanceReceipt;
+use crate::agent::api::AgentShakePreviewReadback;
 use crate::agent::api::AgentTarget;
 use crate::agent::api::AgentTurnOutcome;
 use crate::agent::api::DeliveryReceipt;
@@ -27,6 +30,9 @@ use crate::codex_thread::GuardianRootSnapshot;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::Config;
 use crate::rollout_budget::RolloutBudgetReminder;
+use crate::session::explicit_maintenance::ExplicitMaintenanceOp;
+use crate::session::explicit_maintenance::ExplicitMaintenanceParentTarget;
+use crate::session::explicit_maintenance::ExplicitMaintenanceResult;
 use codex_protocol::AgentPath;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
@@ -37,11 +43,13 @@ use codex_protocol::error::Result;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ShakeMode;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_rollout_trace::ThreadTraceContext;
 use futures::future::BoxFuture;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 impl AgentControl for LocalAgentControl {
     fn native_rollout_budget(&self) -> Option<std::sync::Arc<crate::RolloutBudget>> {
@@ -56,6 +64,10 @@ impl AgentControl for LocalAgentControl {
         self.runtime
             .work_observation_enabled()
             .then(|| self.runtime.work_observation())
+    }
+
+    fn has_reporting_children(&self, parent: ThreadId) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.runtime.has_reporting_children(parent).await })
     }
 
     fn resolve<'a>(
@@ -516,6 +528,135 @@ impl AgentControl for LocalAgentControl {
                 snapshot,
                 usage,
             })
+        })
+    }
+
+    fn preview_child_shake<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+        mode: ShakeMode,
+    ) -> BoxFuture<'a, Result<AgentShakePreviewReadback>> {
+        Box::pin(async move {
+            let target_id = self.resolve_target(caller, &target)?;
+            let (thread, _caller_path, child_path) = self
+                .runtime
+                .resolve_loaded_descendant_maintenance_target(caller, target_id)
+                .await?;
+            let _residency_pin = self
+                .runtime
+                .pin_v2_residency(&thread)
+                .await
+                .map_err(|err| {
+                    if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) {
+                        unloaded_agent_maintenance_error(target_id, Some(&child_path))
+                    } else {
+                        err
+                    }
+                })?;
+            let preview = thread
+                .preview_shake(mode)
+                .await
+                .map_err(|err| CodexErr::InvalidRequest(format!("cannot preview shake: {err}")))?;
+            Ok(AgentShakePreviewReadback {
+                thread_id: target_id,
+                agent_path: child_path,
+                preview,
+            })
+        })
+    }
+
+    fn request_child_maintenance<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+        op: ExplicitMaintenanceOp,
+        source_tool_call_id: Option<codex_tool_call_id::ToolCallId>,
+    ) -> BoxFuture<'a, Result<AgentMaintenanceReceipt>> {
+        Box::pin(async move {
+            let target_id = self.resolve_target(caller, &target)?;
+            let (thread, caller_path, child_path) = self
+                .runtime
+                .resolve_loaded_descendant_maintenance_target(caller, target_id)
+                .await?;
+            let _residency_pin = self
+                .runtime
+                .pin_v2_residency(&thread)
+                .await
+                .map_err(|err| {
+                    if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) {
+                        unloaded_agent_maintenance_error(target_id, Some(&child_path))
+                    } else {
+                        err
+                    }
+                })?;
+            let request_id = format!("maint-{}", Uuid::now_v7());
+            let parent = ExplicitMaintenanceParentTarget {
+                parent_thread_id: caller,
+                parent_path: caller_path,
+                child_path: child_path.clone(),
+                child_thread_id: target_id,
+                source_tool_call_id,
+            };
+            let receipt = thread
+                .session
+                .request_explicit_maintenance(request_id, op, Some(parent), /*result_tx*/ None)
+                .await?;
+            Ok(AgentMaintenanceReceipt {
+                request_id: receipt.request_id,
+                thread_id: target_id,
+                agent_path: child_path,
+                acceptance: receipt.acceptance,
+            })
+        })
+    }
+
+    fn deliver_maintenance_result<'a>(
+        &'a self,
+        parent: ExplicitMaintenanceParentTarget,
+        result: ExplicitMaintenanceResult,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if self
+                .runtime
+                .ensure_agent_not_closed(parent.parent_thread_id)
+                .is_err()
+                || self
+                    .runtime
+                    .registry
+                    .completion_delivery_closed(parent.parent_thread_id)
+            {
+                return;
+            }
+            let body = serde_json::to_string(&result).unwrap_or_default();
+            let communication = AgentMessage::Plaintext(body).into_communication(
+                parent.child_path,
+                parent.parent_path,
+                MessageDeliveryMode::QueueOnly,
+            );
+            let context = AgentCommunicationContext {
+                kind: AgentCommunicationKind::Message,
+                sender_thread_id: parent.child_thread_id,
+                source_tool_call_id: parent.source_tool_call_id,
+                predecessor: None,
+            };
+            if let Err(err) = self
+                .send_inter_agent_communication(
+                    parent.parent_thread_id,
+                    communication,
+                    context,
+                    TurnStartOptions::default(),
+                )
+                .await
+            {
+                tracing::debug!(
+                    parent_thread_id = %parent.parent_thread_id,
+                    child_thread_id = %parent.child_thread_id,
+                    request_id = %result.request_id,
+                    %err,
+                    "dropped maintenance completion because parent delivery is unavailable"
+                );
+            }
         })
     }
 }

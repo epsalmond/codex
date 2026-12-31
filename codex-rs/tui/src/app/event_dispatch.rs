@@ -146,6 +146,7 @@ impl App {
                     | AppEvent::TerminalTitleSetupCancelled
                     | AppEvent::OpenConfigEditor(_)
                     | AppEvent::Provider(_)
+                    | AppEvent::ContextSettings(_)
                     | AppEvent::SyntaxThemeSelected { .. }
                     | AppEvent::SyntaxThemePreviewed
                     | AppEvent::OpenKeymapActionMenu { .. }
@@ -4088,6 +4089,26 @@ impl App {
                     app_server, scope_root, thread_id, result,
                 );
             }
+            AppEvent::CompactAgentThread(thread_id) => {
+                self.compact_agent_picker_thread(app_server, thread_id)
+                    .await;
+            }
+            AppEvent::ShakeAgentThread(thread_id) => {
+                self.shake_agent_picker_thread(app_server, thread_id).await;
+            }
+            AppEvent::ConfirmShakeAgentThread {
+                thread_id,
+                mode,
+                expected_fingerprint,
+            } => {
+                self.confirm_shake_agent_picker_thread(
+                    app_server,
+                    thread_id,
+                    mode,
+                    expected_fingerprint,
+                )
+                .await;
+            }
             AppEvent::CloseAgentThread(thread_id) => {
                 self.request_close_agent_picker_thread(tui, app_server, thread_id)
                     .await?;
@@ -4616,6 +4637,9 @@ impl App {
                 self.chat_widget.refresh_config_panel(/*notice*/ None);
             }
             AppEvent::Provider(event) => super::provider::handle(self, tui, app_server, event),
+            AppEvent::ContextSettings(event) => {
+                super::context_settings::handle(self, tui, app_server, event);
+            }
             AppEvent::OpenConfigEditor(handoff) => {
                 self.cancel_pending_key_chord();
                 if let Err(err) = tui.discard_pending_input_before_interactive_screen() {

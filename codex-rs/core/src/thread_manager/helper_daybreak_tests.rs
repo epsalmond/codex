@@ -149,6 +149,7 @@ async fn paused_helpers(
     config.cwd = home.abs();
     config.sqlite = codex_state::SqliteConfig::new_for_testing(home.abs());
     config.agent_max_depth = 2;
+    config.multi_agent_v2.max_concurrent_threads_per_session = 8;
     config.model_provider.supports_websockets = false;
     config.model_provider.base_url = Some("http://127.0.0.1:9/v1".to_owned());
     config.chatgpt_base_url = "http://127.0.0.1:9".to_owned();

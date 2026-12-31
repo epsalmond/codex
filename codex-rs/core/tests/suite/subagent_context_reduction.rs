@@ -1198,3 +1198,281 @@ async fn saved_child_global_shake_threshold_survives_reload_and_reset(off: bool)
     thread.shutdown_and_wait().await?;
     Ok(())
 }
+
+/// Manual Shake requested on an active V2 child runs below auto threshold at the child's
+/// next `ChildRequestAdmission` boundary, elides old tool outputs, rebuilds the prompt
+/// and sealed guard in place, and lets the ongoing assignment finish normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_shake_runs_mid_turn_on_active_child_below_auto_threshold_preserving_assignment()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+    use codex_config::config_toml::AutoShakeThresholdToml;
+    use codex_core::ExplicitMaintenanceAcceptance;
+    use codex_core::ExplicitMaintenanceOp;
+    use codex_protocol::protocol::ShakeMode;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
+
+    let server = start_mock_server().await;
+    let first_child_started = Arc::new(Notify::new());
+    let saw_shaken_followup = Arc::new(AtomicBool::new(false));
+
+    mount(
+        &server,
+        "root-spawn",
+        |body| !is_child(body) && !body.to_string().contains(SPAWN_CALL),
+        vec![spawn_call(SPAWN_CALL, "worker", CHILD_TASK)],
+    )
+    .await;
+    mount(
+        &server,
+        "root-after-spawn",
+        |body| !is_child(body) && body.to_string().contains(SPAWN_CALL),
+        vec![ev_assistant_message("root-done", "spawned")],
+    )
+    .await;
+
+    // Step 1: read `older.txt` first so it deterministically precedes `recent.txt` in history.
+    mount(
+        &server,
+        "child-step-1",
+        |body| is_child(body) && !is_compaction(body) && call_output(body, "elidable").is_none(),
+        vec![file_read("elidable", "older.txt")],
+    )
+    .await;
+
+    // Step 2: delay the child's second model response asynchronously so the test deterministically
+    // queues manual Shake while the child is active, right before `recent.txt` runs and triggers
+    // the step-3 `ChildRequestAdmission` safe boundary.
+    let started_tx = Arc::clone(&first_child_started);
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(move |req: &wiremock::Request| {
+            let body = json_body(req);
+            is_child(&body)
+                && !is_compaction(&body)
+                && call_output(&body, "elidable").is_some()
+                && call_output(&body, "recent").is_none()
+        })
+        .respond_with(move |_req: &wiremock::Request| {
+            started_tx.notify_one();
+            sse_response(sse(vec![
+                ev_response_created("child-step-2"),
+                file_read("recent", "recent.txt"),
+                ev_completed("child-step-2"),
+            ]))
+            .set_delay(Duration::from_millis(500))
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let saw_shaken = Arc::clone(&saw_shaken_followup);
+    mount(
+        &server,
+        "child-step-3",
+        move |body| {
+            if !is_child(body) || is_compaction(body) {
+                return false;
+            }
+            let Some(elidable) = call_output(body, "elidable") else {
+                return false;
+            };
+            let Some(recent) = call_output(body, "recent") else {
+                return false;
+            };
+            let elided = elidable["output"]
+                .as_str()
+                .is_some_and(|out| out.contains("[shaken"));
+            let kept_recent = recent["output"]
+                .as_str()
+                .is_some_and(|out| out.contains(RECENT_MARKER));
+            if elided && kept_recent {
+                saw_shaken.store(true, Ordering::SeqCst);
+            }
+            true
+        },
+        vec![ev_assistant_message("child-done", "CHILD_DONE_AFTER_SHAKE")],
+    )
+    .await;
+
+    let test = reduction_test(/*enabled*/ false, /*threshold_tokens*/ 500_000)
+        .with_config(|config| {
+            config.auto_shake.threshold = Some(AutoShakeThresholdToml::Off);
+            config.auto_shake.models.clear();
+            config.auto_shake.cold_resume = Some(false);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    write_read_files(&test)?;
+
+    test.submit_turn(ROOT_PROMPT).await?;
+    tokio::time::timeout(Duration::from_secs(15), first_child_started.notified()).await?;
+
+    let child_id = test
+        .thread_manager
+        .list_thread_ids()
+        .await
+        .into_iter()
+        .find(|id| *id != test.session_configured.thread_id)
+        .context("spawned child thread")?;
+    let child = test.thread_manager.get_thread(child_id).await?;
+
+    let receipt = child
+        .request_explicit_maintenance(
+            "req-mid-turn-shake".to_string(),
+            ExplicitMaintenanceOp::Shake {
+                mode: ShakeMode::Elide,
+                expected_fingerprint: None,
+            },
+        )
+        .await?;
+    assert_eq!(
+        receipt.acceptance,
+        ExplicitMaintenanceAcceptance::QueuedForActiveTurn
+    );
+
+    wait_for_child_turn(&test).await?;
+
+    assert!(
+        saw_shaken_followup.load(Ordering::SeqCst),
+        "active child should have applied manual Shake below auto threshold before its next provider request while retaining recent tool output"
+    );
+    Ok(())
+}
+
+/// Manual Compact requested on an active V2 child runs at the child's next
+/// `ChildRequestAdmission` boundary through the shared inline compactor, preserves the
+/// active assignment, and lets the child finish normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_compact_runs_mid_turn_on_active_child_preserving_assignment() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    use codex_config::config_toml::AutoShakeThresholdToml;
+    use codex_core::ExplicitMaintenanceAcceptance;
+    use codex_core::ExplicitMaintenanceOp;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
+
+    let server = start_mock_server().await;
+    let first_child_started = Arc::new(Notify::new());
+    let saw_compaction_request = Arc::new(AtomicBool::new(false));
+    let saw_compacted_followup = Arc::new(AtomicBool::new(false));
+
+    mount(
+        &server,
+        "root-spawn",
+        |body| !is_child(body) && !body.to_string().contains(SPAWN_CALL),
+        vec![spawn_call(SPAWN_CALL, "worker", CHILD_TASK)],
+    )
+    .await;
+    mount(
+        &server,
+        "root-after-spawn",
+        |body| !is_child(body) && body.to_string().contains(SPAWN_CALL),
+        vec![ev_assistant_message("root-done", "spawned")],
+    )
+    .await;
+
+    let started_tx = Arc::clone(&first_child_started);
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(move |req: &wiremock::Request| {
+            let body = json_body(req);
+            is_child(&body)
+                && !is_compaction(&body)
+                && call_output(&body, "recent").is_none()
+                && !body.to_string().contains(SUMMARY)
+        })
+        .respond_with(move |_req: &wiremock::Request| {
+            started_tx.notify_one();
+            sse_response(sse(vec![
+                ev_response_created("child-step-1"),
+                file_read("recent", "recent.txt"),
+                ev_completed("child-step-1"),
+            ]))
+            .set_delay(Duration::from_millis(500))
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let saw_compact = Arc::clone(&saw_compaction_request);
+    mount(
+        &server,
+        "child-compact",
+        move |body| {
+            if is_compaction(body) {
+                saw_compact.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        },
+        vec![compaction_output(SUMMARY)],
+    )
+    .await;
+
+    let saw_followup = Arc::clone(&saw_compacted_followup);
+    mount(
+        &server,
+        "child-step-2",
+        move |body| {
+            if is_child(body) && !is_compaction(body) && body.to_string().contains(SUMMARY) {
+                saw_followup.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        },
+        vec![ev_assistant_message(
+            "child-done",
+            "CHILD_DONE_AFTER_COMPACT",
+        )],
+    )
+    .await;
+
+    let test = reduction_test(/*enabled*/ false, /*threshold_tokens*/ 500_000)
+        .with_config(|config| {
+            config.auto_shake.threshold = Some(AutoShakeThresholdToml::Off);
+            config.auto_shake.models.clear();
+            config.auto_shake.cold_resume = Some(false);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    write_read_files(&test)?;
+
+    test.submit_turn(ROOT_PROMPT).await?;
+    tokio::time::timeout(Duration::from_secs(15), first_child_started.notified()).await?;
+
+    let child_id = test
+        .thread_manager
+        .list_thread_ids()
+        .await
+        .into_iter()
+        .find(|id| *id != test.session_configured.thread_id)
+        .context("spawned child thread")?;
+    let child = test.thread_manager.get_thread(child_id).await?;
+
+    let receipt = child
+        .request_explicit_maintenance(
+            "req-mid-turn-compact".to_string(),
+            ExplicitMaintenanceOp::Compact,
+        )
+        .await?;
+    assert_eq!(
+        receipt.acceptance,
+        ExplicitMaintenanceAcceptance::QueuedForActiveTurn
+    );
+
+    wait_for_child_turn(&test).await?;
+
+    assert!(
+        saw_compaction_request.load(Ordering::SeqCst),
+        "active child should have invoked inline compaction at its safe reduction boundary"
+    );
+    assert!(
+        saw_compacted_followup.load(Ordering::SeqCst),
+        "active child should have continued its original assignment with the compacted prompt"
+    );
+    Ok(())
+}

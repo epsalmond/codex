@@ -1349,6 +1349,7 @@ See the Codex keymap documentation for supported actions and examples."
             statusline_picker: None,
             statusline_metrics,
             provider_writes,
+            context_settings_session: None,
             feature_write_lock: Arc::default(),
             voice_settings_pending: false,
             config_notification_test_generation: 0,

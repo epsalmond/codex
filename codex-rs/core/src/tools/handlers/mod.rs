@@ -1,6 +1,7 @@
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_spec;
 mod config;
+pub(crate) mod context_maintenance;
 pub(crate) mod context_settings;
 mod current_time;
 mod dynamic;
@@ -65,6 +66,8 @@ pub use apply_patch::ApplyPatchHandler;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 pub(crate) use config::ConfigTool;
+pub(crate) use context_maintenance::CompactAgentHandler;
+pub(crate) use context_maintenance::ShakeAgentHandler;
 pub(crate) use context_settings::GetContextSettingsHandler;
 pub(crate) use context_settings::UpdateContextSettingsHandler;
 pub use current_time::CurrentTimeHandler;
