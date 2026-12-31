@@ -88,13 +88,19 @@ impl Handler {
             .await;
 
         let wait_started = Instant::now();
-        // With no queued mail and no running child, nothing can end the wait before the timeout.
-        // A remote message board can still deliver posts to this active turn.
+        // With no queued mail and no running child, a root agent has nothing that can end the
+        // wait before the timeout. A subagent can still receive mail from its parent or siblings,
+        // and a remote message board or external host controller can still deliver mail.
         let outcome = if pending_activity.is_none()
+            && turn.parent_thread_id.is_none()
+            && !matches!(
+                turn.session_source,
+                codex_protocol::protocol::SessionSource::SubAgent(_)
+            )
             && turn.config.multi_agent_v2.message_board_remote.is_none()
             && !session
                 .services
-                .local_agent_runtime
+                .agent_control
                 .has_reporting_children(session.thread_id)
                 .await
         {

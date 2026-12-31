@@ -6,23 +6,27 @@ Scenario: Persistent renews the deadline at 12 and 24 hours without user input. 
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (4; hash=cd18713c0eb9a50e):
-        - namespace/functions; hash=8ff93a8f5cdab636
+00:additional_tools/developer (4; hash=9788147a00737f9a):
+        - namespace/functions; hash=a0118463421e6721
           - function/exec_command
           - function/write_stdin
           - function/request_user_input_async
+          - function/get_context_settings
+          - function/update_context_settings
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
           - function/close_agents
-        - namespace/clock: Tools for reading and waiting on time.; hash=c927c78983a7a446
+        - namespace/clock: Tools for reading and waiting on time.; hash=a80435c7a3a3943f
           - function/curr_time
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=9b4b12db2c8fba38
+          - function/sleep
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=bf7edc4c7406c690
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
           - function/send_message
           - function/spawn_agent
+          - function/wait_agent
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
     <MODEL_INSTRUCTIONS>
@@ -49,19 +53,30 @@ Scenario: Persistent renews the deadline at 12 and 24 hours without user input. 
     <current_time_reminder>It is 2026-06-17 17:34:15 UTC.</current_time_reminder>
 -- request 2 (turn) --
 08:function_call/clock.sleep:{"duration_ms":43199000}
-09:function_call_output:unsupported call: clocksleep
+09:function_call_output:Wall time: <DURATION> seconds
+    Sleep completed.
+10:message/developer:
+    <current_time_reminder>It is 2026-06-18 05:34:14 UTC.</current_time_reminder>
 -- request 3 (turn) --
-10:function_call/clock.sleep:{"duration_ms":1000}
-11:function_call_output:unsupported call: clocksleep
+11:function_call/clock.sleep:{"duration_ms":1000}
+12:function_call_output:Wall time: <DURATION> seconds
+    Sleep completed.
+13:message/developer:
+    <developer_instructions>Finish by 2026-06-19 05:34:15 UTC. This replaces the previous task deadline.</developer_instructions>
 -- request 4 (turn) --
-12:function_call/clock.sleep:{"duration_ms":43200000}
-13:function_call_output:unsupported call: clocksleep
+14:function_call/clock.sleep:{"duration_ms":43200000}
+15:function_call_output:Wall time: <DURATION> seconds
+    Sleep completed.
+16:message/developer:
+    <current_time_reminder>It is 2026-06-18 17:34:15 UTC.</current_time_reminder>
+17:message/developer:
+    <developer_instructions>Finish by 2026-06-19 17:34:15 UTC. This replaces the previous task deadline.</developer_instructions>
 -- request 5 (turn) --
-14:message/assistant:
+18:message/assistant:
     The full day has elapsed.
-15:message/developer:
+19:message/developer:
     <developer_instructions>Check the clock before reporting completion.</developer_instructions>
 
-    Finish by 2026-06-18 17:34:15 UTC.
-16:message/user:
+    Finish by 2026-06-19 17:34:15 UTC.
+20:message/user:
     When did the wait finish?

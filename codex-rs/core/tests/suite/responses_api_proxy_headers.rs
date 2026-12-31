@@ -93,6 +93,14 @@ async fn responses_api_parent_and_subagent_requests_include_identity_headers_and
     let mut builder = test_codex().with_config(|config| {
         config
             .features
+            .disable(Feature::MultiAgentV2)
+            .expect("test config should allow opting into v1 multi-agent");
+        config
+            .features
+            .enable(Feature::Collab)
+            .expect("test config should allow v1 multi-agent");
+        config
+            .features
             .disable(Feature::EnableRequestCompression)
             .expect("test config should allow feature update");
         config

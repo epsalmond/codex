@@ -3757,7 +3757,11 @@ async fn new_uses_active_provider_for_model_refresh(with_cache: bool) {
             )
             .await
             .expect("prepare child's first turn");
-        assert_eq!(turn.model_info().as_ref(), &model);
+        let mut expected_child_model = model.clone();
+        // Child sessions apply the fork's default child context-reduction cap to
+        // `auto_compact_token_limit`, leaving all refreshed provider metadata intact.
+        expected_child_model.auto_compact_token_limit = turn.model_info().auto_compact_token_limit;
+        assert_eq!(turn.model_info().as_ref(), &expected_child_model);
     }
     let legacy = manager
         .start_thread(StartThreadOptions {

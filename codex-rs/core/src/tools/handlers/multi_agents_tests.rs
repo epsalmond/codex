@@ -2218,6 +2218,14 @@ async fn multi_agent_v2_close_agents_closes_idle_and_named_descendants() {
     let done_id = resolve("done").await;
     let named_id = resolve("named").await;
     let done_thread = manager.get_thread(done_id).await.expect("done child");
+    // End the spawned child's synthetic turn and drain any requeued spawn mail before
+    // publishing `TurnComplete` so `agent_is_idle_for_close` observes an idle completed child.
+    done_thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    done_thread.session.input_queue.drain_mailbox().await;
+    *done_thread.session.active_turn.lock().await = None;
     let done_turn = done_thread.session.new_default_turn().await;
     done_thread
         .session
@@ -3358,9 +3366,11 @@ async fn resume_agent_noops_for_active_agent() {
 
 #[tokio::test]
 async fn resume_agent_restores_closed_agent_and_accepts_send_input() {
-    let (mut session, turn) = make_session_and_context().await;
+    let (mut session, mut turn) = make_session_and_context().await;
     let manager = thread_manager();
-    let config = turn.config.as_ref().clone();
+    let mut config = turn.config.as_ref().clone();
+    config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
+    set_turn_config(&mut turn, config.clone());
     let thread = manager
         .resume_thread_with_history(
             config.clone(),
@@ -4467,6 +4477,7 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
     let (_, turn) = make_session_and_context().await;
     let mut config = (*turn.config).clone();
     config.features.enable(Feature::MultiAgentV2).unwrap();
+    config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
     config.apps_mcp_product_sku = Some("codex".into());
     let manager = thread_manager();
     let root = manager

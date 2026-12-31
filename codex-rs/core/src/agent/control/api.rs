@@ -58,6 +58,10 @@ impl AgentControl for LocalAgentControl {
             .then(|| self.runtime.work_observation())
     }
 
+    fn has_reporting_children(&self, parent: ThreadId) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.runtime.has_reporting_children(parent).await })
+    }
+
     fn resolve<'a>(
         &'a self,
         caller: ThreadId,

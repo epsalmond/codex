@@ -289,6 +289,7 @@ async fn async_interrupt_hook_runs_without_delaying_turn_aborted() -> Result<()>
 
     let server = start_mock_server().await;
     let test = test_codex()
+        .keep_polling_tools()
         .with_pre_build_hook(|home| {
             write_interrupt_hook(home, Some("async interrupt completed"))
                 .expect("write interrupt hook fixture");

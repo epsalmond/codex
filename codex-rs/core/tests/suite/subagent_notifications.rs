@@ -2028,7 +2028,9 @@ async fn spawned_full_history_v2_child_uses_model_precedence_without_dropping_co
             .expect("inherited delegation policy");
         assert!(latest_child_policy.contains(FULL_HISTORY_EXPLICIT_POLICY));
         assert!(!latest_child_policy.contains(FULL_HISTORY_PROACTIVE_POLICY));
-        // The current policy is already inherited, so only the child's usage hint is appended.
+        // In the fork's default wake mode, root and subagent receive distinct wake-mode
+        // guidance appended to the shared configured hint, so `usage_hint_hash` changes on the
+        // child and `MultiAgentModeState` re-emits the inherited explicit policy once.
         assert_eq!(
             (
                 child_developer_messages
@@ -2048,14 +2050,16 @@ async fn spawned_full_history_v2_child_uses_model_precedence_without_dropping_co
                     .filter(|message| message.contains(FULL_HISTORY_SHARED_USAGE_HINT))
                     .count(),
             ),
-            (0, 0, 0, 1)
+            (1, 1, 0, 1)
         );
         let shared_hint_messages = child_developer_messages
             .iter()
             .filter(|message| message.contains(FULL_HISTORY_SHARED_USAGE_HINT))
             .collect::<Vec<_>>();
         assert_eq!(shared_hint_messages.len(), 1);
-        assert!(shared_hint_messages[0].starts_with(FULL_HISTORY_SHARED_USAGE_HINT));
+        assert!(shared_hint_messages[0].starts_with(&format!(
+            "<multi_agent_role>{FULL_HISTORY_SHARED_USAGE_HINT}"
+        )));
         assert!(
             shared_hint_messages[0]
                 .contains("When delegated work remains and you have no independent task")

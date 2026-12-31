@@ -262,16 +262,12 @@ fn spawn_agent_tool_v1_keeps_legacy_fork_context_field() {
 
 #[test]
 fn spawn_agent_tool_caps_visible_model_summaries() {
+    let available_models = (0..=crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES)
+        .map(|idx| model_preset(&format!("model-{idx}"), /*show_in_picker*/ true))
+        .collect();
     let tool = create_spawn_agent_tool_v2(
         SpawnAgentToolOptions {
-            available_models: vec![
-                model_preset("first", /*show_in_picker*/ true),
-                model_preset("second", /*show_in_picker*/ true),
-                model_preset("third", /*show_in_picker*/ true),
-                model_preset("fourth", /*show_in_picker*/ true),
-                model_preset("fifth", /*show_in_picker*/ true),
-                model_preset("sixth", /*show_in_picker*/ true),
-            ],
+            available_models,
             agent_type_description: "role help".to_string(),
             expose_agent_type: true,
             hide_agent_type_model_reasoning: false,
@@ -292,13 +288,18 @@ fn spawn_agent_tool_caps_visible_model_summaries() {
         panic!("spawn_agent should be a function tool");
     };
 
-    for model in ["first", "second", "third", "fourth", "fifth"] {
+    for idx in 0..crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES {
+        let model = format!("model-{idx}-model");
         assert!(
-            description.contains(&format!("`{model}-model`")),
-            "expected {model} model summary in spawn_agent description: {description:?}"
+            description.contains(&format!("`{model}`")),
+            "expected {model} summary in spawn_agent description: {description:?}"
         );
     }
-    assert!(!description.contains("`sixth-model`"));
+    let overflow = format!(
+        "`model-{}-model`",
+        crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES
+    );
+    assert!(!description.contains(&overflow));
 }
 
 #[test]
