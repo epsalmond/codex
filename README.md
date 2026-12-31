@@ -171,7 +171,7 @@ push build.
 - **Subagent context reduction** keeps each subagent under a context cap: a
   child shakes, then compacts, when it reaches the cap. See
   [subagents](codex-rs/docs/shake.md#subagents).
-- **Agent and parent context controls** let any agent (with or without
+- **Agent, parent, and `/context` controls** let any agent (with or without
   multi-agent collaboration enabled) inspect and tune its own — or a loaded
   direct/transitive open descendant's (via optional `target`) — automatic
   Shake, compaction, post-turn compaction, and child-reduction thresholds via
@@ -181,8 +181,14 @@ push build.
   interrupting active work (delivering correlated results via queue-only
   inter-agent messages), and let operators trigger child maintenance from v2
   RPCs or the `/subagents` picker (`m` compact, `h` shake, rebindable under
-  `[tui.keymap.subagents]`). See
-  [thread context selections](codex-rs/docs/shake.md#thread-context-selections)
+  `[tui.keymap.subagents]`). In the TUI, run `/context` (or open `/config` →
+  `Sessions` → `Context settings`) to inspect effective limits, model/window
+  basis, revision/pending status, and captured usage, edit any supported
+  setting, or reset the thread back to its baseline. To manage a loaded open
+  child thread, select it in `/subagents` (or with `Alt+Left`/`Alt+Right`) and
+  run `/context`. Edits apply at the next uncaptured request boundary without
+  starting a turn, running `/shake` or `/compact`, or rewriting `config.toml`.
+  See [thread context selections](codex-rs/docs/shake.md#thread-context-selections)
   and [explicit child Shake and Compact](codex-rs/docs/shake.md#explicit-child-shake-and-compact).
 - **Wake mode** lets an agent wait for its subagents without polling: each
   child report starts a new turn on its parent. This covers interactive roots,

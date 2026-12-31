@@ -582,6 +582,14 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn show_text_prompt(
+        &mut self,
+        view: crate::bottom_pane::custom_prompt_view::CustomPromptView,
+    ) {
+        self.bottom_pane.show_text_prompt(view);
+        self.request_redraw();
+    }
+
     pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
         self.bottom_pane.take_active_view(view_id)
     }

@@ -1777,7 +1777,7 @@ impl Session {
             }
             self.emit_turn_abort_lifecycle(reason.clone(), turn_context.extension_data.as_ref())
                 .await;
-            EventMsg::TurnAborted(TurnAbortedEvent {
+            let event = EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: Some(turn_context.root_turn_id()),
                 turn_id: Some(turn_context.sub_id.clone()),
                 client_turn_id: turn_context.client_turn_id.clone(),
@@ -1786,16 +1786,24 @@ impl Session {
                 started_at,
                 completed_at,
                 duration_ms,
-            })
+            });
+            if let Some((assignment, classification)) = failure_work {
+                self.services
+                    .local_agent_runtime
+                    .finish_wake_turn_end(&assignment, classification)
+                    .await;
+            } else {
+                self.classify_wake_turn_end(turn_context.as_ref(), &event)
+                    .await;
+            }
+            event
         } else {
             let time_to_first_token_ms = turn_context
                 .turn_timing_state
                 .time_to_first_token_ms()
                 .await;
             let error = turn_context.terminal_error.lock().await.clone();
-            self.emit_turn_stop_lifecycle(turn_context.extension_data.as_ref())
-                .await;
-            EventMsg::TurnComplete(TurnCompleteEvent {
+            let event = EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: Some(turn_context.root_turn_id()),
                 turn_id: turn_context.sub_id.clone(),
                 client_turn_id: turn_context.client_turn_id.clone(),
@@ -1805,17 +1813,22 @@ impl Session {
                 completed_at,
                 duration_ms,
                 time_to_first_token_ms,
-            })
+            });
+            // Release the assignment's active turn before awaiting stop hooks, because
+            // `active_turn.task` is already cleared and a new turn can start concurrently.
+            if let Some((assignment, classification)) = failure_work {
+                self.services
+                    .local_agent_runtime
+                    .finish_wake_turn_end(&assignment, classification)
+                    .await;
+            } else {
+                self.classify_wake_turn_end(turn_context.as_ref(), &event)
+                    .await;
+            }
+            self.emit_turn_stop_lifecycle(turn_context.extension_data.as_ref())
+                .await;
+            event
         };
-        if let Some((assignment, classification)) = failure_work {
-            self.services
-                .local_agent_runtime
-                .finish_wake_turn_end(&assignment, classification)
-                .await;
-        } else {
-            self.classify_wake_turn_end(turn_context.as_ref(), &event)
-                .await;
-        }
         let private_guardian_completion =
             matches!(event, EventMsg::TurnComplete(_)) && self.is_private_guardian_reviewer().await;
         self.finish_turn_diff(&turn_context, &event).await;

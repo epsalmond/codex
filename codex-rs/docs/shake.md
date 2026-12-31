@@ -724,8 +724,9 @@ descendant — through the built-in tools (`get_context_settings` and
 disabled. Operator clients share the same backend through app-server v2
 (`thread/contextSettings/read`, `thread/settings/update`'s `contextSettings`
 field, and `ThreadSettings.contextSettings` on `thread/settings/updated`),
-including owner-configured loaded multi-agent v2 sub-agents. The `/context`
-TUI screen (#131) builds on this backend in a later stage. Neither inspection
+including owner-configured loaded multi-agent v2 sub-agents. In the TUI,
+`/context` — also reachable from `/config` → `Sessions` → `Context settings` —
+uses those same v2 RPCs with no separate UI policy store. Neither inspection
 nor tuning launches a model, starts a delegated task/turn, or runs Shake or
 compaction. An accepted write updates only the targeted thread's defaults and
 next uncaptured request boundary without clearing `last_started_turn_id`,
@@ -945,6 +946,47 @@ interrupting or replacing its ongoing assignment:
     and leave `tokens_after: null` whenever reduction did not produce a
     trustworthy post-size; existing automatic context-limit admission remains
     the safeguard.
+
+### Interactive `/context` inspector and `/config` entry
+
+Run `/context` directly (available while idle, during an active turn, in side
+conversations, and while viewing a spawned child thread) or open `/config` →
+`Sessions` → `Context settings` to inspect and edit the currently displayed
+thread through `thread/contextSettings/read` and narrow
+`thread/settings/update` (`contextSettings` only):
+
+- **Policy, window basis, and timing:** displays the selected model/provider,
+  resolved raw window versus usable model window, effective auto-Shake
+  threshold (raw window), compaction threshold and scope (`Total` versus
+  `Body after prefix`, explicitly distinct from full usable-window admission),
+  each field's effective value with `(default)`/`(override)` and baseline when
+  overridden, and the backend's `appliesAt` (`next_uncaptured_request`) plus
+  `published_revision` / `captured_revision` / `pending_next_request` state so
+  in-flight requests keeping prior settings are clearly distinguished from
+  edits pending the next uncaptured request.
+- **Inherited child defaults vs. child active cap:** on a root thread,
+  `/context` labels child-reduction settings as defaults for spawned
+  descendants (`does not cap root`). When you switch to a loaded open child
+  thread via `/subagents` (or `Alt+Left`/`Alt+Right`) and run `/context` (or
+  `/config` → `Sessions` → `Context settings`), the view shows that child's
+  label, inherited child default, and full-request `inherited_child_active_cap`
+  (distinct from compaction body scope). Unloaded or closed children display
+  the backend's explicit error without triggering a reload, model turn, or
+  maintenance.
+- **Captured usage freshness:** displays the existing `usage` snapshot with
+  its active token count, accounting basis (`usage + estimate` or
+  `estimate only`), original captured model (labelled `(prior model)` when it
+  differs from the current policy model), observation age, provider-usage age,
+  optional Shake seal watermark, and last reduction record. Missing or
+  unavailable timestamps/windows/models remain explicitly labelled `unknown`
+  or `none`; inspecting never prepares a request or refreshes clocks.
+- **Editing and reset (tuning ≠ maintenance):** supports editing all nine
+  thread context settings above (with presets plus custom numeric/threshold
+  entry using the same `%`/`k`/`m`/`off`/`default` rules) and **Reset to
+  defaults** (`{"type": "reset"}`) to restore configured or inherited
+  baselines. Tuning only adjusts automatic future-request thresholds — it
+  never runs manual `/shake`, triggers `/compact`, starts a turn, or rewrites
+  `config.toml`. Manual maintenance remains `/shake` and `/compact`.
 
 ### Capture freshness, safeguards, and persistence
 

@@ -1931,6 +1931,11 @@ async fn finish_turn(
                         && let Some(mut turn) = pending_review.take()
                     {
                         let _ = event_processor.process_server_notification(notification);
+                        error_seen = true;
+                        root_turn_unsuccessful = true;
+                        if let Some(lifecycle) = work_lifecycle.as_mut() {
+                            lifecycle.root_turn_completed();
+                        }
                         turn.status = codex_app_server_protocol::TurnStatus::Failed;
                         notification =
                             ServerNotification::TurnCompleted(TurnCompletedNotification {

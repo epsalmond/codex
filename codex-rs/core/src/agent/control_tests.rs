@@ -2973,10 +2973,16 @@ async fn spawn_agent_fork_from_paginated_parent_uses_model_context_prefix(
         copied_idless_context.id().is_some_and(|id| !id.is_empty()),
         "copied model context should receive response item ids before persistence"
     );
+    // Under V2 full-history fork (`preserve_fork_prefix`), persisted items keep their original
+    // passthrough metadata while replay populates `content_item_kinds` during image preparation.
+    let mut persisted_item = copied_idless_context.item.clone();
+    persisted_item.clear_content_item_kinds();
     assert!(
-        child_history
-            .raw_items()
-            .any(|item| item == &copied_idless_context.item),
+        child_history.raw_items().any(|item| {
+            let mut normalized = item.clone();
+            normalized.clear_content_item_kinds();
+            normalized == persisted_item
+        }),
         "the child should see the same backfilled item that was persisted"
     );
     let copied_parent_context_count = lines

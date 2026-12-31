@@ -101,6 +101,14 @@ pub trait AgentControl: Send + Sync {
     /// arrivals cannot be missed; notifications do not consume mail or start a turn.
     fn watch_mailbox(&self, agent: ThreadId) -> tokio::sync::watch::Receiver<bool>;
 
+    /// Whether subagents or an external host mailbox can still report to `parent`.
+    /// External/host controllers default to `true` so `wait_agent` waits for host mail
+    /// instead of fast-returning when `local_agent_runtime` has no local children.
+    fn has_reporting_children(&self, parent: ThreadId) -> BoxFuture<'_, bool> {
+        let _ = parent;
+        Box::pin(async { true })
+    }
+
     /// Load a recorded V2 child through its live immediate parent, without sending input.
     /// Implementations validate ownership and restore the child under the parent's current
     /// authority. Success makes the child available for attachment through its thread manager.

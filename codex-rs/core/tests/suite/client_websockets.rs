@@ -2049,7 +2049,25 @@ async fn responses_websocket_usage_limit_error_emits_rate_limit_event() {
         unreachable!();
     };
 
-    let event_json = serde_json::to_value(&event).expect("serialize token count event");
+    let mut event_json = serde_json::to_value(&event).expect("serialize token count event");
+    let context_usage = event_json
+        .as_object_mut()
+        .expect("token count object")
+        .remove("context_usage")
+        .expect("context_usage field");
+    assert_eq!(context_usage["basis"], json!("estimate"));
+    assert_eq!(context_usage["model_window_tokens"], json!(258400));
+    assert!(
+        context_usage["active_tokens"]
+            .as_i64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(context_usage["observed_at"].as_i64().is_some());
+    assert!(
+        context_usage
+            .get("provider_usage_at")
+            .is_none_or(serde_json::Value::is_null)
+    );
     pretty_assertions::assert_eq!(
         event_json,
         json!({

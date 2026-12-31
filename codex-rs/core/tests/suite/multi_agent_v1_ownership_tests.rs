@@ -25,6 +25,10 @@ async fn v1_session_ownership() -> Result<()> {
             model.multi_agent_version = Some(MultiAgentVersion::V1);
         })
         .with_config(|config| {
+            config
+                .features
+                .disable(codex_features::Feature::MultiAgentV2)
+                .expect("test config should allow opting into v1 multi-agent");
             config.ephemeral = true;
             config.agent_max_threads = Some(1);
         })
