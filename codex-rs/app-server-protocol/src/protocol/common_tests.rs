@@ -53,6 +53,79 @@ fn thread_agent_close_request_and_response_roundtrip() -> Result<()> {
 }
 
 #[test]
+fn thread_agent_message_send_request_and_response_roundtrip() -> Result<()> {
+    let request = ClientRequest::ThreadAgentMessageSend {
+        request_id: RequestId::Integer(10),
+        params: v2::ThreadAgentMessageSendParams {
+            thread_id: "child-thread-1".to_string(),
+            message: "Please finish your current step, summarize, and stop.".to_string(),
+        },
+    };
+    let wire = serde_json::to_value(&request)?;
+    assert_eq!(
+        wire,
+        json!({
+            "method": "thread/agentMessage/send",
+            "id": 10,
+            "params": {
+                "threadId": "child-thread-1",
+                "message": "Please finish your current step, summarize, and stop.",
+            },
+        })
+    );
+    let decoded: ClientRequest = serde_json::from_value(wire)?;
+    assert_eq!(decoded, request);
+
+    let unknown_field = json!({
+        "method": "thread/agentMessage/send",
+        "id": 10,
+        "params": {
+            "threadId": "child-thread-1",
+            "message": "wrap up",
+            "extra": true,
+        },
+    });
+    assert!(serde_json::from_value::<ClientRequest>(unknown_field).is_err());
+
+    let queued_payload =
+        ClientResponsePayload::ThreadAgentMessageSend(v2::ThreadAgentMessageSendResponse {
+            status: v2::ThreadAgentMessageSendStatus::Queued,
+            submission_id: Some("sub-1".to_string()),
+        });
+    assert_eq!(
+        serde_json::to_value(&queued_payload)?,
+        json!({
+            "status": "queued",
+            "submissionId": "sub-1",
+        })
+    );
+    let Some(ClientResponse::ThreadAgentMessageSend {
+        request_id,
+        response,
+    }) = queued_payload.into_client_response(RequestId::Integer(10))
+    else {
+        panic!("expected thread/agentMessage/send client response");
+    };
+    assert_eq!(request_id, RequestId::Integer(10));
+    assert_eq!(response.status, v2::ThreadAgentMessageSendStatus::Queued);
+    assert_eq!(response.submission_id.as_deref(), Some("sub-1"));
+
+    let idle_payload =
+        ClientResponsePayload::ThreadAgentMessageSend(v2::ThreadAgentMessageSendResponse {
+            status: v2::ThreadAgentMessageSendStatus::AlreadyIdle,
+            submission_id: None,
+        });
+    assert_eq!(
+        serde_json::to_value(&idle_payload)?,
+        json!({
+            "status": "alreadyIdle",
+            "submissionId": null,
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn interrupt_conversation_payload_stays_jsonrpc_only() -> Result<()> {
     let payload = ClientResponsePayload::InterruptConversation(v1::InterruptConversationResponse {
         abort_reason: TurnAbortReason::Interrupted,

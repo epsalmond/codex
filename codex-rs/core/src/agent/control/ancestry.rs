@@ -38,6 +38,35 @@ pub(crate) enum OwnedAgentTarget {
     },
 }
 
+/// Verified descendant target state within the same runtime, distinguishing closed descendants
+/// from unauthorized targets without implicitly reloading unloaded threads.
+pub(crate) enum OwnedDescendantResolution {
+    /// A direct or transitive open descendant whose runtime is currently loaded.
+    Loaded { thread: Arc<CodexThread> },
+    /// A direct or transitive open descendant whose runtime is not currently loaded.
+    Unloaded,
+    /// A direct or transitive descendant that is closed (or whose intermediate ancestor is closed).
+    Closed,
+}
+
+enum SameRuntimeTarget {
+    SelfThread {
+        thread: Arc<CodexThread>,
+        agent_path: Option<AgentPath>,
+    },
+    LoadedDescendant {
+        thread: Arc<CodexThread>,
+        agent_path: Option<AgentPath>,
+    },
+    UnloadedDescendant {
+        thread_id: ThreadId,
+        agent_path: Option<AgentPath>,
+    },
+    ClosedDescendant {
+        label: String,
+    },
+}
+
 pub(crate) fn unloaded_agent_context_settings_error(
     thread_id: ThreadId,
     agent_path: Option<&AgentPath>,
@@ -68,6 +97,56 @@ impl LocalAgentRuntime {
         caller: ThreadId,
         target: ThreadId,
     ) -> CodexResult<OwnedAgentTarget> {
+        match self
+            .verify_same_runtime_target_inner(caller, target)
+            .await?
+        {
+            SameRuntimeTarget::SelfThread { thread, agent_path } => {
+                Ok(OwnedAgentTarget::SelfThread { thread, agent_path })
+            }
+            SameRuntimeTarget::LoadedDescendant { thread, agent_path } => {
+                Ok(OwnedAgentTarget::LoadedDescendant { thread, agent_path })
+            }
+            SameRuntimeTarget::UnloadedDescendant {
+                thread_id,
+                agent_path,
+            } => Ok(OwnedAgentTarget::UnloadedDescendant {
+                thread_id,
+                agent_path,
+            }),
+            SameRuntimeTarget::ClosedDescendant { label } => Err(closed_agent_error(&label)),
+        }
+    }
+
+    /// Resolves a direct/transitive descendant of `caller` in the same runtime, classifying
+    /// loaded, unloaded, and closed descendants while rejecting self and unauthorized targets.
+    ///
+    /// Never reloads an unloaded thread, starts a turn, or reads foreign runtimes.
+    pub(crate) async fn resolve_owned_descendant_target(
+        &self,
+        caller: ThreadId,
+        target: ThreadId,
+    ) -> CodexResult<OwnedDescendantResolution> {
+        match self
+            .verify_same_runtime_target_inner(caller, target)
+            .await?
+        {
+            SameRuntimeTarget::SelfThread { .. } => Err(CodexErr::InvalidRequest(format!(
+                "cannot target root thread `{target}`; only owned descendant subagents can be targeted"
+            ))),
+            SameRuntimeTarget::LoadedDescendant { thread, .. } => {
+                Ok(OwnedDescendantResolution::Loaded { thread })
+            }
+            SameRuntimeTarget::UnloadedDescendant { .. } => Ok(OwnedDescendantResolution::Unloaded),
+            SameRuntimeTarget::ClosedDescendant { .. } => Ok(OwnedDescendantResolution::Closed),
+        }
+    }
+
+    async fn verify_same_runtime_target_inner(
+        &self,
+        caller: ThreadId,
+        target: ThreadId,
+    ) -> CodexResult<SameRuntimeTarget> {
         let state = self.upgrade()?;
         let caller_thread = state.get_thread(caller).await.map_err(|_| {
             CodexErr::UnsupportedOperation(format!(
@@ -97,7 +176,7 @@ impl LocalAgentRuntime {
         )?;
 
         if target == caller {
-            return Ok(OwnedAgentTarget::SelfThread {
+            return Ok(SameRuntimeTarget::SelfThread {
                 thread: caller_thread,
                 agent_path: caller_path,
             });
@@ -136,7 +215,9 @@ impl LocalAgentRuntime {
                     .as_ref()
                     .is_some_and(|caller_path| caller_path.is_ancestor_of(&closed_path));
             if was_descendant {
-                return Err(closed_agent_error(closed_path.as_str()));
+                return Ok(SameRuntimeTarget::ClosedDescendant {
+                    label: closed_path.to_string(),
+                });
             }
             return Err(not_owned_descendant_error(caller_path.as_ref(), target));
         }
@@ -149,7 +230,7 @@ impl LocalAgentRuntime {
                 .and_then(|metadata| metadata.agent_path)
                 .map(|path| path.to_string())
                 .unwrap_or_else(|| target.to_string());
-            return Err(closed_agent_error(&label));
+            return Ok(SameRuntimeTarget::ClosedDescendant { label });
         }
 
         let target_meta = self.registry.agent_metadata_for_thread(target);
@@ -194,14 +275,14 @@ impl LocalAgentRuntime {
             && self.any_intermediate_path_has_closed_tombstone(caller_path, target_path)
         {
             let label = target_label(target, Some(target_path));
-            return Err(closed_agent_error(&label));
+            return Ok(SameRuntimeTarget::ClosedDescendant { label });
         }
         if self
             .any_live_intermediate_has_closed_tombstone(&state, caller, target)
             .await
         {
             let label = target_label(target, target_path.as_ref());
-            return Err(closed_agent_error(&label));
+            return Ok(SameRuntimeTarget::ClosedDescendant { label });
         }
 
         match loaded_target {
@@ -210,14 +291,14 @@ impl LocalAgentRuntime {
                     || matches!(thread.agent_status().await, AgentStatus::Shutdown)
                 {
                     let label = target_label(target, target_path.as_ref());
-                    return Err(closed_agent_error(&label));
+                    return Ok(SameRuntimeTarget::ClosedDescendant { label });
                 }
-                Ok(OwnedAgentTarget::LoadedDescendant {
+                Ok(SameRuntimeTarget::LoadedDescendant {
                     thread,
                     agent_path: target_path,
                 })
             }
-            None => Ok(OwnedAgentTarget::UnloadedDescendant {
+            None => Ok(SameRuntimeTarget::UnloadedDescendant {
                 thread_id: target,
                 agent_path: target_path,
             }),
@@ -748,5 +829,206 @@ mod tests {
             tombstone_err.to_string().contains("closed"),
             "expected closed error for tombstoned intermediate, got: {tombstone_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_root_agent_message_if_active_is_atomic_and_never_wakes_or_reloads_idle_targets() {
+        use crate::RootAgentMessageSendOutcome;
+        use crate::state::ActiveTurn;
+        use crate::state::MailboxDeliveryPhase;
+        use std::time::Duration;
+
+        let (_home, config) = test_config().await;
+        let manager = make_manager(&config).await;
+
+        let root = manager
+            .start_thread(StartThreadOptions::new(config.clone()))
+            .await
+            .expect("start root")
+            .thread;
+        let worker = spawn_v2_child(&root, &config, "worker", 1).await;
+        let sub = spawn_v2_child(&worker, &config, "sub", 2).await;
+
+        // Interrupt worker's initial turn (unreachable mock URL otherwise retries with backoff)
+        // so it transitions deterministically to idle.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if worker.has_active_turn().await {
+                    let _ = worker.submit(codex_protocol::protocol::Op::Interrupt).await;
+                } else if !matches!(worker.agent_status().await, AgentStatus::PendingInit) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker becomes idle");
+        let _ = worker.session.input_queue.drain_mailbox().await;
+
+        // 1. Idle child returns AlreadyIdle, leaves mailbox empty, and starts no turn.
+        let idle_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("idle send outcome");
+        assert_eq!(idle_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            !worker.session.input_queue.has_pending_mailbox_items().await,
+            "idle child must not retain stale wrap-up mail"
+        );
+        assert!(!worker.has_active_turn().await);
+
+        // 2. Active turn that already entered MailboxDeliveryPhase::NextTurn returns AlreadyIdle
+        // without enqueuing stale mail for a later turn.
+        let turn = ActiveTurn::default();
+        let turn_state = Arc::clone(&turn.turn_state);
+        turn_state
+            .lock()
+            .await
+            .set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
+        *worker.session.active_turn.lock().await = Some(turn);
+        let next_turn_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("next-turn phase send outcome");
+        assert_eq!(next_turn_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            !worker.session.input_queue.has_pending_mailbox_items().await,
+            "finishing turn in NextTurn phase must not accept wrap-up mail"
+        );
+
+        // 2b. Active turn in teardown (`finishing.is_some()`) also returns AlreadyIdle without
+        // enqueuing stale mail even if MailboxDeliveryPhase is still CurrentTurn.
+        turn_state
+            .lock()
+            .await
+            .accept_mailbox_delivery_for_current_turn();
+        {
+            let mut active = worker.session.active_turn.lock().await;
+            active.as_mut().expect("active turn").finishing =
+                Some(tokio_util::sync::CancellationToken::new());
+        }
+        let finishing_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("finishing turn send outcome");
+        assert_eq!(finishing_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            !worker.session.input_queue.has_pending_mailbox_items().await,
+            "turn in teardown (finishing) must not accept wrap-up mail"
+        );
+        {
+            let mut active = worker.session.active_turn.lock().await;
+            active.as_mut().expect("active turn").finishing = None;
+        }
+
+        // 3. Active turn in MailboxDeliveryPhase::CurrentTurn atomically accepts exactly one
+        // root-authored QueueOnly message.
+        turn_state
+            .lock()
+            .await
+            .accept_mailbox_delivery_for_current_turn();
+        let queued_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "please wrap up now".to_string(),
+            )
+            .await
+            .expect("active turn send outcome");
+        match queued_outcome {
+            RootAgentMessageSendOutcome::Queued { submission_id } => {
+                assert!(!submission_id.is_empty());
+            }
+            other => panic!("expected Queued, got {other:?}"),
+        }
+        let mails = worker.session.input_queue.drain_mailbox().await;
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].communication.author, AgentPath::root());
+        assert_eq!(mails[0].communication.recipient.as_str(), "/root/worker");
+        assert!(!mails[0].communication.trigger_turn);
+        assert!(
+            mails[0]
+                .communication
+                .content
+                .contains("please wrap up now")
+        );
+        let _ = worker.session.active_turn.lock().await.take();
+
+        // 4. Unloaded open descendant returns AlreadyIdle without reloading or queuing offline mail.
+        let _ = sub.shutdown_and_wait().await;
+        let state = root
+            .session
+            .services
+            .local_agent_runtime
+            .upgrade()
+            .expect("state");
+        let _ = state.remove_thread(&sub.session.thread_id).await;
+        assert!(state.get_thread(sub.session.thread_id).await.is_err());
+
+        let unloaded_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                sub.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("unloaded send outcome");
+        assert_eq!(unloaded_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            state.get_thread(sub.session.thread_id).await.is_err(),
+            "unloaded descendant must not be implicitly reloaded"
+        );
+        assert!(
+            root.session
+                .services
+                .agent_control
+                .take_mailbox(sub.session.thread_id)
+                .is_empty(),
+            "unloaded descendant must not receive offline mailbox entries"
+        );
+
+        // 5. Closing an intermediate ancestor marks the descendant Closed both while root is loaded
+        // and when root itself is unloaded (stored_spawn_target_is_closed ancestor walk).
+        let mid = spawn_v2_child(&root, &config, "mid", 1).await;
+        let leaf = spawn_v2_child(&mid, &config, "leaf", 2).await;
+        root.session
+            .services
+            .agent_control
+            .close_v2_agent(mid.session.thread_id)
+            .await
+            .expect("close mid subtree");
+        let closed_loaded_root = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                leaf.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("closed descendant with loaded root");
+        assert_eq!(closed_loaded_root, RootAgentMessageSendOutcome::Closed);
+
+        let _ = state.remove_thread(&root.session.thread_id).await;
+        let _ = state.remove_thread(&leaf.session.thread_id).await;
+        let closed_unloaded_root = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                leaf.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("closed descendant with unloaded root");
+        assert_eq!(closed_unloaded_root, RootAgentMessageSendOutcome::Closed);
     }
 }

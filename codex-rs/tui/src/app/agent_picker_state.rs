@@ -204,6 +204,18 @@ impl AgentPickerState {
         self.details.entry(thread_id).or_default().is_error = is_error;
     }
 
+    pub(super) fn set_wrap_up_state(
+        &mut self,
+        thread_id: ThreadId,
+        state: Option<crate::multi_agents::AgentWrapUpState>,
+    ) {
+        if let Some(state) = state {
+            self.details.entry(thread_id).or_default().wrap_up_state = Some(state);
+        } else if let Some(details) = self.details.get_mut(&thread_id) {
+            details.wrap_up_state = None;
+        }
+    }
+
     pub(super) fn status_revision_snapshot(&self) -> HashMap<ThreadId, u64> {
         self.status_revisions.clone()
     }

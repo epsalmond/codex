@@ -67,6 +67,17 @@ pub(crate) struct AgentPickerThreadDetails {
     pub(crate) is_error: bool,
     /// Undelivered async completions; `None` until listed or when listing failed.
     pub(crate) pending_jobs: Option<Vec<AgentPendingJob>>,
+    /// Cooperative wrap-up delivery state for the currently active turn.
+    pub(crate) wrap_up_state: Option<AgentWrapUpState>,
+}
+
+/// Truthful cooperative wrap-up state for an active subagent row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentWrapUpState {
+    /// Wrap-up RPC is in flight.
+    Pending,
+    /// Wrap-up message was accepted into the active subagent's queue; not yet finished.
+    Queued,
 }
 
 /// One job whose result will be delivered to an agent: a running background process or code

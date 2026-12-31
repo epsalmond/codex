@@ -4787,6 +4787,23 @@
       ],
       "type": "object"
     },
+    "ThreadAgentMessageSendParams": {
+      "additionalProperties": false,
+      "description": "Queue a root-authored inter-agent message for an owned active descendant subagent.\n\nOnly connections that own a root ancestor of `thread_id` are authorized; root threads and unrelated threads are rejected. Messages are queued only while the target subagent has an active turn; idle, unloaded, or closed subagents are reported truthfully without starting a new turn.",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "threadId"
+      ],
+      "type": "object"
+    },
     "ThreadApproveGuardianDeniedActionParams": {
       "properties": {
         "event": {
@@ -7226,6 +7243,31 @@
         "params"
       ],
       "title": "Thread/agent/closeRequest",
+      "type": "object"
+    },
+    {
+      "description": "Queue a root-authored inter-agent message for an owned active descendant subagent, checking that the calling connection owns a root ancestor of the target thread.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "thread/agentMessage/send"
+          ],
+          "title": "Thread/agentMessage/sendRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ThreadAgentMessageSendParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Thread/agentMessage/sendRequest",
       "type": "object"
     },
     {

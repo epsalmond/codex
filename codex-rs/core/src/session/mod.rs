@@ -3519,7 +3519,7 @@ impl Session {
             .get::<explicit_maintenance::ExplicitMaintenanceTurn>()
             .is_some()
         {
-            return;
+            return None;
         }
         // A standalone compaction completes a turn without answering the parent.
         if matches!(status, AgentStatus::Completed(_))

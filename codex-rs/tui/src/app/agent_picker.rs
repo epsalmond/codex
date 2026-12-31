@@ -635,7 +635,18 @@ impl App {
                 let is_error = details.is_some_and(|details| details.is_error);
                 let status = picker_status_label(entry.is_closed, entry.is_running, is_error);
                 let pending_jobs = self.agents().pending_jobs(&thread_id);
-                let status_label = if !entry.is_closed
+                let wrap_up_state = details.and_then(|details| details.wrap_up_state);
+                let status_label = if !entry.is_closed && entry.is_running {
+                    match wrap_up_state {
+                        Some(crate::multi_agents::AgentWrapUpState::Pending) => {
+                            "wrap-up sending".to_string()
+                        }
+                        Some(crate::multi_agents::AgentWrapUpState::Queued) => {
+                            "wrap-up queued".to_string()
+                        }
+                        None => status.to_string(),
+                    }
+                } else if !entry.is_closed
                     && !entry.is_running
                     && (status == "idle" || pending_jobs.is_some_and(|jobs| !jobs.is_empty()))
                 {
@@ -664,8 +675,31 @@ impl App {
                 let uuid = thread_id.to_string();
                 let mut row_actions = Vec::new();
                 if !is_primary {
+                    let can_stop = entry.is_running && !entry.is_closed;
+                    if !self.keymap.subagents.stop_cooperative.is_empty() {
+                        row_actions.push(SelectionRowAction {
+                            id: "stop_cooperative",
+                            keys: self.keymap.subagents.stop_cooperative.clone(),
+                            hint: can_stop
+                                .then(|| {
+                                    self.keymap.subagents.primary_hint(
+                                        "stop_cooperative",
+                                        &self.keymap.subagents.stop_cooperative,
+                                    )
+                                })
+                                .flatten(),
+                            label: "wrap up",
+                            action: can_stop.then(|| {
+                                Box::new(move |tx: &AppEventSender| {
+                                    tx.send(AppEvent::CooperativeStopAgentThread(id));
+                                })
+                                    as crate::bottom_pane::SelectionAction
+                            }),
+                            disabled_hint: None,
+                            dismiss_on_trigger: false,
+                        });
+                    }
                     if !self.keymap.subagents.stop.is_empty() {
-                        let can_stop = entry.is_running && !entry.is_closed;
                         row_actions.push(SelectionRowAction {
                             id: "stop",
                             keys: self.keymap.subagents.stop.clone(),
@@ -796,10 +830,12 @@ impl App {
             }
             ServerNotification::TurnStarted(_) => {
                 self.agents_mut().set_error(thread_id, /*is_error*/ false);
+                self.agents_mut().set_wrap_up_state(thread_id, None);
                 // A turn consumes delivered results; relist once it ends.
                 self.agents_mut().set_pending_jobs(thread_id, /*jobs*/ None);
             }
             ServerNotification::TurnCompleted(completed) => {
+                self.agents_mut().set_wrap_up_state(thread_id, None);
                 if let Some(snapshot) = &completed.context_usage {
                     self.agents_mut()
                         .set_context_snapshot(thread_id, snapshot.clone());

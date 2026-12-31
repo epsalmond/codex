@@ -742,6 +742,63 @@ impl Session {
         self.shutting_down.is_cancelled()
     }
 
+    /// Atomically verifies that this session currently owns an active turn still accepting
+    /// current-turn mailbox delivery, then enqueues a queue-only inter-agent communication into
+    /// `input_queue` without ever waking an idle session or durable sleep.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "active turn check and mailbox enqueue must remain atomic"
+    )]
+    pub(crate) async fn enqueue_active_turn_agent_message(
+        &self,
+        communication: codex_protocol::protocol::InterAgentCommunication,
+        context: crate::agent_communication::AgentCommunicationContext,
+        observers: &[Arc<dyn codex_extension_api::MessageLifecycleContributor>],
+    ) -> crate::RootAgentMessageSendOutcome {
+        let log_content = crate::agent_communication::send_log_content(&communication);
+        let submission_id = {
+            let active = self.active_turn.lock().await;
+            if self.shutting_down.is_cancelled() {
+                return crate::RootAgentMessageSendOutcome::Closed;
+            }
+            let Some(active_turn) = active.as_ref() else {
+                return crate::RootAgentMessageSendOutcome::AlreadyIdle;
+            };
+            if active_turn.finishing.is_some() {
+                return crate::RootAgentMessageSendOutcome::AlreadyIdle;
+            }
+            let turn_state = active_turn.turn_state.lock().await;
+            if !turn_state.accepts_mailbox_delivery_for_current_turn() {
+                return crate::RootAgentMessageSendOutcome::AlreadyIdle;
+            }
+            let submission_id = uuid::Uuid::now_v7().to_string();
+            let delivery = Some(crate::agent_communication::MessageDelivery::publish(
+                &context,
+                communication.id.clone(),
+                observers,
+                /*unconfirmed_results*/ None,
+            ));
+            let accepted = self
+                .input_queue
+                .enqueue_mailbox_communication_if(
+                    crate::PendingAgentMessage::new(communication, delivery),
+                    codex_protocol::turn_input::TurnStartOptions::default(),
+                    || true,
+                )
+                .await;
+            debug_assert!(accepted, "unconditional active-turn enqueue must accept");
+            submission_id
+        };
+        crate::agent_communication::emit_agent_communication_send(
+            &submission_id,
+            &context,
+            log_content.as_deref(),
+            self.thread_id,
+        );
+        crate::agent_communication::emit_agent_communication_receive(&submission_id);
+        crate::RootAgentMessageSendOutcome::Queued { submission_id }
+    }
+
     /// Orders the shutdown admission boundary independently of task abortion, so tests can
     /// prove that a still-owned reservation cannot install its task after admission closes.
     #[cfg(test)]

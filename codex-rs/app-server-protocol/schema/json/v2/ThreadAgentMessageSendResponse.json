@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ThreadAgentMessageSendStatus": {
+      "description": "Delivery outcome for `thread/agentMessage/send`: - `queued`: accepted into the active subagent's queue (confirms queue acceptance, not compliance or completion). - `alreadyIdle`: subagent has no active turn (already idle, completed, or unloaded); no message was queued and no turn started. - `closed`: subagent is already closed; no message was queued.",
+      "enum": [
+        "queued",
+        "alreadyIdle",
+        "closed"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "status": {
+      "$ref": "#/definitions/ThreadAgentMessageSendStatus"
+    },
+    "submissionId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "title": "ThreadAgentMessageSendResponse",
+  "type": "object"
+}

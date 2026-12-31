@@ -6380,7 +6380,8 @@
               "close": null,
               "compact": null,
               "shake": null,
-              "stop": null
+              "stop": null,
+              "stop_cooperative": null
             },
             "vim_normal": {
               "append_after_cursor": null,
@@ -7703,7 +7704,8 @@
             "close": null,
             "compact": null,
             "shake": null,
-            "stop": null
+            "stop": null,
+            "stop_cooperative": null
           }
         },
         "vim_normal": {
@@ -8087,6 +8089,14 @@
             }
           ],
           "description": "Hard-stop the selected active subagent turn."
+        },
+        "stop_cooperative": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Ask the selected active subagent to wrap up and report."
         }
       },
       "type": "object"

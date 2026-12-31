@@ -1051,7 +1051,7 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     }
     app.agents_mut().mark_running(running);
 
-    // Default bindings: active child advertises stop + close and dispatches `s` without dismissing.
+    // Default bindings: active child advertises wrap up + stop + close and dispatches without dismissing.
     let params = app.agent_picker_selection_view_params(/*selected*/ None);
     app.chat_widget.show_selection_view(params);
     insta::assert_snapshot!(
@@ -1065,9 +1065,20 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         .join(" ");
     assert!(
         narrow_normalized.contains(
-            "enter select · / search · s stop · m compact · h shake · x close agent · c close idle · q hide inactive locally · esc back"
+            "enter select · / search · w wrap up · s stop · m compact · h shake · x close agent · c close idle · q hide inactive locally · esc back"
         ),
         "{narrow_active}"
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::CooperativeStopAgentThread(id)) if id == running
+    ));
+    assert_eq!(
+        app.chat_widget.active_view_id(),
+        Some("agent-picker"),
+        "cooperative wrap up keeps the picker open for live status updates"
     );
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
@@ -1097,6 +1108,8 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('/')));
     app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
+    app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
@@ -1106,7 +1119,7 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Esc));
 
-    // Main rejects all row actions; idle accepts compact/shake (not stop); closed rejects stop/compact/shake.
+    // Main rejects all row actions; idle accepts compact/shake (not wrap-up/stop); closed rejects wrap-up/stop/compact/shake.
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Home)); // Main (idx 0)
     assert_eq!(
@@ -1114,6 +1127,8 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
             .selected_index_for_present_view("agent-picker"),
         Some(/*value*/ 0)
     );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     app.chat_widget
@@ -1132,6 +1147,8 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
             .selected_index_for_present_view("agent-picker"),
         Some(/*value*/ 2)
     );
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     assert!(rx.try_recv().is_err());
@@ -1155,6 +1172,8 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         Some(/*value*/ 3)
     );
     app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
+    app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('m')));
@@ -1167,6 +1186,7 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         r#"
         [subagents]
         stop = "f6"
+        stop_cooperative = "f7"
         close = "d"
         "#,
     )
@@ -1179,12 +1199,16 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     let params = app.agent_picker_selection_view_params(Some(/*value*/ 1));
     app.chat_widget.show_selection_view(params);
     let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(rendered.contains("f7 wrap up"), "{rendered}");
     assert!(rendered.contains("f6 stop"), "{rendered}");
     assert!(rendered.contains("d close agent"), "{rendered}");
+    assert!(!rendered.contains("w wrap up"), "{rendered}");
     assert!(!rendered.contains("s stop"), "{rendered}");
     assert!(!rendered.contains("x close agent"), "{rendered}");
 
     // Old defaults no longer fire.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     app.chat_widget
@@ -1198,6 +1222,8 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         .handle_key_event(KeyEvent::from(KeyCode::Char('d')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::F(6)));
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::F(7)));
     assert!(rx.try_recv().is_err());
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -1218,7 +1244,13 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         Some(/*value*/ 1)
     );
 
-    // Custom stop and close dispatch on the active child.
+    // Custom wrap-up, stop, and close dispatch on the active child.
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::F(7)));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::CooperativeStopAgentThread(id)) if id == running
+    ));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::F(6)));
     assert!(matches!(
@@ -1237,6 +1269,7 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
         r#"
         [subagents]
         stop = []
+        stop_cooperative = []
         compact = []
         shake = []
         close = []
@@ -1251,10 +1284,13 @@ async fn picker_subagents_hotkeys_rebind_unbind_respect_search_and_render_footer
     let params = app.agent_picker_selection_view_params(Some(/*value*/ 1));
     app.chat_widget.show_selection_view(params);
     let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(!rendered.contains("wrap up"), "{rendered}");
     assert!(!rendered.contains("stop"), "{rendered}");
     assert!(!rendered.contains("compact"), "{rendered}");
     assert!(!rendered.contains("shake"), "{rendered}");
     assert!(!rendered.contains("close agent"), "{rendered}");
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Char('w')));
     app.chat_widget
         .handle_key_event(KeyEvent::from(KeyCode::Char('s')));
     app.chat_widget

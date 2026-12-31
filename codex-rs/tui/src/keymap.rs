@@ -551,6 +551,7 @@ impl AgentsKeymap {
 #[derive(Clone, Debug)]
 pub(crate) struct SubagentsKeymap {
     pub(crate) stop: Vec<KeyBinding>,
+    pub(crate) stop_cooperative: Vec<KeyBinding>,
     pub(crate) compact: Vec<KeyBinding>,
     pub(crate) shake: Vec<KeyBinding>,
     pub(crate) close: Vec<KeyBinding>,
@@ -1773,6 +1774,7 @@ impl RuntimeKeymap {
 
         let mut subagents = SubagentsKeymap {
             stop: resolve_local!(keymap, defaults, subagents, stop),
+            stop_cooperative: resolve_local!(keymap, defaults, subagents, stop_cooperative),
             compact: resolve_local!(keymap, defaults, subagents, compact),
             shake: resolve_local!(keymap, defaults, subagents, shake),
             close: resolve_local!(keymap, defaults, subagents, close),
@@ -1783,6 +1785,10 @@ impl RuntimeKeymap {
         // or overlapping chord prefixes, while explicit subagents overrides remain authoritative.
         for (configured, bindings) in [
             (keymap.subagents.stop.as_ref(), &mut subagents.stop),
+            (
+                keymap.subagents.stop_cooperative.as_ref(),
+                &mut subagents.stop_cooperative,
+            ),
             (keymap.subagents.compact.as_ref(), &mut subagents.compact),
             (keymap.subagents.shake.as_ref(), &mut subagents.shake),
             (keymap.subagents.close.as_ref(), &mut subagents.close),
@@ -2463,6 +2469,7 @@ impl RuntimeKeymapData {
             },
             subagents: SubagentsKeymap {
                 stop: default_bindings![plain(KeyCode::Char('s'))],
+                stop_cooperative: default_bindings![plain(KeyCode::Char('w'))],
                 compact: default_bindings![plain(KeyCode::Char('m'))],
                 shake: default_bindings![plain(KeyCode::Char('h'))],
                 close: default_bindings![plain(KeyCode::Char('x')), shift(KeyCode::Char('x'))],
@@ -5135,6 +5142,10 @@ mod tests {
             vec![key_hint::plain(KeyCode::Char('s'))]
         );
         assert_eq!(
+            defaults.subagents.stop_cooperative,
+            vec![key_hint::plain(KeyCode::Char('w'))]
+        );
+        assert_eq!(
             defaults.subagents.compact,
             vec![key_hint::plain(KeyCode::Char('m'))]
         );
@@ -5152,11 +5163,16 @@ mod tests {
 
         let mut keymap = TuiKeymap::default();
         keymap.subagents.stop = Some(one("f6"));
+        keymap.subagents.stop_cooperative = Some(one("f7"));
         keymap.subagents.close = Some(one("d"));
         keymap.subagents.compact = Some(one("m"));
         keymap.subagents.shake = Some(one("ctrl-x s"));
         let runtime = RuntimeKeymap::from_config(&keymap).expect("valid custom subagents keymap");
         assert_eq!(runtime.subagents.stop, vec![key_hint::plain(KeyCode::F(6))]);
+        assert_eq!(
+            runtime.subagents.stop_cooperative,
+            vec![key_hint::plain(KeyCode::F(7))]
+        );
         assert_eq!(
             runtime.subagents.close,
             vec![key_hint::plain(KeyCode::Char('d'))]
@@ -5177,18 +5193,31 @@ mod tests {
 
         // Explicit unbinding empties the action without falling back to built-in defaults.
         keymap.subagents.stop = Some(KeybindingsSpec::Many(Vec::new()));
+        keymap.subagents.stop_cooperative = Some(KeybindingsSpec::Many(Vec::new()));
         let runtime = RuntimeKeymap::from_config(&keymap).expect("explicit unbind is valid");
         assert!(runtime.subagents.stop.is_empty());
+        assert!(runtime.subagents.stop_cooperative.is_empty());
         assert_eq!(
             runtime
                 .subagents
                 .primary_hint("stop", &runtime.subagents.stop),
             None
         );
+        assert_eq!(
+            runtime
+                .subagents
+                .primary_hint("stop_cooperative", &runtime.subagents.stop_cooperative),
+            None
+        );
 
         // Duplicate binding within subagents fails with a clear diagnostic.
         keymap.subagents.stop = Some(one("d"));
         expect_conflict(&keymap, "stop", "close");
+
+        keymap.subagents.stop = Some(one("f6"));
+        keymap.subagents.stop_cooperative = Some(one("f6"));
+        expect_conflict(&keymap, "stop", "stop_cooperative");
+        keymap.subagents.stop_cooperative = None;
 
         // Shadowing list navigation fails with a clear diagnostic.
         keymap.subagents.stop = Some(one("j"));

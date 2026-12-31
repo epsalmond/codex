@@ -537,6 +537,7 @@ define_runtime_action_bindings! {
     ],
     "subagents" => Subagents, subagents, subagents [
         stop,
+        stop_cooperative,
         compact,
         shake,
         close,

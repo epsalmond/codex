@@ -321,6 +321,24 @@ impl AgentNavigationState {
         }
     }
 
+    pub(crate) fn wrap_up_state(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<crate::multi_agents::AgentWrapUpState> {
+        self.picker_details(thread_id)
+            .and_then(|details| details.wrap_up_state)
+    }
+
+    pub(crate) fn set_wrap_up_state(
+        &mut self,
+        thread_id: ThreadId,
+        state: Option<crate::multi_agents::AgentWrapUpState>,
+    ) {
+        if self.threads.contains_key(&thread_id) || state.is_none() {
+            self.picker_state.set_wrap_up_state(thread_id, state);
+        }
+    }
+
     pub(crate) fn set_error_from_discovery(&mut self, thread_id: ThreadId, is_error: bool) {
         if self.threads.contains_key(&thread_id) {
             if is_error {
@@ -528,6 +546,7 @@ impl AgentNavigationState {
         } else if !entry.is_closed && !self.turn_observed.contains(&activity.thread_id) {
             self.awaiting_first_turn.insert(activity.thread_id);
         }
+        let was_running = entry.is_running;
         // Spawn hints never follow a stop for the same child, so a stopped child stays stopped
         // here; its later turns arrive as turn/status notifications or `Interacted` activity.
         if activity.is_running_hint
@@ -539,8 +558,13 @@ impl AgentNavigationState {
             entry.is_running = false;
             self.stopped_threads.insert(activity.thread_id);
         }
-        if entry.is_running {
+        let is_running = entry.is_running;
+        if is_running {
             self.dismissed_threads.remove(&activity.thread_id);
+        }
+        if was_running != is_running {
+            self.picker_state
+                .set_wrap_up_state(activity.thread_id, None);
         }
     }
 
@@ -588,6 +612,7 @@ impl AgentNavigationState {
 
     pub(crate) fn mark_stopped(&mut self, thread_id: ThreadId) {
         self.set_pending_jobs(thread_id, None);
+        self.picker_state.set_wrap_up_state(thread_id, None);
         self.picker_state.bump_status_revision(thread_id);
         self.stopped_threads.insert(thread_id);
         self.set_running(thread_id, /*is_running*/ false);
@@ -600,6 +625,7 @@ impl AgentNavigationState {
             .is_some_and(|entry| entry.is_running != is_running)
         {
             self.set_pending_jobs(thread_id, None);
+            self.picker_state.set_wrap_up_state(thread_id, None);
         }
         if let Some(entry) = self.threads.get_mut(&thread_id) {
             entry.is_running = is_running;
@@ -619,6 +645,7 @@ impl AgentNavigationState {
             .is_some_and(|entry| entry.is_running != is_running)
         {
             self.set_pending_jobs(thread_id, None);
+            self.picker_state.set_wrap_up_state(thread_id, None);
         }
         if let Some(entry) = self.threads.get_mut(&thread_id) {
             entry.is_running = is_running;
@@ -645,6 +672,7 @@ impl AgentNavigationState {
     /// this up" by deleting the entry instead, wraparound navigation will silently change shape
     /// mid-session.
     pub(crate) fn mark_closed(&mut self, thread_id: ThreadId) {
+        self.picker_state.set_wrap_up_state(thread_id, None);
         self.picker_state.bump_status_revision(thread_id);
         self.awaiting_first_turn.remove(&thread_id);
         if let Some(entry) = self.threads.get_mut(&thread_id) {
