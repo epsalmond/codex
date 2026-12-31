@@ -64,6 +64,24 @@ pub(crate) struct ReductionAttempt {
 }
 
 impl ChildRequestAdmission {
+    #[cfg(test)]
+    pub(super) fn for_test_with_pending_explicit(
+        handle: ExplicitMaintenanceHandle,
+        before_tokens: i64,
+        outcome: ContextReductionOutcome,
+        summary: String,
+    ) -> Self {
+        Self {
+            pending_explicit: Some(PendingExplicitMeasurement {
+                handle,
+                before_tokens,
+                outcome,
+                summary,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(super) async fn finalize_aborted_explicit(
         &mut self,
         sess: &Arc<Session>,

@@ -216,12 +216,12 @@ impl ExplicitMaintenanceHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if clear_in_flight {
-            sess.state.lock().await.explicit_maintenance_in_flight = false;
-        }
         let Some(delivery) = delivery else {
             return;
         };
+        if clear_in_flight {
+            sess.state.lock().await.explicit_maintenance_in_flight = false;
+        }
         let result = ExplicitMaintenanceResult::new(
             delivery.request_id,
             delivery.target_label,
@@ -1151,5 +1151,94 @@ impl SessionTask for ExplicitMaintenanceTask {
                 /*clear_in_flight*/ true,
             )
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::make_session_and_context;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn stale_duplicate_finish_cannot_clear_subsequent_in_flight_flag() {
+        let (session, _) = make_session_and_context().await;
+        let session = Arc::new(session);
+        let (tx, rx) = oneshot::channel();
+        let handle = ExplicitMaintenanceHandle::new(
+            "req-1".to_string(),
+            "/root/worker".to_string(),
+            ExplicitMaintenanceOp::Compact,
+            /*parent*/ None,
+            Some(tx),
+        );
+
+        session.state.lock().await.explicit_maintenance_in_flight = true;
+        handle
+            .finish(
+                &session,
+                ExplicitMaintenanceStatus::Applied,
+                Some(1000),
+                Some(400),
+                Some("done".to_string()),
+                /*clear_in_flight*/ true,
+            )
+            .await;
+        assert!(!session.state.lock().await.explicit_maintenance_in_flight);
+        let first = rx.await.expect("first finish delivers result");
+        assert_eq!(first.status, ExplicitMaintenanceStatus::Applied);
+
+        // Simulate a newer maintenance request starting; a racing/stale finish on the
+        // already-consumed handle must not clear the newer request's in_flight flag.
+        session.state.lock().await.explicit_maintenance_in_flight = true;
+        handle
+            .finish(
+                &session,
+                ExplicitMaintenanceStatus::Cancelled,
+                /*tokens_before*/ None,
+                /*tokens_after*/ None,
+                Some("stale".to_string()),
+                /*clear_in_flight*/ true,
+            )
+            .await;
+        assert!(
+            session.state.lock().await.explicit_maintenance_in_flight,
+            "stale duplicate finish must not clear a subsequent request's in_flight flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_aborted_explicit_releases_in_flight_and_delivers_cancelled_result() {
+        let (session, _) = make_session_and_context().await;
+        let session = Arc::new(session);
+        let (tx, rx) = oneshot::channel();
+        let handle = ExplicitMaintenanceHandle::new(
+            "req-abort".to_string(),
+            "/root/worker".to_string(),
+            ExplicitMaintenanceOp::Shake {
+                mode: ShakeMode::Elide,
+                expected_fingerprint: None,
+            },
+            /*parent*/ None,
+            Some(tx),
+        );
+
+        session.state.lock().await.explicit_maintenance_in_flight = true;
+        let mut admission =
+            super::super::request_admission::ChildRequestAdmission::for_test_with_pending_explicit(
+                handle,
+                12_000,
+                ContextReductionOutcome::Shaken,
+                "shook".to_string(),
+            );
+        admission
+            .finalize_aborted_explicit(&session, &CodexErr::TurnAborted)
+            .await;
+
+        assert!(!session.state.lock().await.explicit_maintenance_in_flight);
+        let result = rx.await.expect("aborted rebuild delivers result");
+        assert_eq!(result.status, ExplicitMaintenanceStatus::Cancelled);
+        assert_eq!(result.tokens_before, Some(12_000));
+        assert_eq!(result.tokens_after, None);
     }
 }

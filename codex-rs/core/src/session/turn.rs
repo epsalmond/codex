@@ -2712,12 +2712,22 @@ async fn run_sampling_request(
                 break (prompt, true);
             };
             drop(prompt);
-            if plan
+            let installed = match plan
                 .install(&sess, &step_context, &input.history, &mut ran_pre_compact)
-                .await?
+                .await
             {
+                Ok(installed) => installed,
+                Err(err) => {
+                    admission.finalize_aborted_explicit(&sess, &err).await;
+                    return Err(err);
+                }
+            };
+            if installed {
                 if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await
                 {
+                    admission
+                        .finalize_aborted_explicit(&sess, &CodexErr::TurnAborted)
+                        .await;
                     return Ok(None);
                 }
                 ran_pre_compact = false;
@@ -2818,14 +2828,17 @@ async fn run_sampling_request(
                 top_level_instructions.clone(),
             )));
         }
-        if guardian {
-            crate::guardian::prepare_guardian_prompt(
+        if guardian
+            && let Err(err) = crate::guardian::prepare_guardian_prompt(
                 &sess,
                 &mut prompt,
                 step_context.as_ref(),
                 &responses_metadata,
             )
-            .await?;
+            .await
+        {
+            admission.finalize_aborted_explicit(&sess, &err).await;
+            return Err(err);
         }
         if let Some(prefix_prompt) = prefix_prompt {
             responses_metadata.shake_guard = Some(Arc::new(ShakeRequestGuard {
@@ -2845,7 +2858,7 @@ async fn run_sampling_request(
                 return Err(err);
             }
         };
-        match admission
+        let decision = match admission
             .check(
                 &sess,
                 &step_context,
@@ -2853,8 +2866,15 @@ async fn run_sampling_request(
                 &context,
                 &cancellation_token,
             )
-            .await?
+            .await
         {
+            Ok(decision) => decision,
+            Err(err) => {
+                admission.finalize_aborted_explicit(&sess, &err).await;
+                return Err(err);
+            }
+        };
+        match decision {
             super::request_admission::Admission::Proceed => {}
             super::request_admission::Admission::Rebuild => continue,
             super::request_admission::Admission::Insufficient { limit_tokens } => {

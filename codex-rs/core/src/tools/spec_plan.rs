@@ -2092,9 +2092,12 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                 registry.register_trusted_with_exposure(Arc::new(CloseAgentsHandlerV2), exposure);
             }
             // Top-level parent-to-descendant context maintenance tools (outside the reserved
-            // `collaboration` namespace).
-            registry.register_trusted_with_exposure(Arc::new(ShakeAgentHandler), exposure);
-            registry.register_trusted_with_exposure(Arc::new(CompactAgentHandler), exposure);
+            // `collaboration` namespace). Registered with standard `Direct` exposure (like
+            // `get_context_settings` / `update_context_settings`) so direct models see them
+            // directly while `CodeModeOnly` models call them via Code Mode without expanding
+            // direct-only tool lists.
+            registry.add(ShakeAgentHandler);
+            registry.add(CompactAgentHandler);
         } else {
             let agent_type_description =
                 agent_type_description(turn_context, context.default_agent_type_description);
