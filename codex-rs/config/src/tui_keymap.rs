@@ -580,6 +580,8 @@ pub struct TuiAgentsKeymap {
 pub struct TuiSubagentsKeymap {
     /// Hard-stop the selected active subagent turn.
     pub stop: Option<KeybindingsSpec>,
+    /// Ask the selected active subagent to wrap up and report.
+    pub stop_cooperative: Option<KeybindingsSpec>,
     /// Compact the selected subagent's context when supported.
     pub compact: Option<KeybindingsSpec>,
     /// Shake the selected subagent's context when supported.
@@ -984,6 +986,7 @@ mod tests {
         let toml_input = r#"
             [subagents]
             stop = "f6"
+            stop_cooperative = "w"
             compact = "ctrl-x c"
             shake = ["alt-s", "shift-s"]
             close = []
@@ -993,6 +996,7 @@ mod tests {
             keymap.subagents,
             TuiSubagentsKeymap {
                 stop: Some(KeybindingsSpec::One(KeybindingSpec("f6".to_string()))),
+                stop_cooperative: Some(KeybindingsSpec::One(KeybindingSpec("w".to_string()))),
                 compact: Some(KeybindingsSpec::One(KeybindingSpec("ctrl-x c".to_string()))),
                 shake: Some(KeybindingsSpec::Many(vec![
                     KeybindingSpec("alt-s".to_string()),

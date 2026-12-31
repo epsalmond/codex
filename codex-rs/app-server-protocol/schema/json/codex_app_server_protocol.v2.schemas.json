@@ -2512,6 +2512,31 @@
           "type": "object"
         },
         {
+          "description": "Queue a root-authored inter-agent message for an owned active descendant subagent, checking that the calling connection owns a root ancestor of the target thread.",
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
+                "thread/agentMessage/send"
+              ],
+              "title": "Thread/agentMessage/sendRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ThreadAgentMessageSendParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Thread/agentMessage/sendRequest",
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "$ref": "#/definitions/RequestId"
@@ -21906,6 +21931,53 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "ThreadAgentCloseResponse",
       "type": "object"
+    },
+    "ThreadAgentMessageSendParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "description": "Queue a root-authored inter-agent message for an owned active descendant subagent.\n\nOnly connections that own a root ancestor of `thread_id` are authorized; root threads and unrelated threads are rejected. Messages are queued only while the target subagent has an active turn; idle, unloaded, or closed subagents are reported truthfully without starting a new turn.",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "threadId"
+      ],
+      "title": "ThreadAgentMessageSendParams",
+      "type": "object"
+    },
+    "ThreadAgentMessageSendResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/ThreadAgentMessageSendStatus"
+        },
+        "submissionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "ThreadAgentMessageSendResponse",
+      "type": "object"
+    },
+    "ThreadAgentMessageSendStatus": {
+      "description": "Delivery outcome for `thread/agentMessage/send`: - `queued`: accepted into the active subagent's queue (confirms queue acceptance, not compliance or completion). - `alreadyIdle`: subagent has no active turn (already idle, completed, or unloaded); no message was queued and no turn started. - `closed`: subagent is already closed; no message was queued.",
+      "enum": [
+        "queued",
+        "alreadyIdle",
+        "closed"
+      ],
+      "type": "string"
     },
     "ThreadApproveGuardianDeniedActionParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",

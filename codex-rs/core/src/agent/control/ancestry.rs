@@ -38,6 +38,35 @@ pub(crate) enum OwnedAgentTarget {
     },
 }
 
+/// Verified descendant target state within the same runtime, distinguishing closed descendants
+/// from unauthorized targets without implicitly reloading unloaded threads.
+pub(crate) enum OwnedDescendantResolution {
+    /// A direct or transitive open descendant whose runtime is currently loaded.
+    Loaded { thread: Arc<CodexThread> },
+    /// A direct or transitive open descendant whose runtime is not currently loaded.
+    Unloaded,
+    /// A direct or transitive descendant that is closed (or whose intermediate ancestor is closed).
+    Closed,
+}
+
+enum SameRuntimeTarget {
+    SelfThread {
+        thread: Arc<CodexThread>,
+        agent_path: Option<AgentPath>,
+    },
+    LoadedDescendant {
+        thread: Arc<CodexThread>,
+        agent_path: Option<AgentPath>,
+    },
+    UnloadedDescendant {
+        thread_id: ThreadId,
+        agent_path: Option<AgentPath>,
+    },
+    ClosedDescendant {
+        label: String,
+    },
+}
+
 pub(crate) fn unloaded_agent_context_settings_error(
     thread_id: ThreadId,
     agent_path: Option<&AgentPath>,
@@ -58,6 +87,56 @@ impl LocalAgentRuntime {
         caller: ThreadId,
         target: ThreadId,
     ) -> CodexResult<OwnedAgentTarget> {
+        match self
+            .verify_same_runtime_target_inner(caller, target)
+            .await?
+        {
+            SameRuntimeTarget::SelfThread { thread, agent_path } => {
+                Ok(OwnedAgentTarget::SelfThread { thread, agent_path })
+            }
+            SameRuntimeTarget::LoadedDescendant { thread, agent_path } => {
+                Ok(OwnedAgentTarget::LoadedDescendant { thread, agent_path })
+            }
+            SameRuntimeTarget::UnloadedDescendant {
+                thread_id,
+                agent_path,
+            } => Ok(OwnedAgentTarget::UnloadedDescendant {
+                thread_id,
+                agent_path,
+            }),
+            SameRuntimeTarget::ClosedDescendant { label } => Err(closed_agent_error(&label)),
+        }
+    }
+
+    /// Resolves a direct/transitive descendant of `caller` in the same runtime, classifying
+    /// loaded, unloaded, and closed descendants while rejecting self and unauthorized targets.
+    ///
+    /// Never reloads an unloaded thread, starts a turn, or reads foreign runtimes.
+    pub(crate) async fn resolve_owned_descendant_target(
+        &self,
+        caller: ThreadId,
+        target: ThreadId,
+    ) -> CodexResult<OwnedDescendantResolution> {
+        match self
+            .verify_same_runtime_target_inner(caller, target)
+            .await?
+        {
+            SameRuntimeTarget::SelfThread { .. } => Err(CodexErr::InvalidRequest(format!(
+                "cannot target root thread `{target}`; only owned descendant subagents can be targeted"
+            ))),
+            SameRuntimeTarget::LoadedDescendant { thread, .. } => {
+                Ok(OwnedDescendantResolution::Loaded { thread })
+            }
+            SameRuntimeTarget::UnloadedDescendant { .. } => Ok(OwnedDescendantResolution::Unloaded),
+            SameRuntimeTarget::ClosedDescendant { .. } => Ok(OwnedDescendantResolution::Closed),
+        }
+    }
+
+    async fn verify_same_runtime_target_inner(
+        &self,
+        caller: ThreadId,
+        target: ThreadId,
+    ) -> CodexResult<SameRuntimeTarget> {
         let state = self.upgrade()?;
         let caller_thread = state.get_thread(caller).await.map_err(|_| {
             CodexErr::UnsupportedOperation(format!(
@@ -87,7 +166,7 @@ impl LocalAgentRuntime {
         )?;
 
         if target == caller {
-            return Ok(OwnedAgentTarget::SelfThread {
+            return Ok(SameRuntimeTarget::SelfThread {
                 thread: caller_thread,
                 agent_path: caller_path,
             });
@@ -126,7 +205,9 @@ impl LocalAgentRuntime {
                     .as_ref()
                     .is_some_and(|caller_path| caller_path.is_ancestor_of(&closed_path));
             if was_descendant {
-                return Err(closed_agent_error(closed_path.as_str()));
+                return Ok(SameRuntimeTarget::ClosedDescendant {
+                    label: closed_path.to_string(),
+                });
             }
             return Err(not_owned_descendant_error(caller_path.as_ref(), target));
         }
@@ -139,7 +220,7 @@ impl LocalAgentRuntime {
                 .and_then(|metadata| metadata.agent_path)
                 .map(|path| path.to_string())
                 .unwrap_or_else(|| target.to_string());
-            return Err(closed_agent_error(&label));
+            return Ok(SameRuntimeTarget::ClosedDescendant { label });
         }
 
         let target_meta = self.registry.agent_metadata_for_thread(target);
@@ -184,14 +265,14 @@ impl LocalAgentRuntime {
             && self.any_intermediate_path_has_closed_tombstone(caller_path, target_path)
         {
             let label = target_label(target, Some(target_path));
-            return Err(closed_agent_error(&label));
+            return Ok(SameRuntimeTarget::ClosedDescendant { label });
         }
         if self
             .any_live_intermediate_has_closed_tombstone(&state, caller, target)
             .await
         {
             let label = target_label(target, target_path.as_ref());
-            return Err(closed_agent_error(&label));
+            return Ok(SameRuntimeTarget::ClosedDescendant { label });
         }
 
         match loaded_target {
@@ -200,14 +281,14 @@ impl LocalAgentRuntime {
                     || matches!(thread.agent_status().await, AgentStatus::Shutdown)
                 {
                     let label = target_label(target, target_path.as_ref());
-                    return Err(closed_agent_error(&label));
+                    return Ok(SameRuntimeTarget::ClosedDescendant { label });
                 }
-                Ok(OwnedAgentTarget::LoadedDescendant {
+                Ok(SameRuntimeTarget::LoadedDescendant {
                     thread,
                     agent_path: target_path,
                 })
             }
-            None => Ok(OwnedAgentTarget::UnloadedDescendant {
+            None => Ok(SameRuntimeTarget::UnloadedDescendant {
                 thread_id: target,
                 agent_path: target_path,
             }),

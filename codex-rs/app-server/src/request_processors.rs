@@ -190,6 +190,9 @@ use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadAgentCloseParams;
 use codex_app_server_protocol::ThreadAgentCloseResponse;
+use codex_app_server_protocol::ThreadAgentMessageSendParams;
+use codex_app_server_protocol::ThreadAgentMessageSendResponse;
+use codex_app_server_protocol::ThreadAgentMessageSendStatus;
 use codex_app_server_protocol::ThreadApproveGuardianDeniedActionParams;
 use codex_app_server_protocol::ThreadApproveGuardianDeniedActionResponse;
 use codex_app_server_protocol::ThreadArchiveParams;
@@ -352,6 +355,7 @@ use codex_core::ForkSnapshot;
 use codex_core::McpManager;
 use codex_core::NewThread;
 use codex_core::NotSubmittedReason;
+use codex_core::RootAgentMessageSendOutcome;
 #[cfg(test)]
 use codex_core::SessionMeta;
 use codex_core::StartThreadOptions;

@@ -5794,6 +5794,29 @@ class ThreadAgentCloseResponse(BaseModel):
     )
 
 
+class ThreadAgentMessageSendParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    message: str
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ThreadAgentMessageSendStatus(Enum):
+    queued = "queued"
+    already_idle = "alreadyIdle"
+    closed = "closed"
+
+
+class ThreadAgentMessageSendResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    status: ThreadAgentMessageSendStatus
+    submission_id: Annotated[str | None, Field(alias="submissionId")] = None
+
+
 class ThreadApproveGuardianDeniedActionParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -8463,6 +8486,17 @@ class ThreadAgentCloseRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["thread/agent/close"], Field(title="Thread/agent/closeRequestMethod")]
     params: ThreadAgentCloseParams
+
+
+class ThreadAgentMessageSendRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/agentMessage/send"], Field(title="Thread/agentMessage/sendRequestMethod")
+    ]
+    params: ThreadAgentMessageSendParams
 
 
 class ThreadDeleteRequest(BaseModel):
@@ -15579,6 +15613,7 @@ class ClientRequest(
         | ThreadForkRequest
         | ThreadArchiveRequest
         | ThreadAgentCloseRequest
+        | ThreadAgentMessageSendRequest
         | ThreadDeleteRequest
         | ThreadUnsubscribeRequest
         | ThreadNameSetRequest
@@ -15697,6 +15732,7 @@ class ClientRequest(
         | ThreadForkRequest
         | ThreadArchiveRequest
         | ThreadAgentCloseRequest
+        | ThreadAgentMessageSendRequest
         | ThreadDeleteRequest
         | ThreadUnsubscribeRequest
         | ThreadNameSetRequest

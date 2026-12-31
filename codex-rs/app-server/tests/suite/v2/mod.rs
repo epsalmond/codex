@@ -158,6 +158,7 @@ mod skills_list;
 mod sleep;
 mod sqlite_recovery;
 mod thread_agent_close;
+mod thread_agent_message_send;
 mod thread_archive;
 mod thread_attachments;
 mod thread_delete;

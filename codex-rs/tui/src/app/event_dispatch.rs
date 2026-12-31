@@ -4076,6 +4076,18 @@ impl App {
             AppEvent::StopAgentThread(thread_id) => {
                 self.stop_agent_picker_thread(app_server, thread_id).await;
             }
+            AppEvent::CooperativeStopAgentThread(thread_id) => {
+                self.cooperative_stop_agent_picker_thread(app_server, thread_id);
+            }
+            AppEvent::CooperativeStopAgentThreadFinished {
+                scope_root,
+                thread_id,
+                result,
+            } => {
+                self.finish_cooperative_stop_agent_picker_thread(
+                    app_server, scope_root, thread_id, result,
+                );
+            }
             AppEvent::CloseAgentThread(thread_id) => {
                 self.request_close_agent_picker_thread(tui, app_server, thread_id)
                     .await?;

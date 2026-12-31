@@ -579,6 +579,14 @@ pub(crate) enum AppEvent {
     SelectAgentThread(ThreadId),
     /// Hard-stop the selected active subagent turn via `turn/interrupt`.
     StopAgentThread(ThreadId),
+    /// Ask the selected active subagent to wrap up and report via `thread/agentMessage/send`.
+    CooperativeStopAgentThread(ThreadId),
+    /// Completion of an in-flight `thread/agentMessage/send` cooperative wrap-up request.
+    CooperativeStopAgentThreadFinished {
+        scope_root: ThreadId,
+        thread_id: ThreadId,
+        result: Result<codex_app_server_protocol::ThreadAgentMessageSendResponse, String>,
+    },
     /// Request closing a child and its descendants (prompts for confirmation if active).
     CloseAgentThread(ThreadId),
     /// Confirmed close of a child and its descendants after active-subtree confirmation.

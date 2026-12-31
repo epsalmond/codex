@@ -86,6 +86,13 @@ const PAGINATED_FULL_HISTORY_DEPRECATION_SUMMARY: &str = "Full-history hydration
 const PAGINATED_THREAD_READ_DEPRECATION_SUMMARY: &str = "Full-history hydration is deprecated for paginated threads; omit `includeTurns` or set it to `false`, then page with `thread/turns/list` and `thread/items/list`.";
 
 const MAX_STREAM_SEARCH_TERM_BYTES: usize = 64 * 1024;
+const MAX_AGENT_MESSAGE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy)]
+enum OwnedDescendantAction {
+    Close,
+    SendAgentMessage,
+}
 
 fn navigation_trial_enabled_by_user(stack: &codex_config::ConfigLayerStack) -> bool {
     let key = codex_features::Feature::SemanticNavigationTrial.key();
@@ -874,6 +881,63 @@ impl ThreadRequestProcessor {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) async fn thread_agent_message_send(
+        &self,
+        connection_id: ConnectionId,
+        params: ThreadAgentMessageSendParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let target_thread_id = ThreadId::from_string(&params.thread_id)
+            .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
+        if params.message.trim().is_empty() {
+            return Err(invalid_params("message must not be empty".to_string()));
+        }
+        if params.message.len() > MAX_AGENT_MESSAGE_BYTES {
+            return Err(invalid_params(format!(
+                "message exceeds maximum length of {MAX_AGENT_MESSAGE_BYTES} bytes"
+            )));
+        }
+
+        let root_id = self
+            .verify_owned_descendant(
+                connection_id,
+                target_thread_id,
+                OwnedDescendantAction::SendAgentMessage,
+            )
+            .await?;
+
+        let outcome = self
+            .thread_manager
+            .send_root_agent_message_if_active(root_id, target_thread_id, params.message)
+            .await
+            .map_err(|err| match err.details() {
+                CodexErrorDetails::InvalidRequest(message)
+                | CodexErrorDetails::UnsupportedOperation(message) => {
+                    invalid_request(message.clone())
+                }
+                _ => internal_error(format!(
+                    "failed to send agent message to {target_thread_id}: {err}"
+                )),
+            })?;
+
+        let response = match outcome {
+            RootAgentMessageSendOutcome::Queued { submission_id } => {
+                ThreadAgentMessageSendResponse {
+                    status: ThreadAgentMessageSendStatus::Queued,
+                    submission_id: Some(submission_id),
+                }
+            }
+            RootAgentMessageSendOutcome::AlreadyIdle => ThreadAgentMessageSendResponse {
+                status: ThreadAgentMessageSendStatus::AlreadyIdle,
+                submission_id: None,
+            },
+            RootAgentMessageSendOutcome::Closed => ThreadAgentMessageSendResponse {
+                status: ThreadAgentMessageSendStatus::Closed,
+                submission_id: None,
+            },
+        };
+        Ok(Some(response.into()))
     }
 
     pub(crate) async fn thread_increment_elicitation(
@@ -2267,7 +2331,7 @@ impl ThreadRequestProcessor {
             )
         })?;
 
-        self.verify_owned_descendant(connection_id, thread_id)
+        self.verify_owned_descendant(connection_id, thread_id, OwnedDescendantAction::Close)
             .await
             .map_err(|err| (err, Vec::new()))?;
 
@@ -2427,6 +2491,7 @@ impl ThreadRequestProcessor {
         &self,
         connection_id: ConnectionId,
         target_thread_id: ThreadId,
+        action: OwnedDescendantAction,
     ) -> Result<ThreadId, JSONRPCErrorError> {
         let owned_threads = self
             .thread_state_manager
@@ -2464,7 +2529,7 @@ impl ThreadRequestProcessor {
                 Ok(subtree) => subtree,
                 Err(err) => {
                     warn!(
-                        "failed to list spawned subtree for owned root {owned_root_id} while authorizing close of {target_thread_id}: {}",
+                        "failed to list spawned subtree for owned root {owned_root_id} while authorizing descendant operation on {target_thread_id}: {}",
                         err.message
                     );
                     continue;
@@ -2476,9 +2541,14 @@ impl ThreadRequestProcessor {
         }
 
         if owned_roots.contains(&target_thread_id) {
-            return Err(invalid_request(format!(
-                "cannot close root thread {target_thread_id}; only owned descendant subagents can be closed"
-            )));
+            return Err(invalid_request(match action {
+                OwnedDescendantAction::Close => format!(
+                    "cannot close root thread {target_thread_id}; only owned descendant subagents can be closed"
+                ),
+                OwnedDescendantAction::SendAgentMessage => format!(
+                    "cannot send agent message to root thread {target_thread_id}; only owned descendant subagents can be targeted"
+                ),
+            }));
         }
 
         Err(invalid_request(format!(

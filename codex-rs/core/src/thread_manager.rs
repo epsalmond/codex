@@ -23,9 +23,15 @@ use crate::CodexThreadSettingsOverrides;
 use crate::agent::AgentStatus;
 use crate::agent::LocalAgentControl;
 use crate::agent::api::AgentControl;
+use crate::agent::api::AgentInput;
+use crate::agent::api::AgentTarget;
+use crate::agent::api::SendRequest;
 use crate::agent::control::AgentControlInit;
+use crate::agent::control::ancestry::OwnedDescendantResolution;
 use crate::agent::host::InheritedSessionId;
 use crate::agent::host::ServiceTierAcceptance;
+use crate::agent::types::AgentMessage;
+use crate::agent::types::MessageDeliveryMode;
 use crate::agents_md_manager::SessionInstructions;
 use crate::attestation::AttestationProvider;
 use crate::code_mode_host::LocalServerOutputProvider;
@@ -95,6 +101,7 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::models::BaseInstructions;
@@ -114,6 +121,7 @@ use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnEnvironmentRequest;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::W3cTraceContext;
+use codex_protocol::turn_input::TurnStartOptions;
 use codex_rollout::state_db::StateDbHandle;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use codex_skills_extension::HostSkillsService;
@@ -886,6 +894,18 @@ fn apply_exec_resume_polling_fallback(
     // observe its work and exits after one root turn. It must poll, or its children would be
     // orphaned. Keep this runtime override out of stored user config.
     config.multi_agent_v2.agent_polling = AgentPolling::Enabled;
+}
+
+/// Truthful result of sending a root-authored queue-only inter-agent message to an owned
+/// descendant subagent only while that descendant has an active turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootAgentMessageSendOutcome {
+    /// Accepted into the active subagent's queue; confirms queue acceptance, not compliance or completion.
+    Queued { submission_id: String },
+    /// The subagent had no active turn (idle, completed, or unloaded); nothing was queued and no turn started.
+    AlreadyIdle,
+    /// The subagent is already closed; nothing was queued.
+    Closed,
 }
 
 impl ThreadManager {
@@ -2048,6 +2068,121 @@ impl ThreadManager {
                 })?;
         }
         Ok(false)
+    }
+
+    /// Queues a root-authored `QueueOnly` inter-agent message for an owned descendant subagent
+    /// only while that descendant currently has an active turn.
+    ///
+    /// Idle, unloaded, or closed descendants are reported truthfully without reloading threads
+    /// or starting a new turn.
+    pub async fn send_root_agent_message_if_active(
+        &self,
+        root_id: ThreadId,
+        target_id: ThreadId,
+        message: String,
+    ) -> CodexResult<RootAgentMessageSendOutcome> {
+        if root_id == target_id {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot send agent message to root thread `{target_id}`; only owned descendant subagents can be targeted"
+            )));
+        }
+
+        let root_thread = match self.get_thread(root_id).await {
+            Ok(thread) => thread,
+            Err(err) if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) => {
+                if let Ok(target_thread) = self.get_thread(target_id).await {
+                    if !target_thread.is_running()
+                        || matches!(target_thread.agent_status().await, AgentStatus::Shutdown)
+                    {
+                        return Ok(RootAgentMessageSendOutcome::Closed);
+                    }
+                    if target_thread.has_active_turn().await {
+                        return Err(CodexErr::UnsupportedOperation(format!(
+                            "root thread `{root_id}` is not loaded"
+                        )));
+                    }
+                    return Ok(RootAgentMessageSendOutcome::AlreadyIdle);
+                }
+                if self.stored_spawn_target_is_closed(root_id, target_id).await {
+                    return Ok(RootAgentMessageSendOutcome::Closed);
+                }
+                return Ok(RootAgentMessageSendOutcome::AlreadyIdle);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let local_runtime = &root_thread.session.services.local_agent_runtime;
+        let target_thread = match local_runtime
+            .resolve_owned_descendant_target(root_id, target_id)
+            .await?
+        {
+            OwnedDescendantResolution::Closed => return Ok(RootAgentMessageSendOutcome::Closed),
+            OwnedDescendantResolution::Unloaded => {
+                return Ok(RootAgentMessageSendOutcome::AlreadyIdle);
+            }
+            OwnedDescendantResolution::Loaded { thread } => thread,
+        };
+
+        if !target_thread.is_running()
+            || matches!(target_thread.agent_status().await, AgentStatus::Shutdown)
+        {
+            return Ok(RootAgentMessageSendOutcome::Closed);
+        }
+        if !target_thread.has_active_turn().await {
+            return Ok(RootAgentMessageSendOutcome::AlreadyIdle);
+        }
+
+        local_runtime.register_session_root(root_id, /*parent*/ None);
+        let resume_config = (*root_thread.config().await).clone();
+        match root_thread
+            .session
+            .services
+            .agent_control
+            .send(SendRequest {
+                caller: root_id,
+                target: AgentTarget::Id(target_id),
+                resume_config,
+                input: AgentInput::Message {
+                    message: AgentMessage::Plaintext(message),
+                    mode: MessageDeliveryMode::QueueOnly,
+                    source_tool_call_id: None,
+                    source_response_id: None,
+                },
+                start_options: TurnStartOptions::default(),
+            })
+            .await
+        {
+            Ok(receipt) => Ok(RootAgentMessageSendOutcome::Queued {
+                submission_id: receipt.submission_id,
+            }),
+            Err(_) if local_runtime.is_agent_closed(target_id) => {
+                Ok(RootAgentMessageSendOutcome::Closed)
+            }
+            Err(err) if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) => {
+                Ok(RootAgentMessageSendOutcome::AlreadyIdle)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn stored_spawn_target_is_closed(&self, root_id: ThreadId, target_id: ThreadId) -> bool {
+        if let Ok(descendants) = self.state.list_spawned_descendants(root_id).await
+            && descendants.iter().any(|descendant| {
+                descendant.thread_id == target_id
+                    && descendant.edge_status == crate::agent::types::ThreadSpawnEdgeStatus::Closed
+            })
+        {
+            return true;
+        }
+        self.state
+            .read_stored_thread(ReadThreadParams {
+                thread_id: target_id,
+                include_archived: true,
+                include_history: false,
+            })
+            .await
+            .ok()
+            .is_some_and(|stored| stored.archived_at.is_some())
     }
 
     /// Closes a Multi-Agent V2 subagent and its descendants before a client archives or

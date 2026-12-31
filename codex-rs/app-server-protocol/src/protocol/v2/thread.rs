@@ -835,6 +835,41 @@ pub struct ThreadAgentCloseParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadAgentCloseResponse {}
 
+/// Queue a root-authored inter-agent message for an owned active descendant subagent.
+///
+/// Only connections that own a root ancestor of `thread_id` are authorized; root threads and
+/// unrelated threads are rejected. Messages are queued only while the target subagent has an
+/// active turn; idle, unloaded, or closed subagents are reported truthfully without starting a
+/// new turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadAgentMessageSendParams {
+    pub thread_id: String,
+    pub message: String,
+}
+
+/// Delivery outcome for `thread/agentMessage/send`:
+/// - `queued`: accepted into the active subagent's queue (confirms queue acceptance, not compliance or completion).
+/// - `alreadyIdle`: subagent has no active turn (already idle, completed, or unloaded); no message was queued and no turn started.
+/// - `closed`: subagent is already closed; no message was queued.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ThreadAgentMessageSendStatus {
+    Queued,
+    AlreadyIdle,
+    Closed,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadAgentMessageSendResponse {
+    pub status: ThreadAgentMessageSendStatus,
+    pub submission_id: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]

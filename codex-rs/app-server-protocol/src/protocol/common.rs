@@ -644,6 +644,13 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadAgentCloseResponse,
     },
+    /// Queue a root-authored inter-agent message for an owned active descendant subagent,
+    /// checking that the calling connection owns a root ancestor of the target thread.
+    ThreadAgentMessageSend => "thread/agentMessage/send" {
+        params: v2::ThreadAgentMessageSendParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadAgentMessageSendResponse,
+    },
     ThreadDelete => "thread/delete" {
         params: v2::ThreadDeleteParams,
         inspect_params: true,

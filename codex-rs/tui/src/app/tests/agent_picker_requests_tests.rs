@@ -994,3 +994,297 @@ async fn close_agent_confirms_active_subtree_and_closes_idle_immediately() -> Re
     proxy.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn cooperative_stop_reports_pending_queued_already_idle_closed_and_error_truthfully()
+-> Result<()> {
+    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let root = ThreadId::from_u128(/*value*/ 90);
+    let queued_child = ThreadId::from_u128(/*value*/ 91);
+    let idle_race_child = ThreadId::from_u128(/*value*/ 92);
+    let closed_race_child = ThreadId::from_u128(/*value*/ 93);
+    let error_child = ThreadId::from_u128(/*value*/ 94);
+    app.bind_task_root(root);
+    app.bind_thread_view(Some(root));
+    for (id, name) in [
+        (root, None),
+        (queued_child, Some("Runner")),
+        (idle_race_child, Some("Racing")),
+        (closed_race_child, Some("Closing")),
+        (error_child, Some("Failing")),
+    ] {
+        app.upsert_agent_picker_thread(
+            id,
+            name.map(str::to_string),
+            Some("worker".to_string()),
+            /*is_closed*/ false,
+        );
+        if id != root {
+            app.agents_mut().set_parent_thread(id, root);
+            app.agents_mut().mark_running(id);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let websocket_url = format!("ws://{}", listener.local_addr()?);
+    let sent_requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let sent_requests_server = Arc::clone(&sent_requests);
+    let first_gate = Arc::new(Semaphore::new(/*permits*/ 0));
+    let first_gate_server = Arc::clone(&first_gate);
+    let first_seen = Arc::new(tokio::sync::Notify::new());
+    let first_seen_server = Arc::clone(&first_seen);
+    let queued_child_str = queued_child.to_string();
+    let idle_race_child_str = idle_race_child.to_string();
+    let closed_race_child_str = closed_race_child.to_string();
+    let error_child_str = error_child.to_string();
+
+    let proxy = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let websocket = accept_async(stream).await?;
+        let (mut sink, mut source) = websocket.split();
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Message>();
+        let writer = tokio::spawn(async move {
+            while let Some(message) = write_rx.recv().await {
+                sink.send(message).await?;
+            }
+            Ok::<_, color_eyre::Report>(())
+        });
+        while let Some(frame) = source.next().await {
+            let text = match frame? {
+                Message::Text(text) => text,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let request: serde_json::Value = serde_json::from_str(&text)?;
+            let Some(method) = request["method"].as_str() else {
+                continue;
+            };
+            if method == "initialize" {
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "userAgent": "codex-tui-test",
+                        "codexHome": "/tmp/codex-tui-test"
+                    }
+                });
+                write_tx
+                    .send(Message::Text(response.to_string().into()))
+                    .expect("test writer open");
+            } else if method == "thread/agentMessage/send" {
+                let params = request["params"].clone();
+                sent_requests_server
+                    .lock()
+                    .expect("requests lock")
+                    .push(params.clone());
+                let thread_id = params["threadId"].as_str().unwrap_or_default().to_string();
+                let request_id = request["id"].clone();
+                let response_tx = write_tx.clone();
+                if thread_id == queued_child_str {
+                    let gate = Arc::clone(&first_gate_server);
+                    let seen = Arc::clone(&first_seen_server);
+                    tokio::spawn(async move {
+                        seen.notify_one();
+                        gate.acquire().await.expect("gate open").forget();
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {
+                                "status": "queued",
+                                "submissionId": "sub-wrap-1"
+                            }
+                        });
+                        response_tx
+                            .send(Message::Text(response.to_string().into()))
+                            .expect("test writer open");
+                    });
+                } else if thread_id == idle_race_child_str {
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "status": "alreadyIdle",
+                            "submissionId": null
+                        }
+                    });
+                    response_tx
+                        .send(Message::Text(response.to_string().into()))
+                        .expect("test writer open");
+                } else if thread_id == closed_race_child_str {
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "status": "closed",
+                            "submissionId": null
+                        }
+                    });
+                    response_tx
+                        .send(Message::Text(response.to_string().into()))
+                        .expect("test writer open");
+                } else if thread_id == error_child_str {
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "connection does not own a root ancestor"
+                        }
+                    });
+                    response_tx
+                        .send(Message::Text(response.to_string().into()))
+                        .expect("test writer open");
+                }
+            } else if method == "thread/list" {
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "data": [],
+                        "nextCursor": null
+                    }
+                });
+                write_tx
+                    .send(Message::Text(response.to_string().into()))
+                    .expect("test writer open");
+            }
+        }
+        drop(write_tx);
+        writer.await??;
+        Ok::<_, color_eyre::Report>(())
+    });
+
+    let client = crate::connect_remote_app_server(crate::RemoteAppServerEndpoint::WebSocket {
+        websocket_url,
+        auth_token: None,
+    })
+    .await?;
+    let mut app_server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        client,
+        crate::app_server_session::ThreadParamsMode::Remote,
+    );
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+
+    let params = app.agent_picker_selection_view_params(Some(/*value*/ 1));
+    app.chat_widget.show_selection_view(params);
+
+    // 1. Trigger wrap-up on active child: row immediately shows truthful pending state,
+    // picker stays open, and duplicate triggers while in flight do not send a second RPC.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThread(queued_child),
+    ))
+    .await?;
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), first_seen.notified()).await?;
+    assert_eq!(app.chat_widget.active_view_id(), Some("agent-picker"));
+    let pending_popup =
+        crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(pending_popup.contains("wrap-up sending"), "{pending_popup}");
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThread(queued_child),
+    ))
+    .await?;
+    assert_eq!(
+        sent_requests.lock().expect("requests lock").len(),
+        1,
+        "in-flight wrap-up must deduplicate duplicate triggers"
+    );
+
+    // Release queued response -> row transitions to truthful `wrap-up queued` and picker stays open.
+    first_gate.add_permits(/*n*/ 1);
+    let queued_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        loop {
+            let event = app_event_rx.recv().await.expect("app event channel");
+            if matches!(event, AppEvent::CooperativeStopAgentThreadFinished { .. }) {
+                break event;
+            }
+        }
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut app_server, queued_event)).await?;
+    assert_eq!(app.chat_widget.active_view_id(), Some("agent-picker"));
+    let queued_popup =
+        crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 96);
+    assert!(queued_popup.contains("wrap-up queued"), "{queued_popup}");
+    assert_eq!(
+        sent_requests.lock().expect("requests lock")[0]["message"].as_str(),
+        Some(crate::app::agent_picker_archive::COOPERATIVE_STOP_MESSAGE)
+    );
+
+    // Completing the child's turn clears the `wrap-up queued` indicator.
+    app.enqueue_thread_notification(
+        queued_child,
+        turn_completed_notification(queued_child, "turn-1", TurnStatus::Completed),
+    )
+    .await?;
+    assert_eq!(app.agents().wrap_up_state(&queued_child), None);
+
+    // 2. Idle race response reconciles running state to idle without closing the picker.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThread(idle_race_child),
+    ))
+    .await?;
+    let idle_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        loop {
+            let event = app_event_rx.recv().await.expect("app event channel");
+            if matches!(event, AppEvent::CooperativeStopAgentThreadFinished { .. }) {
+                break event;
+            }
+        }
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut app_server, idle_event)).await?;
+    assert!(!app.agents().get(&idle_race_child).unwrap().is_running);
+    assert!(!app.agents().get(&idle_race_child).unwrap().is_closed);
+    assert_eq!(app.agents().wrap_up_state(&idle_race_child), None);
+
+    // 3. Closed race response reconciles row to closed.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThread(closed_race_child),
+    ))
+    .await?;
+    let closed_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        loop {
+            let event = app_event_rx.recv().await.expect("app event channel");
+            if matches!(event, AppEvent::CooperativeStopAgentThreadFinished { .. }) {
+                break event;
+            }
+        }
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut app_server, closed_event)).await?;
+    assert!(app.agents().get(&closed_race_child).unwrap().is_closed);
+    assert_eq!(app.agents().wrap_up_state(&closed_race_child), None);
+
+    // 4. Error response clears pending state without falsely marking the child queued or idle.
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThread(error_child),
+    ))
+    .await?;
+    let error_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        loop {
+            let event = app_event_rx.recv().await.expect("app event channel");
+            if matches!(event, AppEvent::CooperativeStopAgentThreadFinished { .. }) {
+                break event;
+            }
+        }
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut app_server, error_event)).await?;
+    assert!(app.agents().get(&error_child).unwrap().is_running);
+    assert_eq!(app.agents().wrap_up_state(&error_child), None);
+
+    app_server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
