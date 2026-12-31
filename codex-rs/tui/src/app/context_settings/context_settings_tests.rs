@@ -213,7 +213,8 @@ fn snapshot_root_default_normal() {
     let (tx, _rx) = unbounded_channel();
     let keymap = RuntimeKeymap::default_list();
     let response = root_default_response();
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &root_target(),
         &response,
         &keymap,
@@ -230,7 +231,8 @@ fn snapshot_root_default_narrow() {
     let (tx, _rx) = unbounded_channel();
     let keymap = RuntimeKeymap::default_list();
     let response = root_default_response();
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &root_target(),
         &response,
         &keymap,
@@ -271,7 +273,8 @@ fn snapshot_overridden_pending_next_request_and_body_scope() {
     response.snapshot.policy.shake_threshold_tokens = Some(136_000);
     response.snapshot.policy.compaction_scope_token_limit = Some(180_000);
 
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &root_target(),
         &response,
         &keymap,
@@ -292,6 +295,7 @@ fn snapshot_overridden_pending_next_request_and_body_scope() {
 fn child_inherited_response() -> ThreadContextSettingsReadResponse {
     let mut response = root_default_response();
     response.snapshot.policy.shake_threshold_tokens = Some(120_000);
+    response.snapshot.policy.compaction_scope_token_limit = Some(120_000);
     response.snapshot.policy.inherited_child_default_tokens = Some(200_000);
     response.snapshot.policy.inherited_child_active_cap = Some(120_000);
     response
@@ -321,7 +325,8 @@ fn snapshot_child_inherited_policy_normal() {
     let (tx, _rx) = unbounded_channel();
     let keymap = RuntimeKeymap::default_list();
     let response = child_inherited_response();
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &child_target(),
         &response,
         &keymap,
@@ -338,7 +343,8 @@ fn snapshot_child_inherited_policy_narrow() {
     let (tx, _rx) = unbounded_channel();
     let keymap = RuntimeKeymap::default_list();
     let response = child_inherited_response();
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &child_target(),
         &response,
         &keymap,
@@ -358,7 +364,8 @@ fn snapshot_usage_missing() {
     no_usage.snapshot.captured_revision = None;
     no_usage.usage = None;
     let (tx, _rx) = unbounded_channel();
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &root_target(),
         &no_usage,
         &keymap,
@@ -396,7 +403,8 @@ fn snapshot_usage_stale_and_unknown() {
         shake_watermark: None,
     });
     let (tx, _rx) = unbounded_channel();
-    let (params, _dismissed) = main_view(
+    let params = main_view(
+        /*session_id*/ 1,
         &root_target(),
         &stale_usage,
         &keymap,
@@ -413,6 +421,7 @@ fn snapshot_child_unloaded_error() {
     let keymap = RuntimeKeymap::default_list();
     let (tx, _rx) = unbounded_channel();
     let err_params = load_error_view(
+        /*session_id*/ 1,
         &child_target(),
         "multi-agent v2 sub-agent 01950000-0000-7000-8000-000000000001 is not loaded; resume it through its owning parent before managing context settings".to_string(),
         &keymap,
@@ -425,14 +434,13 @@ fn snapshot_child_unloaded_error() {
 fn snapshot_shake_threshold_subpicker() {
     let keymap = RuntimeKeymap::default_list();
     let response = root_default_response();
-    let (_dismiss, dismissed) = watch::channel(());
     let (tx, _rx) = unbounded_channel();
     let sub_params = subpicker_view(
+        /*session_id*/ 1,
         &root_target(),
         &response,
         EditableField::ShakeThreshold,
         &keymap,
-        dismissed,
         /*selected_idx*/ 0,
     );
     let sub_view = ListSelectionView::new(sub_params, AppEventSender::new(tx), keymap);
@@ -581,6 +589,9 @@ async fn context_command_inspect_edit_reset_uses_shared_backend_without_starting
 
     // Verify /config -> ContextSettings opens the same /context flow.
     app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    let dismissed = next_context_event(&mut events).await;
+    assert!(matches!(dismissed, Event::Dismissed { .. }));
+    handle(&mut app, &mut tui, &server, dismissed);
     app.chat_widget.open_config_panel();
     let handoff = ConfigEditorHandoff::new(
         ConfigEditor::ContextSettings,
@@ -642,6 +653,9 @@ async fn context_command_allowed_on_parent_owned_child_and_handles_missing_or_of
 
     // Dismissing while loading ignores late responses.
     app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    let dismissed = next_context_event(&mut events).await;
+    assert!(matches!(dismissed, Event::Dismissed { .. }));
+    handle(&mut app, &mut tui, &server, dismissed);
     app.chat_widget.dispatch_command(SlashCommand::Context);
     let load_event = next_context_event(&mut events).await;
     handle(&mut app, &mut tui, &server, load_event);
@@ -665,6 +679,281 @@ async fn context_command_allowed_on_parent_owned_child_and_handles_missing_or_of
     ));
     handle(&mut app, &mut tui, &server, offline_loaded);
     assert!(app.chat_widget.active_view_is(MAIN_VIEW_ID));
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_settings_updated_refresh_during_in_flight_update_does_not_cancel_or_drop_update()
+-> Result<()> {
+    use crate::chatwidget::tests::helpers::render_bottom_popup;
+
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(
+        app.chat_widget.config_ref(),
+    ))
+    .await?;
+    let started = server.start_thread(app.chat_widget.config_ref()).await?;
+    let thread_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+
+    // Open `/context` and complete initial load.
+    app.chat_widget.dispatch_command(SlashCommand::Context);
+    let load = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, load);
+    let loaded = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, loaded);
+    assert!(app.chat_widget.active_view_is(MAIN_VIEW_ID));
+
+    // Toggle Auto-shake cold resume (row 1) -> emits `Event::Update` and starts RPC in flight.
+    let session_cancel = app
+        .context_settings_session
+        .as_ref()
+        .expect("active context settings session")
+        .cancel
+        .subscribe();
+    app.chat_widget.handle_key_event(KeyCode::Down.into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let update = next_context_event(&mut events).await;
+    assert!(matches!(update, Event::Update { .. }));
+    handle(&mut app, &mut tui, &server, update);
+
+    // Simulate a `ServerNotification::ThreadSettingsUpdated` arriving while `Event::Update`
+    // is in flight: trigger `Event::RefreshActive` -> `Event::RefreshedActive`, replacing
+    // `MAIN_VIEW_ID` before `Event::Updated` is processed.
+    handle(
+        &mut app,
+        &mut tui,
+        &server,
+        Event::RefreshActive { thread_id },
+    );
+
+    let mut got_updated = None;
+    let mut got_refreshed = None;
+    while got_updated.is_none() || got_refreshed.is_none() {
+        match next_context_event(&mut events).await {
+            ev @ Event::Updated { .. } => got_updated = Some(ev),
+            ev @ Event::RefreshedActive { .. } => got_refreshed = Some(ev),
+            other => panic!("unexpected context settings event: {other:?}"),
+        }
+    }
+
+    // Deliver `RefreshedActive` FIRST (re-rendering `MAIN_VIEW_ID` while update completes).
+    // Replacing `MAIN_VIEW_ID` must NOT cancel the open session's cancellation channel.
+    let Event::RefreshedActive {
+        session_id,
+        seq,
+        backend,
+        result: Ok(mut refreshed_response),
+        ..
+    } = got_refreshed.unwrap()
+    else {
+        panic!("expected Ok(RefreshedActive)");
+    };
+    refreshed_response.snapshot.published_revision = refreshed_response
+        .snapshot
+        .published_revision
+        .max(/*other*/ 1);
+    handle(
+        &mut app,
+        &mut tui,
+        &server,
+        Event::RefreshedActive {
+            session_id,
+            seq,
+            backend,
+            thread_id,
+            result: Ok(refreshed_response),
+        },
+    );
+    assert!(
+        matches!(session_cancel.has_changed(), Ok(false)),
+        "replacing MAIN_VIEW_ID on RefreshActive must not cancel the session"
+    );
+
+    // Now deliver `Updated` — it must NOT be cancelled or dropped, and must render the notice.
+    handle(&mut app, &mut tui, &server, got_updated.unwrap());
+    assert!(app.chat_widget.active_view_is(MAIN_VIEW_ID));
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 120);
+    assert!(
+        rendered.contains("Turned auto-shake cold resume off"),
+        "expected confirmation notice to survive concurrent refresh:\n{rendered}"
+    );
+
+    // Also verify explicit user Esc cancels the session cleanly.
+    app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    let dismissed = next_context_event(&mut events).await;
+    assert!(matches!(dismissed, Event::Dismissed { .. }));
+    handle(&mut app, &mut tui, &server, dismissed);
+    assert!(app.context_settings_session.is_none());
+    assert!(!matches!(session_cancel.has_changed(), Ok(false)));
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_refreshed_active_does_not_overwrite_newer_updated_state_or_notice() -> Result<()> {
+    use crate::chatwidget::tests::helpers::render_bottom_popup;
+
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(
+        app.chat_widget.config_ref(),
+    ))
+    .await?;
+    let started = server.start_thread(app.chat_widget.config_ref()).await?;
+    let thread_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+
+    // Open `/context`.
+    app.chat_widget.dispatch_command(SlashCommand::Context);
+    let load = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, load);
+    let loaded = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, loaded);
+
+    // Start a passive refresh BEFORE the user edits (captures rev 0).
+    handle(
+        &mut app,
+        &mut tui,
+        &server,
+        Event::RefreshActive { thread_id },
+    );
+    let stale_refresh = next_context_event(&mut events).await;
+    let Event::RefreshedActive {
+        session_id,
+        seq: stale_seq,
+        backend,
+        result: Ok(stale_response),
+        ..
+    } = stale_refresh
+    else {
+        panic!("expected Ok(RefreshedActive)");
+    };
+
+    // Now perform an edit -> advances revision and renders confirmation notice.
+    app.chat_widget.handle_key_event(KeyCode::Down.into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let update = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, update);
+    let updated = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, updated);
+
+    let after_update = render_bottom_popup(&app.chat_widget, /*width*/ 120);
+    assert!(
+        after_update.contains("Turned auto-shake cold resume off"),
+        "expected confirmation notice after update:\n{after_update}"
+    );
+    assert!(
+        after_update.contains("Off (override)"),
+        "expected updated override value:\n{after_update}"
+    );
+
+    // Deliver the earlier, slower `RefreshedActive` AFTER `Event::Updated` rendered.
+    handle(
+        &mut app,
+        &mut tui,
+        &server,
+        Event::RefreshedActive {
+            session_id,
+            seq: stale_seq,
+            backend,
+            thread_id,
+            result: Ok(stale_response.clone()),
+        },
+    );
+
+    // Also deliver a synthetic `RefreshedActive` with a higher seq but an older `published_revision`.
+    handle(
+        &mut app,
+        &mut tui,
+        &server,
+        Event::RefreshedActive {
+            session_id,
+            seq: stale_seq + 100,
+            backend,
+            thread_id,
+            result: Ok(stale_response),
+        },
+    );
+
+    // Neither stale refresh may overwrite the newer state or clobber the confirmation notice.
+    let after_stale = render_bottom_popup(&app.chat_widget, /*width*/ 120);
+    assert!(
+        after_stale.contains("Turned auto-shake cold resume off"),
+        "stale refresh clobbered confirmation notice:\n{after_stale}"
+    );
+    assert!(
+        after_stale.contains("Off (override)"),
+        "stale refresh overwrote newer override:\n{after_stale}"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_error_keeps_main_view_open_with_prior_snapshot_and_notes_uncertain_readback()
+-> Result<()> {
+    use crate::chatwidget::tests::helpers::render_bottom_popup;
+
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(
+        app.chat_widget.config_ref(),
+    ))
+    .await?;
+    let started = server.start_thread(app.chat_widget.config_ref()).await?;
+    let thread_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+
+    // Open `/context` and load initial snapshot.
+    app.chat_widget.dispatch_command(SlashCommand::Context);
+    let load = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, load);
+    let loaded = next_context_event(&mut events).await;
+    handle(&mut app, &mut tui, &server, loaded);
+    let session_id = app
+        .context_settings_session
+        .as_ref()
+        .expect("active session")
+        .session_id;
+
+    // Simulate a follow-up read failure after the update RPC succeeded.
+    handle(
+        &mut app,
+        &mut tui,
+        &server,
+        Event::Updated {
+            session_id,
+            seq: 1,
+            backend: server.backend_id(),
+            thread_id,
+            result: Err(rpc::UpdateError::ReadAfterUpdateFailed(
+                "transport closed".to_string(),
+            )),
+            summary: "Set auto-shake threshold to Off".to_string(),
+            selected_idx: 0,
+        },
+    );
+    assert!(app.chat_widget.active_view_is(MAIN_VIEW_ID));
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 120);
+    assert!(
+        rendered.contains(
+            "Update may have applied, but refreshing context settings failed: transport closed"
+        ),
+        "expected uncertain-readback notice:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Auto-shake threshold"),
+        "expected main settings view to remain interactive instead of dead-end Back view:\n{rendered}"
+    );
 
     server.shutdown().await?;
     Ok(())

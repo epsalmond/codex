@@ -603,6 +603,7 @@ pub(crate) struct App {
     statusline_picker: Option<statusline_picker::StatuslinePicker>,
     statusline_metrics: crate::statusline_metrics::StatuslineMetrics,
     provider_writes: HashMap<crate::backend_id::BackendId, crate::model_catalog::ProviderWrite>,
+    context_settings_session: Option<context_settings::SessionState>,
     feature_write_lock: Arc<tokio::sync::Mutex<()>>,
     voice_settings_pending: bool,
     config_notification_test_generation: u64,

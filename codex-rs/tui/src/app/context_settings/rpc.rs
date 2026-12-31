@@ -21,6 +21,25 @@ use uuid::Uuid;
 const THREAD_CONTEXT_SETTINGS_READ_METHOD: &str = "thread/contextSettings/read";
 const THREAD_SETTINGS_UPDATE_METHOD: &str = "thread/settings/update";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateError {
+    /// `thread/settings/update` itself failed before committing.
+    UpdateFailed(String),
+    /// `thread/settings/update` succeeded, but the follow-up readback failed.
+    ReadAfterUpdateFailed(String),
+}
+
+impl UpdateError {
+    pub(crate) fn notice(&self) -> String {
+        match self {
+            Self::UpdateFailed(error) => format!("Update failed: {error}"),
+            Self::ReadAfterUpdateFailed(error) => {
+                format!("Update may have applied, but refreshing context settings failed: {error}")
+            }
+        }
+    }
+}
+
 pub(crate) async fn read_context_settings(
     handle: &AppServerRequestHandle,
     thread_id: ThreadId,
@@ -71,9 +90,13 @@ pub(crate) async fn update_and_read_context_settings(
     handle: &AppServerRequestHandle,
     thread_id: ThreadId,
     update: ThreadContextSettingsUpdate,
-) -> Result<ThreadContextSettingsReadResponse, String> {
-    update_context_settings(handle, thread_id, update).await?;
-    read_context_settings(handle, thread_id).await
+) -> Result<ThreadContextSettingsReadResponse, UpdateError> {
+    update_context_settings(handle, thread_id, update)
+        .await
+        .map_err(UpdateError::UpdateFailed)?;
+    read_context_settings(handle, thread_id)
+        .await
+        .map_err(UpdateError::ReadAfterUpdateFailed)
 }
 
 fn format_rpc_error(action: &str, method: &str, err: TypedRequestError) -> String {

@@ -114,6 +114,7 @@ pub(crate) fn loading_view(
 }
 
 pub(crate) fn load_error_view(
+    session_id: u64,
     target: &ContextTarget,
     error: String,
     keymap: &ListKeymap,
@@ -131,24 +132,27 @@ pub(crate) fn load_error_view(
         footer_hint: Some(picker_hint_line_for_keymap(keymap)),
         items: vec![back_item()],
         allow_input_when_disconnected: true,
+        on_cancel: Some(Box::new(move |tx| {
+            tx.send(AppEvent::ContextSettings(Event::Dismissed { session_id }));
+        })),
         ..SelectionViewParams::picker()
     }
 }
 
 pub(crate) fn main_view(
+    session_id: u64,
     target: &ContextTarget,
     response: &ThreadContextSettingsReadResponse,
     keymap: &ListKeymap,
     notice: Option<String>,
     selected_idx: Option<usize>,
     now: i64,
-) -> (SelectionViewParams, watch::Receiver<()>) {
-    let (dismiss, dismissed) = watch::channel(());
+) -> SelectionViewParams {
     let header_lines = build_header_lines(target, response, notice.as_deref(), now);
-    let items = build_setting_items(target, response, &dismissed);
+    let items = build_setting_items(session_id, target, response);
     let clamped_idx = selected_idx.map(|idx| idx.min(items.len().saturating_sub(1)));
 
-    let params = SelectionViewParams {
+    SelectionViewParams {
         view_id: Some(MAIN_VIEW_ID),
         picker_surface: PickerSurface::Panel,
         max_visible_rows: MAX_CONTEXT_ROWS,
@@ -166,20 +170,21 @@ pub(crate) fn main_view(
         footer_hint: Some(picker_hint_line_for_keymap(keymap)),
         initial_selected_idx: clamped_idx,
         items,
-        on_cancel: Some(Box::new(move |_| {
-            dismiss.send_replace(());
+        // Only explicit user cancellation emits `Event::Dismissed`; in-place
+        // re-renders via `replace_selection_view_if_present` never invoke `on_cancel`.
+        on_cancel: Some(Box::new(move |tx| {
+            tx.send(AppEvent::ContextSettings(Event::Dismissed { session_id }));
         })),
         ..SelectionViewParams::picker()
-    };
-    (params, dismissed)
+    }
 }
 
 pub(crate) fn subpicker_view(
+    session_id: u64,
     target: &ContextTarget,
     response: &ThreadContextSettingsReadResponse,
     field: EditableField,
     keymap: &ListKeymap,
-    dismissed: watch::Receiver<()>,
     selected_idx: usize,
 ) -> SelectionViewParams {
     let policy = &response.snapshot.policy;
@@ -245,7 +250,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|(name, desc, value)| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let summary = format!(
                         "Set auto-shake threshold to {}",
                         format_shake_threshold(value)
@@ -256,6 +260,7 @@ pub(crate) fn subpicker_view(
                         is_current: value == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -264,7 +269,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -276,10 +280,10 @@ pub(crate) fn subpicker_view(
             items.push(custom_input_item(
                 "Custom percent or tokens…",
                 "Enter `off`, `1%`–`100%`, or a positive token count such as `180k`",
+                session_id,
                 target,
                 response,
                 CustomInputField::ShakeThreshold,
-                dismissed,
                 selected_idx,
             ));
             (
@@ -301,7 +305,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|value| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let summary = format!("Set auto-shake min elidable share to {value}%");
                     SelectionItem {
                         name: format!("{value}%"),
@@ -311,6 +314,7 @@ pub(crate) fn subpicker_view(
                         is_current: value == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -319,7 +323,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -331,10 +334,10 @@ pub(crate) fn subpicker_view(
             items.push(custom_input_item(
                 "Custom percent (0–100%)…",
                 "Enter an integer from 0 to 100",
+                session_id,
                 target,
                 response,
                 CustomInputField::ShakeMinElidablePercent,
-                dismissed,
                 selected_idx,
             ));
             (
@@ -355,7 +358,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|value| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let label = format_tokens_compact(value);
                     let summary = format!("Set auto-shake min savings to {label}");
                     SelectionItem {
@@ -370,6 +372,7 @@ pub(crate) fn subpicker_view(
                         is_current: value == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -378,7 +381,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -390,10 +392,10 @@ pub(crate) fn subpicker_view(
             items.push(custom_input_item(
                 "Custom tokens (≥ 0)…",
                 "Enter 0 or a token count such as `4k` or `12000`",
+                session_id,
                 target,
                 response,
                 CustomInputField::ShakeMinSavingsTokens,
-                dismissed,
                 selected_idx,
             ));
             (
@@ -412,7 +414,7 @@ pub(crate) fn subpicker_view(
             let presets: Vec<(&str, &str, ThreadCompactionThreshold)> = vec![
                 (
                     "Model default",
-                    "Use the captured model's catalog default (bypasses configured token limits)",
+                    "Use the captured model's catalog default (child active caps still apply when enabled)",
                     ThreadCompactionThreshold::ModelDefault,
                 ),
                 (
@@ -446,7 +448,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|(name, desc, value)| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let summary = format!(
                         "Set compaction threshold to {}",
                         format_compaction_threshold(value)
@@ -457,6 +458,7 @@ pub(crate) fn subpicker_view(
                         is_current: value == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -465,7 +467,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -477,10 +478,10 @@ pub(crate) fn subpicker_view(
             items.push(custom_input_item(
                 "Custom tokens…",
                 "Enter `default` or a positive token count such as `180k` (no Off option)",
+                session_id,
                 target,
                 response,
                 CustomInputField::CompactionThreshold,
-                dismissed,
                 selected_idx,
             ));
             (
@@ -513,7 +514,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|(name, desc, scope)| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let summary = format!("Set compaction scope to {}", format_scope(scope));
                     SelectionItem {
                         name: name.to_string(),
@@ -521,6 +521,7 @@ pub(crate) fn subpicker_view(
                         is_current: scope == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -529,7 +530,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -557,7 +557,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|value| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let label = format_post_turn_percent(value);
                     let summary = format!("Set post-turn compaction to {label}");
                     SelectionItem {
@@ -572,6 +571,7 @@ pub(crate) fn subpicker_view(
                         is_current: value == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -580,7 +580,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -592,10 +591,10 @@ pub(crate) fn subpicker_view(
             items.push(custom_input_item(
                 "Custom percent (0–100%)…",
                 "Enter `off` or 0–100 (% of usable full model window)",
+                session_id,
                 target,
                 response,
                 CustomInputField::PostTurnCompactionPercent,
-                dismissed,
                 selected_idx,
             ));
             (
@@ -618,7 +617,6 @@ pub(crate) fn subpicker_view(
                 .into_iter()
                 .map(|value| {
                     let target = target.clone();
-                    let dismissed = dismissed.clone();
                     let label = format_tokens_compact(value);
                     let summary = format!("Set child reduction threshold to {label}");
                     SelectionItem {
@@ -635,6 +633,7 @@ pub(crate) fn subpicker_view(
                         is_current: value == current,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::ContextSettings(Event::Update {
+                                session_id,
                                 target: target.clone(),
                                 update: ThreadContextSettingsUpdate::Patch {
                                     overrides: ThreadContextSettingsOverrides {
@@ -643,7 +642,6 @@ pub(crate) fn subpicker_view(
                                     },
                                 },
                                 summary: summary.clone(),
-                                dismissed: dismissed.clone(),
                                 selected_idx,
                             }));
                         })],
@@ -655,10 +653,10 @@ pub(crate) fn subpicker_view(
             items.push(custom_input_item(
                 "Custom tokens (> 0)…",
                 "Enter a positive token count such as `150k` or `272000`",
+                session_id,
                 target,
                 response,
                 CustomInputField::ChildReductionThresholdTokens,
-                dismissed,
                 selected_idx,
             ));
             (
@@ -692,10 +690,10 @@ pub(crate) fn subpicker_view(
 }
 
 pub(crate) fn custom_prompt_view(
+    session_id: u64,
     target: ContextTarget,
     response: Box<ThreadContextSettingsReadResponse>,
     field: CustomInputField,
-    dismissed: watch::Receiver<()>,
     selected_idx: usize,
     app_event_tx: AppEventSender,
 ) -> CustomPromptView {
@@ -747,11 +745,11 @@ pub(crate) fn custom_prompt_view(
         context_label,
         Box::new(move |raw_input| {
             app_event_tx.send(AppEvent::ContextSettings(Event::ApplyCustom {
+                session_id,
                 target: target.clone(),
                 response: response.clone(),
                 field,
                 raw_input,
-                dismissed: dismissed.clone(),
                 selected_idx,
             }));
         }),
@@ -761,10 +759,10 @@ pub(crate) fn custom_prompt_view(
 fn custom_input_item(
     name: &str,
     description: &str,
+    session_id: u64,
     target: &ContextTarget,
     response: &ThreadContextSettingsReadResponse,
     field: CustomInputField,
-    dismissed: watch::Receiver<()>,
     selected_idx: usize,
 ) -> SelectionItem {
     let target = target.clone();
@@ -774,10 +772,10 @@ fn custom_input_item(
         description: Some(description.to_string()),
         actions: vec![Box::new(move |tx| {
             tx.send(AppEvent::ContextSettings(Event::PromptCustom {
+                session_id,
                 target: target.clone(),
                 response: response.clone(),
                 field,
-                dismissed: dismissed.clone(),
                 selected_idx,
             }));
         })],
@@ -1047,9 +1045,9 @@ fn captured_usage_line(
 }
 
 fn build_setting_items(
+    session_id: u64,
     target: &ContextTarget,
     response: &ThreadContextSettingsReadResponse,
-    dismissed: &watch::Receiver<()>,
 ) -> Vec<SelectionItem> {
     let policy = &response.snapshot.policy;
     let requested = &policy.requested;
@@ -1073,10 +1071,10 @@ fn build_setting_items(
         "Auto-shake threshold",
         shake_tag,
         shake_desc,
+        session_id,
         target,
         response,
         EditableField::ShakeThreshold,
-        dismissed,
         /*selected_idx*/ 0,
     ));
 
@@ -1095,6 +1093,7 @@ fn build_setting_items(
         "Auto-shake cold resume",
         cold_tag,
         cold_desc,
+        session_id,
         target,
         ThreadContextSettingsOverrides {
             shake_cold_resume: Some(next_cold_resume),
@@ -1104,7 +1103,6 @@ fn build_setting_items(
             "Turned auto-shake cold resume {}",
             if next_cold_resume { "on" } else { "off" }
         ),
-        dismissed,
         /*selected_idx*/ 1,
     ));
 
@@ -1122,10 +1120,10 @@ fn build_setting_items(
         "Auto-shake min elidable",
         min_elidable_tag,
         min_elidable_desc,
+        session_id,
         target,
         response,
         EditableField::ShakeMinElidablePercent,
-        dismissed,
         /*selected_idx*/ 2,
     ));
 
@@ -1143,10 +1141,10 @@ fn build_setting_items(
         "Auto-shake min savings",
         min_savings_tag,
         min_savings_desc,
+        session_id,
         target,
         response,
         EditableField::ShakeMinSavingsTokens,
-        dismissed,
         /*selected_idx*/ 3,
     ));
 
@@ -1164,10 +1162,10 @@ fn build_setting_items(
         "Compaction threshold",
         compact_tag,
         compact_desc,
+        session_id,
         target,
         response,
         EditableField::CompactionThreshold,
-        dismissed,
         /*selected_idx*/ 4,
     ));
 
@@ -1185,10 +1183,10 @@ fn build_setting_items(
         "Compaction scope",
         scope_tag,
         scope_desc,
+        session_id,
         target,
         response,
         EditableField::CompactionScope,
-        dismissed,
         /*selected_idx*/ 5,
     ));
 
@@ -1206,10 +1204,10 @@ fn build_setting_items(
         "Post-turn compaction",
         post_turn_tag,
         post_turn_desc,
+        session_id,
         target,
         response,
         EditableField::PostTurnCompactionPercent,
-        dismissed,
         /*selected_idx*/ 6,
     ));
 
@@ -1232,6 +1230,7 @@ fn build_setting_items(
         "Child reduction cap",
         child_enabled_tag,
         child_enabled_desc,
+        session_id,
         target,
         ThreadContextSettingsOverrides {
             child_reduction_enabled: Some(next_child_enabled),
@@ -1241,7 +1240,6 @@ fn build_setting_items(
             "Turned child reduction cap {}",
             if next_child_enabled { "on" } else { "off" }
         ),
-        dismissed,
         /*selected_idx*/ 7,
     ));
 
@@ -1263,17 +1261,16 @@ fn build_setting_items(
         "Child reduction threshold",
         child_threshold_tag,
         child_threshold_desc,
+        session_id,
         target,
         response,
         EditableField::ChildReductionThresholdTokens,
-        dismissed,
         /*selected_idx*/ 8,
     ));
 
     // 9. Reset to defaults
     let overrides_count = count_overrides(requested);
     let reset_target = target.clone();
-    let reset_dismissed = dismissed.clone();
     let reset_item = if overrides_count > 0 {
         let noun = if overrides_count == 1 {
             "override"
@@ -1289,10 +1286,10 @@ fn build_setting_items(
             ),
             actions: vec![Box::new(move |tx| {
                 tx.send(AppEvent::ContextSettings(Event::Update {
+                    session_id,
                     target: reset_target.clone(),
                     update: ThreadContextSettingsUpdate::Reset,
                     summary: "Reset thread context settings to baseline".to_string(),
-                    dismissed: reset_dismissed.clone(),
                     selected_idx: 9,
                 }));
             })],
@@ -1318,8 +1315,7 @@ fn build_setting_items(
         .filter_map(|item| item.category_tag.as_deref())
         .map(str::len)
         .max()
-        .unwrap_or(0)
-        .min(22);
+        .unwrap_or(0);
     for item in &mut items {
         if let Some(tag) = item.category_tag.as_mut() {
             *tag = format!("{tag:<pad_width$} ");
@@ -1334,25 +1330,24 @@ fn subpicker_row(
     name: &str,
     category_tag: String,
     description: String,
+    session_id: u64,
     target: &ContextTarget,
     response: &ThreadContextSettingsReadResponse,
     field: EditableField,
-    dismissed: &watch::Receiver<()>,
     selected_idx: usize,
 ) -> SelectionItem {
     let target = target.clone();
     let response = Box::new(response.clone());
-    let dismissed = dismissed.clone();
     SelectionItem {
         name: name.to_string(),
         category_tag: Some(category_tag),
         description: Some(description),
         actions: vec![Box::new(move |tx| {
             tx.send(AppEvent::ContextSettings(Event::Edit {
+                session_id,
                 target: target.clone(),
                 response: response.clone(),
                 field,
-                dismissed: dismissed.clone(),
                 selected_idx,
             }));
         })],
@@ -1366,26 +1361,25 @@ fn toggle_row(
     name: &str,
     category_tag: String,
     description: String,
+    session_id: u64,
     target: &ContextTarget,
     overrides: ThreadContextSettingsOverrides,
     summary: String,
-    dismissed: &watch::Receiver<()>,
     selected_idx: usize,
 ) -> SelectionItem {
     let target = target.clone();
-    let dismissed = dismissed.clone();
     SelectionItem {
         name: name.to_string(),
         category_tag: Some(category_tag),
         description: Some(description),
         actions: vec![Box::new(move |tx| {
             tx.send(AppEvent::ContextSettings(Event::Update {
+                session_id,
                 target: target.clone(),
                 update: ThreadContextSettingsUpdate::Patch {
                     overrides: overrides.clone(),
                 },
                 summary: summary.clone(),
-                dismissed: dismissed.clone(),
                 selected_idx,
             }));
         })],

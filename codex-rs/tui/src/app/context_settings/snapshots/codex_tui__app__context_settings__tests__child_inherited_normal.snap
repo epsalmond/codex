@@ -6,7 +6,7 @@ expression: "render(&view, 120)"
   Context settings · /root/worker
   Timing: active on rev 1 (published rev 1) · edits apply at next uncaptured request
   Model: gpt-5.6-sol (openai) · window 272K raw / 258K usable
-  Limits: Shake 160K (capped at 120K) · Compact 245K (total) · Usable admission 258K
+  Limits: Shake 160K (capped at 120K) · Compact 120K (total) · Usable admission 258K
   Child policy: active cap 120K full request (inherited default 200K; separate from compaction body scope)
   Captured usage: 80K · usage + estimate · gpt-5.6-sol · observed 15s ago · provider 20s ago · watermark 42 items
   sealed · last shaken 170K→80K (2m ago)

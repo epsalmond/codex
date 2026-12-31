@@ -24,11 +24,72 @@ use codex_app_server_protocol::ThreadContextSettingsOverrides;
 use codex_app_server_protocol::ThreadContextSettingsReadResponse;
 use codex_app_server_protocol::ThreadContextSettingsUpdate;
 use codex_protocol::ThreadId;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 
 pub(crate) const LOADING_VIEW_ID: &str = "context-settings-loading";
 pub(crate) const MAIN_VIEW_ID: &str = "context-settings";
 pub(crate) const SUBPICKER_VIEW_ID: &str = "context-settings-editor";
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Open-screen lifecycle state for `/context`, decoupled from individual
+/// `ListSelectionView` re-renders so background `ThreadSettingsUpdated`
+/// refreshes never cancel in-flight updates or drop pending editor handoffs.
+#[derive(Debug)]
+pub(crate) struct SessionState {
+    session_id: u64,
+    backend: BackendId,
+    thread_id: ThreadId,
+    cancel: watch::Sender<()>,
+    latest_update_seq: u64,
+    rendered_update_seq: u64,
+    latest_refresh_seq: u64,
+    rendered_refresh_seq: u64,
+    in_flight_updates: usize,
+    last_rendered: Option<(ContextTarget, ThreadContextSettingsReadResponse)>,
+    last_rendered_revision: Option<(u64, Option<u64>)>,
+    has_notice: bool,
+}
+
+impl SessionState {
+    fn new(backend: BackendId, thread_id: ThreadId) -> Self {
+        let (cancel, _rx) = watch::channel(());
+        Self {
+            session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            backend,
+            thread_id,
+            cancel,
+            latest_update_seq: 0,
+            rendered_update_seq: 0,
+            latest_refresh_seq: 0,
+            rendered_refresh_seq: 0,
+            in_flight_updates: 0,
+            last_rendered: None,
+            last_rendered_revision: None,
+            has_notice: false,
+        }
+    }
+
+    fn matches(&self, session_id: u64, backend: BackendId, thread_id: ThreadId) -> bool {
+        self.session_id == session_id && self.backend == backend && self.thread_id == thread_id
+    }
+
+    fn record_rendered(
+        &mut self,
+        target: ContextTarget,
+        response: ThreadContextSettingsReadResponse,
+        has_notice: bool,
+    ) {
+        self.last_rendered_revision = Some((
+            response.snapshot.published_revision,
+            response.snapshot.captured_revision,
+        ));
+        self.last_rendered = Some((target, response));
+        self.has_notice = has_notice;
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ContextTarget {
@@ -62,14 +123,15 @@ pub(crate) enum CustomInputField {
 pub(crate) enum Event {
     Load {
         thread_id: ThreadId,
-        dismissed: watch::Receiver<()>,
+        loading_dismissed: watch::Receiver<()>,
         notice: Option<String>,
         selected_idx: Option<usize>,
     },
     Loaded {
+        session_id: u64,
         backend: BackendId,
         thread_id: ThreadId,
-        dismissed: watch::Receiver<()>,
+        loading_dismissed: watch::Receiver<()>,
         result: Result<ThreadContextSettingsReadResponse, String>,
         notice: Option<String>,
         selected_idx: Option<usize>,
@@ -78,46 +140,52 @@ pub(crate) enum Event {
         thread_id: ThreadId,
     },
     RefreshedActive {
+        session_id: u64,
+        seq: u64,
         backend: BackendId,
         thread_id: ThreadId,
         result: Result<ThreadContextSettingsReadResponse, String>,
     },
     Edit {
+        session_id: u64,
         target: ContextTarget,
         response: Box<ThreadContextSettingsReadResponse>,
         field: EditableField,
-        dismissed: watch::Receiver<()>,
         selected_idx: usize,
     },
     PromptCustom {
+        session_id: u64,
         target: ContextTarget,
         response: Box<ThreadContextSettingsReadResponse>,
         field: CustomInputField,
-        dismissed: watch::Receiver<()>,
         selected_idx: usize,
     },
     ApplyCustom {
+        session_id: u64,
         target: ContextTarget,
         response: Box<ThreadContextSettingsReadResponse>,
         field: CustomInputField,
         raw_input: String,
-        dismissed: watch::Receiver<()>,
         selected_idx: usize,
     },
     Update {
+        session_id: u64,
         target: ContextTarget,
         update: ThreadContextSettingsUpdate,
         summary: String,
-        dismissed: watch::Receiver<()>,
         selected_idx: usize,
     },
     Updated {
+        session_id: u64,
+        seq: u64,
         backend: BackendId,
         thread_id: ThreadId,
-        dismissed: watch::Receiver<()>,
-        result: Result<ThreadContextSettingsReadResponse, String>,
+        result: Result<ThreadContextSettingsReadResponse, rpc::UpdateError>,
         summary: String,
         selected_idx: usize,
+    },
+    Dismissed {
+        session_id: u64,
     },
 }
 
@@ -126,12 +194,12 @@ pub(crate) fn loading(
     target_label: Option<&str>,
     keymap: &ListKeymap,
 ) -> (SelectionViewParams, Event) {
-    let (view, dismissed) = view::loading_view(target_label, keymap);
+    let (view, loading_dismissed) = view::loading_view(target_label, keymap);
     (
         view,
         Event::Load {
             thread_id,
-            dismissed,
+            loading_dismissed,
             notice: None,
             selected_idx: None,
         },
@@ -143,10 +211,23 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
     match event {
         Event::Load {
             thread_id,
-            mut dismissed,
+            mut loading_dismissed,
             notice,
             selected_idx,
         } => {
+            if !matches!(loading_dismissed.has_changed(), Ok(false))
+                || displayed_thread_id(app) != Some(thread_id)
+            {
+                return;
+            }
+            if let Some(previous) = app.context_settings_session.take() {
+                previous.cancel.send_replace(());
+            }
+            let session = SessionState::new(backend, thread_id);
+            let session_id = session.session_id;
+            let mut session_cancelled = session.cancel.subscribe();
+            app.context_settings_session = Some(session);
+
             let tx = app.app_event_tx.clone();
             let handle = server.request_handle();
             let offline = app.reconnect.offline;
@@ -155,14 +236,16 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
                     Err("Reconnect to the app server to manage thread context settings.".into())
                 } else {
                     tokio::select! {
-                        _ = dismissed.changed() => return,
+                        _ = loading_dismissed.changed() => return,
+                        _ = session_cancelled.changed() => return,
                         result = rpc::read_context_settings(&handle, thread_id) => result,
                     }
                 };
                 tx.send(AppEvent::ContextSettings(Event::Loaded {
+                    session_id,
                     backend,
                     thread_id,
-                    dismissed,
+                    loading_dismissed,
                     result,
                     notice,
                     selected_idx,
@@ -170,16 +253,21 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             });
         }
         Event::Loaded {
+            session_id,
             backend: origin,
             thread_id,
-            dismissed,
+            loading_dismissed,
             result,
             notice,
             selected_idx,
         } => {
             if origin != backend
-                || !matches!(dismissed.has_changed(), Ok(false))
+                || !matches!(loading_dismissed.has_changed(), Ok(false))
                 || displayed_thread_id(app) != Some(thread_id)
+                || !app
+                    .context_settings_session
+                    .as_ref()
+                    .is_some_and(|session| session.matches(session_id, backend, thread_id))
             {
                 return;
             }
@@ -188,11 +276,20 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             let keymap = app.keymap.list.clone();
             let params = match result {
                 Ok(response) => {
-                    let (params, _) =
-                        view::main_view(&target, &response, &keymap, notice, selected_idx, now);
-                    params
+                    if let Some(session) = app.context_settings_session.as_mut() {
+                        session.record_rendered(target.clone(), response.clone(), notice.is_some());
+                    }
+                    view::main_view(
+                        session_id,
+                        &target,
+                        &response,
+                        &keymap,
+                        notice,
+                        selected_idx,
+                        now,
+                    )
                 }
-                Err(error) => view::load_error_view(&target, error, &keymap),
+                Err(error) => view::load_error_view(session_id, &target, error, &keymap),
             };
             let chat = &mut app.thread_views.current_mut().chat_widget;
             if !chat.replace_selection_view_if_present(LOADING_VIEW_ID, params) {
@@ -207,11 +304,28 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             {
                 return;
             }
+            let Some(session) = app
+                .context_settings_session
+                .as_mut()
+                .filter(|session| session.backend == backend && session.thread_id == thread_id)
+            else {
+                return;
+            };
+            session.latest_refresh_seq = session.latest_refresh_seq.saturating_add(1);
+            let seq = session.latest_refresh_seq;
+            let session_id = session.session_id;
+            let mut session_cancelled = session.cancel.subscribe();
+
             let tx = app.app_event_tx.clone();
             let handle = server.request_handle();
             tokio::spawn(async move {
-                let result = rpc::read_context_settings(&handle, thread_id).await;
+                let result = tokio::select! {
+                    _ = session_cancelled.changed() => return,
+                    result = rpc::read_context_settings(&handle, thread_id) => result,
+                };
                 tx.send(AppEvent::ContextSettings(Event::RefreshedActive {
+                    session_id,
+                    seq,
                     backend,
                     thread_id,
                     result,
@@ -219,6 +333,8 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             });
         }
         Event::RefreshedActive {
+            session_id,
+            seq,
             backend: origin,
             thread_id,
             result,
@@ -232,11 +348,50 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             let Ok(response) = result else {
                 return;
             };
+            let new_rev = (
+                response.snapshot.published_revision,
+                response.snapshot.captured_revision,
+            );
+            {
+                let Some(session) = app
+                    .context_settings_session
+                    .as_ref()
+                    .filter(|session| session.matches(session_id, backend, thread_id))
+                else {
+                    return;
+                };
+                // Drop refreshes started before a newer `Updated` or `RefreshedActive` rendered.
+                if seq <= session.rendered_refresh_seq {
+                    return;
+                }
+                if let Some((old_pub, old_cap)) = session.last_rendered_revision {
+                    if new_rev.0 < old_pub {
+                        return;
+                    }
+                    // Preserve an active confirmation/error notice (or avoid churn during
+                    // an in-flight update) when the revision state did not advance.
+                    if new_rev.0 == old_pub
+                        && new_rev.1 == old_cap
+                        && (session.has_notice || session.in_flight_updates > 0)
+                    {
+                        return;
+                    }
+                }
+            }
             let selected_idx = app.chat_widget.selected_index_for_active_view(MAIN_VIEW_ID);
             let target = resolve_target(app, thread_id, Some(&response));
+            if let Some(session) = app.context_settings_session.as_mut() {
+                session.rendered_refresh_seq = seq;
+                session.record_rendered(
+                    target.clone(),
+                    response.clone(),
+                    /*has_notice*/ false,
+                );
+            }
             let now = chrono::Utc::now().timestamp();
             let keymap = app.keymap.list.clone();
-            let (params, _) = view::main_view(
+            let params = view::main_view(
+                session_id,
                 &target,
                 &response,
                 &keymap,
@@ -250,21 +405,24 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             }
         }
         Event::Edit {
+            session_id,
             target,
             response,
             field,
-            dismissed,
             selected_idx,
         } => {
-            if !matches!(dismissed.has_changed(), Ok(false))
-                || displayed_thread_id(app) != Some(target.thread_id)
+            if displayed_thread_id(app) != Some(target.thread_id)
                 || !app.chat_widget.active_view_is(MAIN_VIEW_ID)
+                || !app
+                    .context_settings_session
+                    .as_ref()
+                    .is_some_and(|session| session.matches(session_id, backend, target.thread_id))
             {
                 return;
             }
             let keymap = app.keymap.list.clone();
             let params =
-                view::subpicker_view(&target, &response, field, &keymap, dismissed, selected_idx);
+                view::subpicker_view(session_id, &target, &response, field, &keymap, selected_idx);
             app.thread_views
                 .current_mut()
                 .chat_widget
@@ -272,22 +430,25 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             tui.frame_requester().schedule_frame();
         }
         Event::PromptCustom {
+            session_id,
             target,
             response,
             field,
-            dismissed,
             selected_idx,
         } => {
-            if !matches!(dismissed.has_changed(), Ok(false))
-                || displayed_thread_id(app) != Some(target.thread_id)
+            if displayed_thread_id(app) != Some(target.thread_id)
+                || !app
+                    .context_settings_session
+                    .as_ref()
+                    .is_some_and(|session| session.matches(session_id, backend, target.thread_id))
             {
                 return;
             }
             let prompt = view::custom_prompt_view(
+                session_id,
                 target,
                 response,
                 field,
-                dismissed,
                 selected_idx,
                 app.app_event_tx.clone(),
             );
@@ -298,15 +459,18 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             tui.frame_requester().schedule_frame();
         }
         Event::ApplyCustom {
+            session_id,
             target,
             response,
             field,
             raw_input,
-            dismissed,
             selected_idx,
         } => {
-            if !matches!(dismissed.has_changed(), Ok(false))
-                || displayed_thread_id(app) != Some(target.thread_id)
+            if displayed_thread_id(app) != Some(target.thread_id)
+                || !app
+                    .context_settings_session
+                    .as_ref()
+                    .is_some_and(|session| session.matches(session_id, backend, target.thread_id))
             {
                 return;
             }
@@ -317,20 +481,34 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
                         tui,
                         server,
                         Event::Update {
+                            session_id,
                             target,
                             update,
                             summary,
-                            dismissed,
                             selected_idx,
                         },
                     );
                 }
                 Err(error) => {
+                    let (render_target, render_response) = app
+                        .context_settings_session
+                        .as_ref()
+                        .and_then(|session| session.last_rendered.clone())
+                        .unwrap_or((target, *response));
+                    if let Some(session) = app.context_settings_session.as_mut() {
+                        session.rendered_refresh_seq = session.latest_refresh_seq;
+                        session.record_rendered(
+                            render_target.clone(),
+                            render_response.clone(),
+                            /*has_notice*/ true,
+                        );
+                    }
                     let now = chrono::Utc::now().timestamp();
                     let keymap = app.keymap.list.clone();
-                    let (params, _) = view::main_view(
-                        &target,
-                        &response,
+                    let params = view::main_view(
+                        session_id,
+                        &render_target,
+                        &render_response,
                         &keymap,
                         Some(error),
                         Some(selected_idx),
@@ -344,34 +522,47 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             }
         }
         Event::Update {
+            session_id,
             target,
             update,
             summary,
-            mut dismissed,
             selected_idx,
         } => {
-            if !matches!(dismissed.has_changed(), Ok(false))
-                || displayed_thread_id(app) != Some(target.thread_id)
-            {
+            if displayed_thread_id(app) != Some(target.thread_id) {
                 return;
             }
+            let Some(session) = app
+                .context_settings_session
+                .as_mut()
+                .filter(|session| session.matches(session_id, backend, target.thread_id))
+            else {
+                return;
+            };
+            session.latest_update_seq = session.latest_update_seq.saturating_add(1);
+            let seq = session.latest_update_seq;
+            session.in_flight_updates = session.in_flight_updates.saturating_add(1);
+            let mut session_cancelled = session.cancel.subscribe();
+
             let thread_id = target.thread_id;
             let tx = app.app_event_tx.clone();
             let handle = server.request_handle();
             let offline = app.reconnect.offline;
             tokio::spawn(async move {
                 let result = if offline {
-                    Err("Reconnect to the app server to update thread context settings.".into())
+                    Err(rpc::UpdateError::UpdateFailed(
+                        "Reconnect to the app server to update thread context settings.".into(),
+                    ))
                 } else {
                     tokio::select! {
-                        _ = dismissed.changed() => return,
+                        _ = session_cancelled.changed() => return,
                         result = rpc::update_and_read_context_settings(&handle, thread_id, update) => result,
                     }
                 };
                 tx.send(AppEvent::ContextSettings(Event::Updated {
+                    session_id,
+                    seq,
                     backend,
                     thread_id,
-                    dismissed,
                     result,
                     summary,
                     selected_idx,
@@ -379,40 +570,91 @@ pub(crate) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             });
         }
         Event::Updated {
+            session_id,
+            seq,
             backend: origin,
             thread_id,
-            dismissed,
             result,
             summary,
             selected_idx,
         } => {
-            if origin != backend
-                || !matches!(dismissed.has_changed(), Ok(false))
-                || displayed_thread_id(app) != Some(thread_id)
-            {
+            if origin != backend || displayed_thread_id(app) != Some(thread_id) {
                 return;
             }
+            let prior = {
+                let Some(session) = app
+                    .context_settings_session
+                    .as_mut()
+                    .filter(|session| session.matches(session_id, backend, thread_id))
+                else {
+                    return;
+                };
+                session.in_flight_updates = session.in_flight_updates.saturating_sub(1);
+                if seq < session.rendered_update_seq {
+                    return;
+                }
+                session.rendered_update_seq = seq;
+                session.rendered_refresh_seq = session.latest_refresh_seq;
+                session.last_rendered.clone()
+            };
             let target = resolve_target(app, thread_id, result.as_ref().ok());
             let now = chrono::Utc::now().timestamp();
             let keymap = app.keymap.list.clone();
             let params = match result {
                 Ok(response) => {
                     let notice = update_success_notice(&summary, &response);
-                    let (params, _) = view::main_view(
+                    if let Some(session) = app.context_settings_session.as_mut() {
+                        session.record_rendered(
+                            target.clone(),
+                            response.clone(),
+                            /*has_notice*/ true,
+                        );
+                    }
+                    view::main_view(
+                        session_id,
                         &target,
                         &response,
                         &keymap,
                         Some(notice),
                         Some(selected_idx),
                         now,
-                    );
-                    params
+                    )
                 }
-                Err(error) => view::load_error_view(&target, error, &keymap),
+                Err(error) => {
+                    let notice = error.notice();
+                    if let Some((prior_target, prior_response)) = prior {
+                        if let Some(session) = app.context_settings_session.as_mut() {
+                            session.record_rendered(
+                                prior_target.clone(),
+                                prior_response.clone(),
+                                /*has_notice*/ true,
+                            );
+                        }
+                        view::main_view(
+                            session_id,
+                            &prior_target,
+                            &prior_response,
+                            &keymap,
+                            Some(notice),
+                            Some(selected_idx),
+                            now,
+                        )
+                    } else {
+                        view::load_error_view(session_id, &target, notice, &keymap)
+                    }
+                }
             };
             let chat = &mut app.thread_views.current_mut().chat_widget;
             if chat.replace_selection_view_if_present(MAIN_VIEW_ID, params) {
                 tui.frame_requester().schedule_frame();
+            }
+        }
+        Event::Dismissed { session_id } => {
+            if let Some(session) = app
+                .context_settings_session
+                .take_if(|session| session.session_id == session_id)
+            {
+                session.cancel.send_replace(());
             }
         }
     }

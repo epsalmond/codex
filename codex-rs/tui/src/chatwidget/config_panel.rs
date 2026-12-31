@@ -21,8 +21,12 @@ impl ChatWidget {
             return;
         };
         let keymap = self.bottom_pane.list_keymap();
-        let (view, event) =
-            crate::app::context_settings::loading(thread_id, /*target_label*/ None, &keymap);
+        let target_label = if self.active_side_conversation {
+            Some("Side")
+        } else {
+            self.bottom_pane.active_agent_label()
+        };
+        let (view, event) = crate::app::context_settings::loading(thread_id, target_label, &keymap);
         self.bottom_pane.show_selection_view(view);
         self.app_event_tx
             .send(crate::app_event::AppEvent::ContextSettings(event));

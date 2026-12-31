@@ -9,7 +9,7 @@ expression: "render(&view, 50)"
   Model: gpt-5.6-sol (openai) · window 272K
   raw / 258K usable
   Limits: Shake 160K (capped at 120K) · Compact
-  245K (total) · Usable admission 258K
+  120K (total) · Usable admission 258K
   Child policy: active cap 120K full request
   (inherited default 200K; separate from
   compaction body scope)
