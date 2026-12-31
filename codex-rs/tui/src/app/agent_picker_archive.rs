@@ -153,7 +153,7 @@ impl App {
                         self.agents_mut().mark_stopped(thread_id);
                         self.update_agent_picker_rows_if_present();
                     }
-                    if in_scope {
+                    if in_scope && was_pending {
                         self.chat_widget.add_info_message(
                             format!("{label} is already idle (no active work to wrap up)."),
                             /*hint*/ None,

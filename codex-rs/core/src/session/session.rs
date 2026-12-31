@@ -764,6 +764,9 @@ impl Session {
             let Some(active_turn) = active.as_ref() else {
                 return crate::RootAgentMessageSendOutcome::AlreadyIdle;
             };
+            if active_turn.finishing.is_some() {
+                return crate::RootAgentMessageSendOutcome::AlreadyIdle;
+            }
             let turn_state = active_turn.turn_state.lock().await;
             if !turn_state.accepts_mailbox_delivery_for_current_turn() {
                 return crate::RootAgentMessageSendOutcome::AlreadyIdle;

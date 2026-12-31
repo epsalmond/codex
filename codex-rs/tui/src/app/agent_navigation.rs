@@ -546,6 +546,7 @@ impl AgentNavigationState {
         } else if !entry.is_closed && !self.turn_observed.contains(&activity.thread_id) {
             self.awaiting_first_turn.insert(activity.thread_id);
         }
+        let was_running = entry.is_running;
         // Spawn hints never follow a stop for the same child, so a stopped child stays stopped
         // here; its later turns arrive as turn/status notifications or `Interacted` activity.
         if activity.is_running_hint
@@ -557,8 +558,13 @@ impl AgentNavigationState {
             entry.is_running = false;
             self.stopped_threads.insert(activity.thread_id);
         }
-        if entry.is_running {
+        let is_running = entry.is_running;
+        if is_running {
             self.dismissed_threads.remove(&activity.thread_id);
+        }
+        if was_running != is_running {
+            self.picker_state
+                .set_wrap_up_state(activity.thread_id, None);
         }
     }
 

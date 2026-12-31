@@ -856,6 +856,35 @@ mod tests {
             "finishing turn in NextTurn phase must not accept wrap-up mail"
         );
 
+        // 2b. Active turn in teardown (`finishing.is_some()`) also returns AlreadyIdle without
+        // enqueuing stale mail even if MailboxDeliveryPhase is still CurrentTurn.
+        turn_state
+            .lock()
+            .await
+            .accept_mailbox_delivery_for_current_turn();
+        {
+            let mut active = worker.session.active_turn.lock().await;
+            active.as_mut().expect("active turn").finishing =
+                Some(tokio_util::sync::CancellationToken::new());
+        }
+        let finishing_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("finishing turn send outcome");
+        assert_eq!(finishing_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            !worker.session.input_queue.has_pending_mailbox_items().await,
+            "turn in teardown (finishing) must not accept wrap-up mail"
+        );
+        {
+            let mut active = worker.session.active_turn.lock().await;
+            active.as_mut().expect("active turn").finishing = None;
+        }
+
         // 3. Active turn in MailboxDeliveryPhase::CurrentTurn atomically accepts exactly one
         // root-authored QueueOnly message.
         turn_state
