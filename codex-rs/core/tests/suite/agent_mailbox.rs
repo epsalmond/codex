@@ -125,6 +125,9 @@ async fn interrupt_retains_one_sampled_item(mut done: serde_json::Value) -> Resu
                 .features
                 .disable(Feature::WakeOnAgentMessages)
                 .expect("keep the parent idle after interrupting the child");
+            // Keep the parent idle on child completion in the fork's default wake mode so
+            // the 5-response streaming mock is not woken a sixth time.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             config.multi_agent_v2.interrupt_at_item_boundary = true;
         })
         .build_with_streaming_server(&server)
@@ -446,7 +449,10 @@ async fn v3_message_wakes_require_a_slot_only_for_idle_workers() -> Result<()> {
         sse(vec![progress, stop("finish"), ev_completed("done")]),
     )
     .await;
-    assert_eq!(send("send-active", "second", ACTIVE).await?, "");
+    assert_eq!(
+        send("send-active", "second", ACTIVE).await?,
+        "Message accepted; an idle worker starts a new turn in its existing conversation. This acceptance does not confirm startup or completion."
+    );
     let mut stops = 0;
     let end = wait_for_event(&second, |event| {
         if let EventMsg::HookCompleted(hook) = event
@@ -481,7 +487,10 @@ async fn v3_message_wakes_require_a_slot_only_for_idle_workers() -> Result<()> {
 
     // Self-stop freed the only slot. The parent can now wake and stop the first worker.
     let retry = wait(RETRY, "retry-wake").await;
-    assert_eq!(send("retry-wake", "first", RETRY).await?, "");
+    assert_eq!(
+        send("retry-wake", "first", RETRY).await?,
+        "Message accepted; an idle worker starts a new turn in its existing conversation. This acceptance does not confirm startup or completion."
+    );
     let first = test.thread_manager.get_thread(first).await?;
     wait_for_event(
         &first,

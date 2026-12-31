@@ -439,7 +439,9 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
                     CODE_MODE_CALL_ID,
                     "exec",
                     &format!(
-                        "const result = await tools.skills__read({{package: {SKILL_PACKAGE:?}, resource: {REFERENCED_RESOURCE:?}}}); text(JSON.stringify({{contents: result.contents, next_cursor: result.next_cursor}}));"
+                        // Emit a compact tuple so the full unpaginated resource stays under the
+                        // test's 250-byte truncation policy even with the fork's `work_kind=cell` header.
+                        "const result = await tools.skills__read({{package: {SKILL_PACKAGE:?}, resource: {REFERENCED_RESOURCE:?}}}); text(JSON.stringify([result.contents, result.next_cursor]));"
                     ),
                 ),
                 ev_completed("resp-5"),
@@ -460,7 +462,7 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
         .ok_or_else(|| anyhow::anyhow!("code mode should return the nested skill result"))?;
     assert_eq!(
         serde_json::from_str::<Value>(nested_result)?,
-        json!({"contents": referenced_contents, "next_cursor": null})
+        json!([referenced_contents, null])
     );
 
     Ok(())

@@ -543,6 +543,23 @@ elif event == 'PreToolUse' and {mode:?} == 'rewrite':
         {
             continue;
         }
+        if !environment_owned && later_turn && event == "PostToolUse" {
+            let mut write_stdin_input = json!({
+                "exec_call_id": call_id,
+                "session_id": 1000,
+                "stdin_bytes": if mode == "stdin" { 3 } else { 0 },
+                "stdin_empty": mode != "stdin",
+                "yield_time_ms": 5000,
+            });
+            if mode != "stdin" {
+                write_stdin_input["chars"] = json!("");
+            }
+            expected.push(json!({
+                "event": "PreToolUse", "tool_name": "write_stdin",
+                "cwd": post_process_cwd, "process_cwd": post_process_cwd,
+                "tool_input": write_stdin_input,
+            }));
+        }
         if mode == "stdin" && event == "PostToolUse" {
             expected.push(json!({
                 "event": "PermissionRequest", "tool_name": "write_stdin",

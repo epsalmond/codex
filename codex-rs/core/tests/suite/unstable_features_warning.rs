@@ -20,6 +20,8 @@ use toml::toml;
 async fn emits_warning_when_unstable_features_enabled_via_config() {
     let home = TempDir::new().expect("tempdir");
     let mut config = load_default_config_for_test(&home).await;
+    // The fork's packaged defaults suppress unstable feature warnings; opt back in to test it.
+    config.suppress_unstable_features_warning = false;
     config
         .features
         .enable(Feature::ApplyPatchStreamingEvents)

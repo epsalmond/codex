@@ -177,6 +177,7 @@ async fn terminated_cell_persists_failure_and_excludes_late_reply_from_context()
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let test = test_codex()
+        .keep_polling_tools()
         .with_model("test-gpt-5.1-codex")
         .with_config(|config| {
             let _ = config.features.enable(Feature::CodeMode);

@@ -52,9 +52,11 @@ async fn continue_after_stream_error() {
             "text/event-stream",
         );
 
+    // Use a prompt string that does not collide with built-in multi-agent tool
+    // descriptions (for example, `followup_task` mentions "follow up").
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .and(body_string_contains("follow up"))
+        .and(body_string_contains("follow up second turn"))
         .respond_with(ok)
         .expect(1)
         .mount(&server)
@@ -128,7 +130,7 @@ async fn continue_after_stream_error() {
     // error above, this submission would be rejected/queued indefinitely.
     codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "follow up".into(),
+            text: "follow up second turn".into(),
             text_elements: Vec::new(),
         }]))
         .await

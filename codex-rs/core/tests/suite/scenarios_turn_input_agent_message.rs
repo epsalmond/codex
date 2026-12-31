@@ -107,6 +107,9 @@ async fn agent_followup_preserves_native_boundaries(
                 .features
                 .disable(Feature::WakeOnAgentMessages)
                 .expect("disable queue-only message wakeups");
+            // Keep the root parent idle when the child completes turn 1 so it does not
+            // consume a response from the child's shared streaming mock server.
+            config.multi_agent_v2.agent_polling = codex_features::AgentPolling::Enabled;
             config
                 .features
                 .disable(Feature::DeferMailboxPreemption)
