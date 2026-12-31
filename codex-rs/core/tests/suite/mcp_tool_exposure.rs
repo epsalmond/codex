@@ -400,6 +400,16 @@ async fn root_and_spawned_subagent_receive_distinct_mcp_session_sources() -> Res
     }));
     let test = core_test_support::test_codex::test_codex()
         .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::MultiAgentV2)
+                .expect("test config should allow opting into v1 multi-agent");
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("test config should allow v1 multi-agent");
+        })
         .build(&server)
         .await?;
 
