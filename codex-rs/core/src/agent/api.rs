@@ -16,6 +16,10 @@ use crate::codex_thread::GuardianRootSnapshot;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::Config;
 use crate::rollout_budget::RolloutBudgetReminder;
+use crate::session::explicit_maintenance::ExplicitMaintenanceAcceptance;
+use crate::session::explicit_maintenance::ExplicitMaintenanceOp;
+use crate::session::explicit_maintenance::ExplicitMaintenanceParentTarget;
+use crate::session::explicit_maintenance::ExplicitMaintenanceResult;
 use codex_protocol::AgentPath;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
@@ -28,7 +32,9 @@ use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ShakeMode;
 use codex_protocol::protocol::TokenUsage;
+use codex_protocol::shake::ShakePreview;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_rollout_trace::ThreadTraceContext;
 use codex_tool_call_id::ToolCallId;
@@ -263,6 +269,67 @@ pub trait AgentControl: Send + Sync {
             ))
         })
     }
+
+    /// Read-only copied Shake preview for an owned loaded open descendant.
+    fn preview_child_shake<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+        mode: ShakeMode,
+    ) -> BoxFuture<'a, Result<AgentShakePreviewReadback>> {
+        let _ = (caller, target, mode);
+        Box::pin(async {
+            Err(CodexErr::UnsupportedOperation(
+                "this agent backend does not support targeted child shake previews".to_string(),
+            ))
+        })
+    }
+
+    /// Requests explicit Shake/Compact maintenance for an owned loaded open descendant
+    /// without interrupting its active assignment or waiting for completion.
+    fn request_child_maintenance<'a>(
+        &'a self,
+        caller: ThreadId,
+        target: AgentTarget,
+        op: ExplicitMaintenanceOp,
+        source_tool_call_id: Option<codex_tool_call_id::ToolCallId>,
+    ) -> BoxFuture<'a, Result<AgentMaintenanceReceipt>> {
+        let _ = (caller, target, op, source_tool_call_id);
+        Box::pin(async {
+            Err(CodexErr::UnsupportedOperation(
+                "this agent backend does not support targeted child context maintenance"
+                    .to_string(),
+            ))
+        })
+    }
+
+    /// Delivers a bounded correlated maintenance result back to the requesting parent
+    /// through the existing attributed queue-only inter-agent delivery path.
+    fn deliver_maintenance_result<'a>(
+        &'a self,
+        parent: ExplicitMaintenanceParentTarget,
+        result: ExplicitMaintenanceResult,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (parent, result);
+        Box::pin(async {})
+    }
+}
+
+/// Read-only Shake preview for a targeted descendant agent.
+#[derive(Clone, Debug)]
+pub struct AgentShakePreviewReadback {
+    pub thread_id: ThreadId,
+    pub agent_path: AgentPath,
+    pub preview: ShakePreview,
+}
+
+/// Synchronous acceptance receipt returned to a parent requesting child maintenance.
+#[derive(Clone, Debug)]
+pub struct AgentMaintenanceReceipt {
+    pub request_id: String,
+    pub thread_id: ThreadId,
+    pub agent_path: AgentPath,
+    pub acceptance: ExplicitMaintenanceAcceptance,
 }
 
 /// Policy snapshot and existing captured context usage for a targeted agent.

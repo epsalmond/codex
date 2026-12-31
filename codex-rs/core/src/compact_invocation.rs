@@ -17,4 +17,12 @@ impl CompactionInvocation {
             phase,
         }
     }
+
+    pub(crate) fn manual(phase: CompactionPhase) -> Self {
+        Self {
+            trigger: CompactionTrigger::Manual,
+            reason: CompactionReason::UserRequested,
+            phase,
+        }
+    }
 }

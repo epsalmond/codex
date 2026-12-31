@@ -277,9 +277,11 @@ async fn prompt_tools_are_consistent_across_requests(
         "apply_patch",
         "view_image",
         "list_agent_models",
-        // Multi-agent v2 (and `close_agents`) are enabled by default in the fork.
+        // Multi-agent v2 (and `close_agents`, `shake_agent`, `compact_agent`) are enabled by default in the fork.
         "collaboration",
         "close_agents",
+        "shake_agent",
+        "compact_agent",
         "tool_search",
         "web_search",
     ]);

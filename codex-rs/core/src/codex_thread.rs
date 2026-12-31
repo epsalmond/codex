@@ -419,6 +419,28 @@ impl CodexThread {
         &self.session_source
     }
 
+    /// Whether explicit manual Shake/Compact on this thread routes through safe
+    /// reduction boundaries without interrupting or replacing an active turn.
+    pub fn uses_safe_explicit_maintenance(&self) -> bool {
+        crate::session::explicit_maintenance::is_safe_explicit_maintenance_source(
+            &self.session_source,
+        )
+    }
+
+    /// Submits an explicit Shake or Compact request through the thread's safe
+    /// reduction boundaries without replacing an active turn.
+    pub async fn request_explicit_maintenance(
+        &self,
+        request_id: String,
+        op: crate::session::explicit_maintenance::ExplicitMaintenanceOp,
+    ) -> CodexResult<crate::session::explicit_maintenance::ExplicitMaintenanceReceipt> {
+        self.session
+            .request_explicit_maintenance(
+                request_id, op, /*parent*/ None, /*result_tx*/ None,
+            )
+            .await
+    }
+
     /// Resolves an agent reference through this thread's controller without loading it.
     pub async fn resolve_agent_reference(&self, target: &str) -> CodexResult<ThreadId> {
         self.session

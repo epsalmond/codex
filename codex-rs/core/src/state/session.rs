@@ -114,6 +114,11 @@ pub(crate) struct SessionState {
     pub(crate) legacy_token_usage_available: bool,
     /// Explicit child compaction awaiting final prepared-request admission.
     pub(crate) pending_child_reduction: Option<crate::session::ReductionAttempt>,
+    /// Bounded (capacity 1) explicit Shake/Compact request queued for an active turn.
+    pub(crate) pending_explicit_maintenance:
+        Option<crate::session::explicit_maintenance::PendingExplicitMaintenance>,
+    /// True while an explicit Shake/Compact request is actively executing.
+    pub(crate) explicit_maintenance_in_flight: bool,
     /// Content and policy of the last completed but insufficient child reduction.
     pub(crate) insufficient_child_context: Option<crate::session::InsufficientContext>,
     /// True while `token_info` holds a local estimate from `recompute_token_usage`
@@ -183,6 +188,8 @@ impl SessionState {
             last_context_reduction: None,
             insufficient_child_context: None,
             pending_child_reduction: None,
+            pending_explicit_maintenance: None,
+            explicit_maintenance_in_flight: false,
             last_provider_request_overhead_tokens: None,
             last_context_snapshot: None,
             prepared_context_tokens: None,

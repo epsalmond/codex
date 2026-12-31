@@ -5082,3 +5082,39 @@ async fn context_settings_self_tools_are_available_even_when_collaboration_is_di
             .any(|name| *name == ToolName::plain("update_context_settings"))
     );
 }
+
+#[tokio::test]
+async fn multi_agent_v2_context_maintenance_tools_are_direct_and_code_mode_registered() {
+    let direct = probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::V2;
+    })
+    .await;
+    direct.assert_visible_contains(&["shake_agent", "compact_agent"]);
+    direct.assert_registered_contains(&["shake_agent", "compact_agent"]);
+
+    let code_mode_only = probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        set_features(turn, &[Feature::CodeModeOnly]);
+    })
+    .await;
+    code_mode_only.assert_visible_lacks(&["shake_agent", "compact_agent"]);
+    code_mode_only.assert_registered_contains(&["shake_agent", "compact_agent"]);
+    assert!(
+        code_mode_only
+            .code_mode_tool_names
+            .values()
+            .any(|name| *name == ToolName::plain("shake_agent"))
+    );
+    assert!(
+        code_mode_only
+            .code_mode_tool_names
+            .values()
+            .any(|name| *name == ToolName::plain("compact_agent"))
+    );
+
+    let disabled = probe(|turn| {
+        turn.multi_agent_version = MultiAgentVersion::Disabled;
+    })
+    .await;
+    disabled.assert_visible_lacks(&["shake_agent", "compact_agent"]);
+}

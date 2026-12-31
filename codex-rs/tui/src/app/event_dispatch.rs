@@ -4077,6 +4077,26 @@ impl App {
             AppEvent::StopAgentThread(thread_id) => {
                 self.stop_agent_picker_thread(app_server, thread_id).await;
             }
+            AppEvent::CompactAgentThread(thread_id) => {
+                self.compact_agent_picker_thread(app_server, thread_id)
+                    .await;
+            }
+            AppEvent::ShakeAgentThread(thread_id) => {
+                self.shake_agent_picker_thread(app_server, thread_id).await;
+            }
+            AppEvent::ConfirmShakeAgentThread {
+                thread_id,
+                mode,
+                expected_fingerprint,
+            } => {
+                self.confirm_shake_agent_picker_thread(
+                    app_server,
+                    thread_id,
+                    mode,
+                    expected_fingerprint,
+                )
+                .await;
+            }
             AppEvent::CloseAgentThread(thread_id) => {
                 self.request_close_agent_picker_thread(tui, app_server, thread_id)
                     .await?;

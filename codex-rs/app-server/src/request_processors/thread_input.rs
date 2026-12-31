@@ -41,6 +41,19 @@ pub(super) async fn ensure_direct_input_allowed(
     Ok(())
 }
 
+/// Verifies that an already-loaded thread can accept narrow maintenance operations
+/// (context settings, Shake preview/start, and compaction), admitting loaded open
+/// multi-agent v2 sub-agents while rejecting closed threads.
+pub(super) async fn ensure_maintenance_allowed(
+    thread_id: ThreadId,
+    thread: &CodexThread,
+) -> Result<(), JSONRPCErrorError> {
+    if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
+        return Err(invalid_request(format!("thread {thread_id} is closed")));
+    }
+    Ok(())
+}
+
 /// Loads an already-loaded, open thread for narrow context-settings inspection or updates.
 ///
 /// Owner-configured loaded multi-agent v2 sub-agents are admitted on this narrow route while
@@ -51,13 +64,34 @@ pub(super) async fn load_thread_for_context_settings(
     thread_manager: &ThreadManager,
     thread_id: &str,
 ) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
+    load_thread_for_narrow_child_route(thread_manager, thread_id, "managing context settings").await
+}
+
+/// Loads an already-loaded, open thread for narrow context-maintenance operations
+/// (`thread/compact/start`, `thread/shake/start`, and `thread/shake/preview`).
+///
+/// Loaded open multi-agent v2 sub-agents are admitted on this narrow route while direct user
+/// input, revert, shell, and non-context settings mutations remain blocked by
+/// `ensure_direct_input_allowed`. Unloaded sub-agents are never silently restored from caller
+/// configuration.
+pub(super) async fn load_thread_for_maintenance(
+    thread_manager: &ThreadManager,
+    thread_id: &str,
+) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
+    load_thread_for_narrow_child_route(thread_manager, thread_id, "running context maintenance")
+        .await
+}
+
+async fn load_thread_for_narrow_child_route(
+    thread_manager: &ThreadManager,
+    thread_id: &str,
+    action_label: &str,
+) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
     let parsed_id = ThreadId::from_string(thread_id)
         .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
     match thread_manager.get_thread(parsed_id).await {
         Ok(thread) => {
-            if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
-                return Err(invalid_request(format!("thread {parsed_id} is closed")));
-            }
+            ensure_maintenance_allowed(parsed_id, thread.as_ref()).await?;
             Ok((parsed_id, thread))
         }
         Err(_) => {
@@ -86,7 +120,7 @@ pub(super) async fn load_thread_for_context_settings(
                     )));
                 }
                 return Err(invalid_request(format!(
-                    "multi-agent v2 sub-agent {parsed_id} is not loaded; resume it through its owning parent before managing context settings"
+                    "multi-agent v2 sub-agent {parsed_id} is not loaded; resume it through its owning parent before {action_label}"
                 )));
             }
             Err(invalid_request(format!("thread not found: {parsed_id}")))
