@@ -118,8 +118,10 @@ impl App {
         >,
     ) {
         let label = self.thread_label(thread_id);
-        let still_pending_running = self.agents().wrap_up_state(&thread_id)
-            == Some(crate::multi_agents::AgentWrapUpState::Pending)
+        let in_scope = self.current_conversation_root_thread_id() == Some(scope_root);
+        let was_pending = self.agents().wrap_up_state(&thread_id)
+            == Some(crate::multi_agents::AgentWrapUpState::Pending);
+        let still_pending_running = was_pending
             && self
                 .agents()
                 .get(&thread_id)
@@ -132,43 +134,54 @@ impl App {
                             thread_id,
                             Some(crate::multi_agents::AgentWrapUpState::Queued),
                         );
-                    } else if self.agents().wrap_up_state(&thread_id)
-                        == Some(crate::multi_agents::AgentWrapUpState::Pending)
-                    {
+                        self.update_agent_picker_rows_if_present();
+                        if in_scope {
+                            self.chat_widget.add_info_message(
+                                format!(
+                                    "Wrap-up request queued for {label} (accepted into queue; waiting for agent to finish)."
+                                ),
+                                /*hint*/ None,
+                            );
+                        }
+                    } else if was_pending {
                         self.agents_mut().set_wrap_up_state(thread_id, None);
+                        self.update_agent_picker_rows_if_present();
                     }
-                    self.update_agent_picker_rows_if_present();
-                    self.chat_widget.add_info_message(
-                        format!(
-                            "Wrap-up request queued for {label} (accepted into queue; waiting for agent to finish)."
-                        ),
-                        /*hint*/ None,
-                    );
                 }
                 codex_app_server_protocol::ThreadAgentMessageSendStatus::AlreadyIdle => {
-                    self.agents_mut().mark_stopped(thread_id);
-                    self.update_agent_picker_rows_if_present();
-                    self.chat_widget.add_info_message(
-                        format!("{label} is already idle (no active work to wrap up)."),
-                        /*hint*/ None,
-                    );
+                    if was_pending {
+                        self.agents_mut().mark_stopped(thread_id);
+                        self.update_agent_picker_rows_if_present();
+                    }
+                    if in_scope {
+                        self.chat_widget.add_info_message(
+                            format!("{label} is already idle (no active work to wrap up)."),
+                            /*hint*/ None,
+                        );
+                    }
                     self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
                 }
                 codex_app_server_protocol::ThreadAgentMessageSendStatus::Closed => {
                     self.mark_agent_picker_thread_closed(thread_id);
                     self.update_agent_picker_rows_if_present();
-                    self.chat_widget.add_info_message(
-                        format!("{label} is already closed."),
-                        /*hint*/ None,
-                    );
+                    if in_scope {
+                        self.chat_widget.add_info_message(
+                            format!("{label} is already closed."),
+                            /*hint*/ None,
+                        );
+                    }
                     self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
                 }
             },
             Err(error) => {
-                self.agents_mut().set_wrap_up_state(thread_id, None);
-                self.update_agent_picker_rows_if_present();
-                self.chat_widget
-                    .add_error_message(format!("Failed to ask {label} to wrap up: {error}"));
+                if was_pending {
+                    self.agents_mut().set_wrap_up_state(thread_id, None);
+                    self.update_agent_picker_rows_if_present();
+                }
+                if in_scope {
+                    self.chat_widget
+                        .add_error_message(format!("Failed to ask {label} to wrap up: {error}"));
+                }
                 self.refresh_agent_picker_threads_for_scope(app_server, scope_root);
             }
         }

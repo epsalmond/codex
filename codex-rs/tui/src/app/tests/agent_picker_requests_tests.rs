@@ -1284,6 +1284,62 @@ async fn cooperative_stop_reports_pending_queued_already_idle_closed_and_error_t
     assert!(app.agents().get(&error_child).unwrap().is_running);
     assert_eq!(app.agents().wrap_up_state(&error_child), None);
 
+    // 5. Late Queued completion after the child already became idle must not re-mark wrap-up
+    // queued or emit a stale queued toast; discovery running transitions also clear wrap-up state.
+    app.agents_mut().set_wrap_up_state(
+        error_child,
+        Some(crate::multi_agents::AgentWrapUpState::Queued),
+    );
+    app.agents_mut()
+        .set_running_from_discovery(error_child, /*is_running*/ false);
+    assert_eq!(app.agents().wrap_up_state(&error_child), None);
+    while app_event_rx.try_recv().is_ok() {}
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThreadFinished {
+            scope_root: root,
+            thread_id: error_child,
+            result: Ok(codex_app_server_protocol::ThreadAgentMessageSendResponse {
+                status: codex_app_server_protocol::ThreadAgentMessageSendStatus::Queued,
+                submission_id: Some("sub-late".to_string()),
+            }),
+        },
+    ))
+    .await?;
+    assert_eq!(app.agents().wrap_up_state(&error_child), None);
+    let mut emitted_stale_toast = false;
+    while let Ok(event) = app_event_rx.try_recv() {
+        if matches!(event, AppEvent::InsertHistoryCell(_)) {
+            emitted_stale_toast = true;
+        }
+    }
+    assert!(
+        !emitted_stale_toast,
+        "stale Queued response after child finished must not emit a queued toast"
+    );
+
+    // 6. Late error for a prior turn does not clobber a newer turn's Queued state.
+    app.agents_mut().mark_running(error_child);
+    app.agents_mut().set_wrap_up_state(
+        error_child,
+        Some(crate::multi_agents::AgentWrapUpState::Queued),
+    );
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::CooperativeStopAgentThreadFinished {
+            scope_root: root,
+            thread_id: error_child,
+            result: Err("stale error".to_string()),
+        },
+    ))
+    .await?;
+    assert_eq!(
+        app.agents().wrap_up_state(&error_child),
+        Some(crate::multi_agents::AgentWrapUpState::Queued)
+    );
+
     app_server.shutdown().await?;
     proxy.await??;
     Ok(())

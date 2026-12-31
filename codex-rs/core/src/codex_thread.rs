@@ -1105,6 +1105,17 @@ impl CodexThread {
         self.session.active_turn.lock().await.is_some()
     }
 
+    pub(crate) async fn enqueue_active_turn_agent_message(
+        &self,
+        communication: codex_protocol::protocol::InterAgentCommunication,
+        context: crate::agent_communication::AgentCommunicationContext,
+        observers: &[Arc<dyn codex_extension_api::MessageLifecycleContributor>],
+    ) -> crate::RootAgentMessageSendOutcome {
+        self.session
+            .enqueue_active_turn_agent_message(communication, context, observers)
+            .await
+    }
+
     /// Returns admission and turn identity from the same current-slot snapshot.
     pub async fn turn_admission_state(&self) -> TurnAdmissionState {
         let active = self.session.active_turn.lock().await;

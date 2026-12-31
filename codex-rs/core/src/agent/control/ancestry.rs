@@ -782,4 +782,176 @@ mod tests {
             "expected closed error for tombstoned intermediate, got: {tombstone_err}"
         );
     }
+
+    #[tokio::test]
+    async fn send_root_agent_message_if_active_is_atomic_and_never_wakes_or_reloads_idle_targets() {
+        use crate::RootAgentMessageSendOutcome;
+        use crate::state::ActiveTurn;
+        use crate::state::MailboxDeliveryPhase;
+        use std::time::Duration;
+
+        let (_home, config) = test_config().await;
+        let manager = make_manager(&config).await;
+
+        let root = manager
+            .start_thread(StartThreadOptions::new(config.clone()))
+            .await
+            .expect("start root")
+            .thread;
+        let worker = spawn_v2_child(&root, &config, "worker", 1).await;
+        let sub = spawn_v2_child(&worker, &config, "sub", 2).await;
+
+        // Interrupt worker's initial turn (unreachable mock URL otherwise retries with backoff)
+        // so it transitions deterministically to idle.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if worker.has_active_turn().await {
+                    let _ = worker.submit(codex_protocol::protocol::Op::Interrupt).await;
+                } else if !matches!(worker.agent_status().await, AgentStatus::PendingInit) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker becomes idle");
+        let _ = worker.session.input_queue.drain_mailbox().await;
+
+        // 1. Idle child returns AlreadyIdle, leaves mailbox empty, and starts no turn.
+        let idle_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("idle send outcome");
+        assert_eq!(idle_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            !worker.session.input_queue.has_pending_mailbox_items().await,
+            "idle child must not retain stale wrap-up mail"
+        );
+        assert!(!worker.has_active_turn().await);
+
+        // 2. Active turn that already entered MailboxDeliveryPhase::NextTurn returns AlreadyIdle
+        // without enqueuing stale mail for a later turn.
+        let turn = ActiveTurn::default();
+        let turn_state = Arc::clone(&turn.turn_state);
+        turn_state
+            .lock()
+            .await
+            .set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
+        *worker.session.active_turn.lock().await = Some(turn);
+        let next_turn_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("next-turn phase send outcome");
+        assert_eq!(next_turn_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            !worker.session.input_queue.has_pending_mailbox_items().await,
+            "finishing turn in NextTurn phase must not accept wrap-up mail"
+        );
+
+        // 3. Active turn in MailboxDeliveryPhase::CurrentTurn atomically accepts exactly one
+        // root-authored QueueOnly message.
+        turn_state
+            .lock()
+            .await
+            .accept_mailbox_delivery_for_current_turn();
+        let queued_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                worker.session.thread_id,
+                "please wrap up now".to_string(),
+            )
+            .await
+            .expect("active turn send outcome");
+        match queued_outcome {
+            RootAgentMessageSendOutcome::Queued { submission_id } => {
+                assert!(!submission_id.is_empty());
+            }
+            other => panic!("expected Queued, got {other:?}"),
+        }
+        let mails = worker.session.input_queue.drain_mailbox().await;
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].communication.author, AgentPath::root());
+        assert_eq!(mails[0].communication.recipient.as_str(), "/root/worker");
+        assert!(!mails[0].communication.trigger_turn);
+        assert!(
+            mails[0]
+                .communication
+                .content
+                .contains("please wrap up now")
+        );
+        let _ = worker.session.active_turn.lock().await.take();
+
+        // 4. Unloaded open descendant returns AlreadyIdle without reloading or queuing offline mail.
+        let _ = sub.shutdown_and_wait().await;
+        let state = root
+            .session
+            .services
+            .local_agent_runtime
+            .upgrade()
+            .expect("state");
+        let _ = state.remove_thread(&sub.session.thread_id).await;
+        assert!(state.get_thread(sub.session.thread_id).await.is_err());
+
+        let unloaded_outcome = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                sub.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("unloaded send outcome");
+        assert_eq!(unloaded_outcome, RootAgentMessageSendOutcome::AlreadyIdle);
+        assert!(
+            state.get_thread(sub.session.thread_id).await.is_err(),
+            "unloaded descendant must not be implicitly reloaded"
+        );
+        assert!(
+            root.session
+                .services
+                .agent_control
+                .take_mailbox(sub.session.thread_id)
+                .is_empty(),
+            "unloaded descendant must not receive offline mailbox entries"
+        );
+
+        // 5. Closing an intermediate ancestor marks the descendant Closed both while root is loaded
+        // and when root itself is unloaded (stored_spawn_target_is_closed ancestor walk).
+        let mid = spawn_v2_child(&root, &config, "mid", 1).await;
+        let leaf = spawn_v2_child(&mid, &config, "leaf", 2).await;
+        root.session
+            .services
+            .agent_control
+            .close_v2_agent(mid.session.thread_id)
+            .await
+            .expect("close mid subtree");
+        let closed_loaded_root = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                leaf.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("closed descendant with loaded root");
+        assert_eq!(closed_loaded_root, RootAgentMessageSendOutcome::Closed);
+
+        let _ = state.remove_thread(&root.session.thread_id).await;
+        let _ = state.remove_thread(&leaf.session.thread_id).await;
+        let closed_unloaded_root = manager
+            .send_root_agent_message_if_active(
+                root.session.thread_id,
+                leaf.session.thread_id,
+                "wrap up".to_string(),
+            )
+            .await
+            .expect("closed descendant with unloaded root");
+        assert_eq!(closed_unloaded_root, RootAgentMessageSendOutcome::Closed);
+    }
 }

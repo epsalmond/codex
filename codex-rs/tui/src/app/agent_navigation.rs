@@ -619,6 +619,7 @@ impl AgentNavigationState {
             .is_some_and(|entry| entry.is_running != is_running)
         {
             self.set_pending_jobs(thread_id, None);
+            self.picker_state.set_wrap_up_state(thread_id, None);
         }
         if let Some(entry) = self.threads.get_mut(&thread_id) {
             entry.is_running = is_running;
@@ -638,6 +639,7 @@ impl AgentNavigationState {
             .is_some_and(|entry| entry.is_running != is_running)
         {
             self.set_pending_jobs(thread_id, None);
+            self.picker_state.set_wrap_up_state(thread_id, None);
         }
         if let Some(entry) = self.threads.get_mut(&thread_id) {
             entry.is_running = is_running;

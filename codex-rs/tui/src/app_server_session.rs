@@ -102,8 +102,6 @@ use codex_app_server_protocol::SkillsListResponse;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadAgentCloseParams;
 use codex_app_server_protocol::ThreadAgentCloseResponse;
-use codex_app_server_protocol::ThreadAgentMessageSendParams;
-use codex_app_server_protocol::ThreadAgentMessageSendResponse;
 use codex_app_server_protocol::ThreadApproveGuardianDeniedActionParams;
 use codex_app_server_protocol::ThreadApproveGuardianDeniedActionResponse;
 use codex_app_server_protocol::ThreadArchiveParams;
@@ -2309,25 +2307,6 @@ impl AppServerSession {
             .await
             .wrap_err("failed to close agent")?;
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn thread_agent_message_send(
-        &mut self,
-        thread_id: ThreadId,
-        message: String,
-    ) -> Result<ThreadAgentMessageSendResponse> {
-        let request_id = self.next_request_id();
-        self.request_handle
-            .request_typed(ClientRequest::ThreadAgentMessageSend {
-                request_id,
-                params: ThreadAgentMessageSendParams {
-                    thread_id: thread_id.to_string(),
-                    message,
-                },
-            })
-            .await
-            .wrap_err("failed to send agent message")
     }
 
     pub(crate) async fn thread_delete(&mut self, thread_id: ThreadId) -> Result<()> {
